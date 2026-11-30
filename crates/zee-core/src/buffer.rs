@@ -753,7 +753,19 @@ impl Editor {
     }
 
     pub fn ensure_cursor_visible(&mut self, visible_lines: usize, visible_cols: usize, word_wrap: bool) {
-        let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor);
+        let visible_lines = visible_lines.max(1);
+        let visible_cols = visible_cols.max(1);
+        let line_count = self.line_count();
+        if line_count == 0 {
+            self.scroll_row = 0;
+            self.scroll_col = 0;
+            self.scroll_vrow = 0;
+            return;
+        }
+        self.cursor = self.cursor.min(self.rope.len_chars());
+        self.scroll_row = self.scroll_row.min(line_count.saturating_sub(1));
+
+        let (cursor_line, cursor_vcol) = self.char_to_visual_col(self.cursor, 4);
         if cursor_line < self.scroll_row {
             self.scroll_row = cursor_line;
         } else if cursor_line >= self.scroll_row + visible_lines {
@@ -761,13 +773,164 @@ impl Editor {
         }
 
         if !word_wrap {
-            if cursor_col < self.scroll_col {
-                self.scroll_col = cursor_col;
-            } else if cursor_col >= self.scroll_col + visible_cols {
-                self.scroll_col = cursor_col.saturating_sub(visible_cols.saturating_sub(1));
+            if cursor_vcol < self.scroll_col {
+                self.scroll_col = cursor_vcol;
+            } else if cursor_vcol >= self.scroll_col + visible_cols {
+                self.scroll_col = cursor_vcol.saturating_sub(visible_cols.saturating_sub(1));
             }
         } else {
             self.scroll_col = 0;
+        }
+    }
+
+    /// Ensures the cursor (and optionally a highlighted range such as a search match)
+    /// is visible within a viewport described by pixel/character metrics.
+    ///
+    /// When `word_wrap` is enabled, vertical visibility is computed in visual (wrapped)
+    /// rows using `wrap_line_px`, matching GUI `EditorView::render_lines`.
+    /// When `word_wrap` is disabled, horizontal visibility uses pixel-accurate visual
+    /// columns (accounting for tabs and CJK widths) so matches on long or CJK lines
+    /// scroll cleanly into view.
+    ///
+    /// When `center_if_offscreen` is true and the target line is outside the current
+    /// viewport, the viewport is centered around the target line so matched text is
+    /// clearly visible with surrounding context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_cursor_visible_with_metrics(
+        &mut self,
+        visible_lines: usize,
+        visible_cols: usize,
+        word_wrap: bool,
+        tab_size: usize,
+        wrap_width_px: f32,
+        ascii_width_px: f32,
+        cjk_width_px: f32,
+        visible_range: Option<Range<usize>>,
+        center_if_offscreen: bool,
+    ) {
+        let visible_lines = visible_lines.max(1);
+        let visible_cols = visible_cols.max(1);
+        let tab_size = tab_size.max(1);
+        let ascii_w = if ascii_width_px > 0.0 { ascii_width_px } else { 8.0 };
+        let cjk_w = if cjk_width_px > 0.0 { cjk_width_px } else { ascii_w * 2.0 };
+
+        let line_count = self.line_count();
+        if line_count == 0 {
+            self.scroll_row = 0;
+            self.scroll_col = 0;
+            self.scroll_vrow = 0;
+            return;
+        }
+
+        self.cursor = self.cursor.min(self.rope.len_chars());
+        let max_valid_line = line_count.saturating_sub(1);
+        self.scroll_row = self.scroll_row.min(max_valid_line);
+
+        let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor);
+
+        if !word_wrap {
+            if cursor_line < self.scroll_row || cursor_line >= self.scroll_row + visible_lines {
+                if center_if_offscreen {
+                    let max_scroll = line_count.saturating_sub(visible_lines);
+                    self.scroll_row = cursor_line.saturating_sub(visible_lines / 2).min(max_scroll);
+                    if cursor_line < self.scroll_row {
+                        self.scroll_row = cursor_line;
+                    } else if cursor_line >= self.scroll_row + visible_lines {
+                        self.scroll_row = cursor_line.saturating_sub(visible_lines - 1);
+                    }
+                } else if cursor_line < self.scroll_row {
+                    self.scroll_row = cursor_line;
+                } else {
+                    self.scroll_row = cursor_line.saturating_sub(visible_lines - 1);
+                }
+            }
+            self.scroll_vrow = 0;
+
+            // Horizontal scroll using pixel-accurate visual columns
+            let line_len = self.rope.line(cursor_line).len_chars();
+            let full_range = 0..line_len;
+            let start_px = self.get_visual_px(cursor_line, cursor_col, &full_range, ascii_w, cjk_w, tab_size);
+            let start_col = (start_px / ascii_w).floor().max(0.0) as usize;
+
+            let end_col = if let Some(ref range) = visible_range {
+                let r_start = range.start.min(range.end).min(self.rope.len_chars());
+                let r_end = range.start.max(range.end).min(self.rope.len_chars());
+                let (end_line, end_char_col) = self.char_to_line_col(r_end);
+                if end_line == cursor_line && r_end > r_start {
+                    let end_px = self.get_visual_px(cursor_line, end_char_col, &full_range, ascii_w, cjk_w, tab_size);
+                    ((end_px / ascii_w).ceil().max(0.0) as usize).max(start_col + 1)
+                } else {
+                    start_col + 1
+                }
+            } else {
+                start_col + 1
+            };
+
+            if end_col > self.scroll_col + visible_cols {
+                let desired_scroll = end_col.saturating_sub(visible_cols);
+                self.scroll_col = desired_scroll.min(start_col);
+            }
+            if start_col < self.scroll_col {
+                self.scroll_col = start_col;
+            } else if start_col >= self.scroll_col + visible_cols {
+                self.scroll_col = start_col.saturating_sub(visible_cols - 1);
+            }
+        } else {
+            let cursor_wraps = self.wrap_line_px(cursor_line, wrap_width_px, ascii_w, cjk_w, tab_size);
+            let wraps_len = cursor_wraps.len();
+            let mut cursor_v_idx = 0usize;
+            for (v_idx, r) in cursor_wraps.iter().enumerate() {
+                if cursor_col >= r.start && (cursor_col < r.end || v_idx + 1 == wraps_len) {
+                    cursor_v_idx = v_idx;
+                    break;
+                }
+            }
+
+            let is_offscreen = if cursor_line < self.scroll_row {
+                true
+            } else {
+                let mut v_offset = 0usize;
+                for l in self.scroll_row..cursor_line {
+                    let n = self.wrap_line_px(l, wrap_width_px, ascii_w, cjk_w, tab_size).len().max(1);
+                    v_offset += n;
+                    if v_offset >= visible_lines {
+                        break;
+                    }
+                }
+                v_offset + cursor_v_idx >= visible_lines
+            };
+
+            if is_offscreen {
+                let target_v_from_top = if center_if_offscreen {
+                    visible_lines / 2
+                } else if cursor_line < self.scroll_row {
+                    0
+                } else {
+                    visible_lines.saturating_sub(1)
+                };
+
+                if cursor_v_idx >= target_v_from_top {
+                    self.scroll_row = cursor_line;
+                } else {
+                    let mut used = cursor_v_idx;
+                    let mut new_scroll_row = cursor_line;
+                    let mut l = cursor_line;
+                    while l > 0 {
+                        l -= 1;
+                        let n = self.wrap_line_px(l, wrap_width_px, ascii_w, cjk_w, tab_size).len().max(1);
+                        if used + n <= target_v_from_top {
+                            used += n;
+                            new_scroll_row = l;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.scroll_row = new_scroll_row;
+                }
+            }
+
+            self.scroll_col = 0;
+            self.scroll_vrow = 0;
         }
     }
 
@@ -2047,11 +2210,70 @@ impl Editor {
         }
     }
 
+    /// Returns true if the given file path has a Markdown extension.
+    pub fn is_markdown_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "mdx" | "mkd" | "mdown"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns true if this buffer is a Markdown document (detected via active syntax
+    /// highlighter or file extension).
+    pub fn is_markdown(&self) -> bool {
+        if let Some(ref hl) = self.syntax_highlighter {
+            if hl.def.meta.name.eq_ignore_ascii_case("markdown") {
+                return true;
+            }
+        }
+        if let Some(ref path) = self.path {
+            if Self::is_markdown_path(path) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Cleans up trailing whitespace on each line and/or ensures the document ends with a newline character.
+    /// Automatically skipped for Markdown buffers so trailing two-space hard line breaks
+    /// and in-progress list items (e.g. `- `) are never altered on save.
     /// Returns true if the buffer was modified.
     pub fn cleanup_on_save(&mut self, trim_trailing_whitespace: bool, ensure_final_newline: bool) -> bool {
+        self.cleanup_on_save_for_path(None, trim_trailing_whitespace, ensure_final_newline)
+    }
+
+    /// Like `cleanup_on_save`, but also checks `target_path` (e.g. during Save As from an
+    /// untitled plain-text buffer to `memo.md`) so the very first save to a Markdown file
+    /// never strips trailing spaces or appends a newline.
+    pub fn cleanup_on_save_for_path(
+        &mut self,
+        target_path: Option<&Path>,
+        trim_trailing_whitespace: bool,
+        ensure_final_newline: bool,
+    ) -> bool {
+        if self.is_markdown() || target_path.map(Self::is_markdown_path).unwrap_or(false) {
+            return false;
+        }
+
+        fn adjust_pos_after_delete(pos: usize, del_start: usize, del_end: usize) -> usize {
+            if pos >= del_end {
+                pos - (del_end - del_start)
+            } else if pos > del_start {
+                del_start
+            } else {
+                pos
+            }
+        }
+
         let mut modified = false;
-        let orig_cursor = self.cursor;
+        let mut cursor = self.cursor.min(self.rope.len_chars());
+        let mut selection = self.selection.clone();
+        let mut selection_anchor = self.selection_anchor;
 
         if trim_trailing_whitespace {
             let num_lines = self.rope.len_lines();
@@ -2069,6 +2291,14 @@ impl Editor {
                     let del_start = line_start_char + without_ws.chars().count();
                     let del_end = del_start + ws_chars_count;
                     self.rope.remove(del_start..del_end);
+                    cursor = adjust_pos_after_delete(cursor, del_start, del_end);
+                    if let Some(ref mut sel) = selection {
+                        sel.start = adjust_pos_after_delete(sel.start, del_start, del_end);
+                        sel.end = adjust_pos_after_delete(sel.end, del_start, del_end);
+                    }
+                    if let Some(ref mut anchor) = selection_anchor {
+                        *anchor = adjust_pos_after_delete(*anchor, del_start, del_end);
+                    }
                     modified = true;
                 }
             }
@@ -2088,14 +2318,10 @@ impl Editor {
         }
 
         if modified {
-            self.cursor = orig_cursor.min(self.rope.len_chars());
-            if let Some(ref mut sel) = self.selection {
-                sel.start = sel.start.min(self.rope.len_chars());
-                sel.end = sel.end.min(self.rope.len_chars());
-            }
-            if let Some(ref mut anchor) = self.selection_anchor {
-                *anchor = (*anchor).min(self.rope.len_chars());
-            }
+            let len = self.rope.len_chars();
+            self.cursor = cursor.min(len);
+            self.selection = selection.map(|sel| sel.start.min(len)..sel.end.min(len));
+            self.selection_anchor = selection_anchor.map(|a| a.min(len));
             let num_lines = self.rope.len_lines();
             self.update_line_states(0, num_lines);
             self.modified_since_save = true;
@@ -4117,6 +4343,70 @@ mod tests {
     }
 
     #[test]
+    fn test_cleanup_on_save_skips_markdown_and_preserves_cursor_line() {
+        // 1. Markdown file by extension (.md) must NEVER be altered on save, even when both options are ON
+        let mut md_by_path = Editor::new();
+        md_by_path.path = Some(std::path::PathBuf::from("notes.md"));
+        let md_text = "- aaaa\n- bbbb \n- ";
+        md_by_path.insert(0, md_text);
+        let cursor_before = md_by_path.cursor;
+        assert!(md_by_path.is_markdown());
+        assert!(!md_by_path.cleanup_on_save(true, true));
+        assert_eq!(md_by_path.rope.to_string(), md_text, "Markdown list item '- ' and trailing spaces must stay intact");
+        assert_eq!(md_by_path.cursor, cursor_before);
+
+        // 2. Untitled buffer with Markdown syntax highlighter must also skip cleanup_on_save
+        let mut md_by_syntax = Editor::new();
+        let md_def = crate::syntax::SyntaxDefinition::builtins()
+            .into_iter()
+            .find(|b| b.meta.name == "Markdown")
+            .expect("Markdown syntax builtin");
+        md_by_syntax.update_syntax(Some(crate::syntax::SyntaxHighlighter::new(md_def).unwrap()));
+        let hard_break_md = "line 1  \n- ";
+        md_by_syntax.insert(0, hard_break_md);
+        assert!(md_by_syntax.is_markdown());
+        assert!(!md_by_syntax.cleanup_on_save(true, true));
+        assert_eq!(md_by_syntax.rope.to_string(), hard_break_md, "Markdown two-space hard break must stay intact");
+
+        // 3. Non-Markdown (e.g. Go file) with cleanup enabled trims whitespace and adds final newline,
+        //    AND keeps cursor at end of the original line instead of jumping onto a new blank line!
+        let mut go_ed = Editor::new();
+        go_ed.path = Some(std::path::PathBuf::from("main.go"));
+        go_ed.insert(0, "package main   \n\nfunc main() {} ");
+        assert!(!go_ed.is_markdown());
+        // Cursor is at end of line 2 (after trailing space)
+        let (line_before, _) = go_ed.char_to_line_col(go_ed.cursor);
+        assert_eq!(line_before, 2);
+
+        assert!(go_ed.cleanup_on_save(true, true));
+        assert_eq!(go_ed.rope.to_string(), "package main\n\nfunc main() {}\n");
+        let (line_after, col_after) = go_ed.char_to_line_col(go_ed.cursor);
+        assert_eq!(line_after, 2, "Cursor must stay on line 2 instead of jumping to the appended blank line 3");
+        assert_eq!(col_after, "func main() {}".len());
+
+        // 4. Untitled plain-text buffer (path=None, syntax=None) saved via Save As to `.md` must skip cleanup on the first save
+        let mut untitled_to_md = Editor::new();
+        assert!(untitled_to_md.path.is_none());
+        assert!(untitled_to_md.syntax_highlighter.is_none());
+        assert!(!untitled_to_md.is_markdown());
+        untitled_to_md.insert(0, md_text);
+        let untitled_cursor = untitled_to_md.cursor;
+        assert!(
+            !untitled_to_md.cleanup_on_save_for_path(Some(std::path::Path::new("memo.md")), true, true),
+            "First Save As from untitled plain text to memo.md must skip auto-formatting"
+        );
+        assert_eq!(untitled_to_md.rope.to_string(), md_text);
+        assert_eq!(untitled_to_md.cursor, untitled_cursor);
+
+        // Saving untitled plain-text buffer via Save As to `.go` with cleanup ON still formats and preserves cursor line
+        let mut untitled_to_go = Editor::new();
+        untitled_to_go.insert(0, "package main   \nfunc main() {} ");
+        assert!(untitled_to_go.cleanup_on_save_for_path(Some(std::path::Path::new("main.go")), true, true));
+        assert_eq!(untitled_to_go.rope.to_string(), "package main\nfunc main() {}\n");
+        assert_eq!(untitled_to_go.char_to_line_col(untitled_to_go.cursor), (1, "func main() {}".len()));
+    }
+
+    #[test]
     fn test_posix_vi_motions_and_inline_find_repeat() {
         let mut editor = Editor::new();
         editor.insert(0, "  first line with foo bar foo\n    second line\n\tthird line");
@@ -4646,6 +4936,122 @@ mod tests {
             Some(crate::syntax::TokenType::Heading1),
             "Switching syntax must clear stale InsideRegion states from previous language"
         );
+    }
+
+    #[test]
+    fn test_ensure_cursor_visible_with_metrics_vertical_horizontal_wrap_and_cjk() {
+        // 1. Vertical scroll + centering on offscreen jump (word_wrap = false)
+        let mut editor = Editor::new();
+        let content = (0..200)
+            .map(|i| format!("Line {:03}: body text", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        editor.insert(0, &content);
+        editor.scroll_row = 0;
+
+        // Jump to offscreen line 120 with viewport of 15 lines
+        editor.cursor = editor.line_col_to_char(120, 0);
+        editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, None, true);
+        assert!(editor.scroll_row <= 120 && 120 < editor.scroll_row + 15);
+        assert_eq!(editor.scroll_row, 113, "Offscreen jump should center target line in viewport");
+
+        // Jump to another line already visible inside [113, 128) -> must not jitter scroll_row
+        editor.cursor = editor.line_col_to_char(118, 0);
+        editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, None, true);
+        assert_eq!(editor.scroll_row, 113, "Already visible line must keep scroll_row stable");
+
+        // Jump back up to offscreen line 10
+        editor.cursor = editor.line_col_to_char(10, 0);
+        editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, None, true);
+        assert!(editor.scroll_row <= 10 && 10 < editor.scroll_row + 15);
+        assert_eq!(editor.scroll_row, 3);
+
+        // Jump to last line (199) -> must clamp to max scroll (200 - 15 = 185)
+        editor.cursor = editor.line_col_to_char(199, 0);
+        editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, None, true);
+        assert_eq!(editor.scroll_row, 185);
+        assert!(editor.scroll_row <= 199 && 199 < editor.scroll_row + 15);
+
+        // 2. Horizontal scroll & full match range visibility on long ASCII and CJK lines
+        let mut h_editor = Editor::new();
+        let long_ascii = format!("{}NEEDLE_TEXT{}", "a".repeat(100), "b".repeat(50));
+        let edge_ascii = format!("{}EDGE_WORD{}", "c".repeat(38), "d".repeat(20));
+        let long_cjk = format!("{}日本語マッチ{}", "あ".repeat(30), "い".repeat(20));
+        let huge_match = format!("{}{}", "x".repeat(100), "M".repeat(60));
+        h_editor.insert(0, &format!("{}\n{}\n{}\n{}", long_ascii, edge_ascii, long_cjk, huge_match));
+
+        // 2a. Match at col 100..111 with viewport width 40
+        let start = h_editor.line_col_to_char(0, 100);
+        let end = start + "NEEDLE_TEXT".chars().count();
+        h_editor.cursor = start;
+        h_editor.scroll_col = 0;
+        h_editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, Some(start..end), true);
+        assert!(h_editor.scroll_col <= 100, "Match start must be visible");
+        assert!(111 <= h_editor.scroll_col + 40, "Entire match end must be visible");
+
+        // 2b. Match starting near right edge (col 38..47) -> scrolls right so whole match fits
+        let e_start = h_editor.line_col_to_char(1, 38);
+        let e_end = e_start + "EDGE_WORD".chars().count();
+        h_editor.cursor = e_start;
+        h_editor.scroll_col = 0;
+        h_editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, Some(e_start..e_end), true);
+        assert!(h_editor.scroll_col <= 38);
+        assert!(47 <= h_editor.scroll_col + 40, "Match straddling right edge must scroll fully into view");
+
+        // 2c. CJK prefix of 30 full-width chars (= 60 visual cols) + 6 full-width chars (= 12 visual cols)
+        // Character index 30 < 40, so naive char-index scroll would fail to scroll horizontally!
+        let c_start = h_editor.line_col_to_char(2, 30);
+        let c_end = c_start + "日本語マッチ".chars().count();
+        h_editor.cursor = c_start;
+        h_editor.scroll_col = 0;
+        h_editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, Some(c_start..c_end), true);
+        assert!(h_editor.scroll_col <= 60 && 72 <= h_editor.scroll_col + 40,
+            "CJK match at visual cols 60..72 must scroll into 40-col viewport, got scroll_col={}", h_editor.scroll_col);
+
+        // 2d. Match wider than viewport (len 60 in 40-col viewport) -> aligns start at left edge
+        let h_start = h_editor.line_col_to_char(3, 100);
+        let h_end = h_start + 60;
+        h_editor.cursor = h_start;
+        h_editor.scroll_col = 0;
+        h_editor.ensure_cursor_visible_with_metrics(15, 40, false, 4, 320.0, 8.0, 16.0, Some(h_start..h_end), true);
+        assert_eq!(h_editor.scroll_col, 100, "Overwide match must pin its start to left edge");
+
+        // 3. Word wrap enabled: preceding wrapped lines push logical line 10 past 15 visual rows
+        let mut w_editor = Editor::new();
+        let mut wrapped_lines = Vec::new();
+        for i in 0..10 {
+            // 160 ASCII chars at 8px = 1280px -> 4 visual rows in 320px wrap width
+            wrapped_lines.push(format!("L{:02} {}", i, "w".repeat(156)));
+        }
+        wrapped_lines.push("TARGET_LINE_AFTER_WRAPS".to_string());
+        w_editor.insert(0, &wrapped_lines.join("\n"));
+        w_editor.scroll_row = 0;
+        w_editor.scroll_col = 25;
+        w_editor.cursor = w_editor.line_col_to_char(10, 0);
+
+        // Logical line 10 < 15, so naive non-wrap calculation would keep scroll_row = 0 (offscreen!)
+        w_editor.ensure_cursor_visible_with_metrics(15, 40, true, 4, 320.0, 8.0, 16.0, None, true);
+        assert_eq!(w_editor.scroll_col, 0, "word_wrap must reset scroll_col to 0");
+        assert!(w_editor.scroll_row > 0, "scroll_row must advance past wrapped lines");
+        let mut visual_rows_before_target = 0usize;
+        for l in w_editor.scroll_row..10 {
+            visual_rows_before_target += w_editor.wrap_line_px(l, 320.0, 8.0, 16.0, 4).len().max(1);
+        }
+        assert!(
+            visual_rows_before_target < 15,
+            "Target logical line 10 must render within 15 visual rows from scroll_row={}, got visual offset={}",
+            w_editor.scroll_row,
+            visual_rows_before_target
+        );
+
+        // 4. Shrinking document clamps stale scroll_row & zero viewport dimensions never panic
+        editor.scroll_row = 180;
+        let full_len = editor.rope.len_chars();
+        editor.delete(0..full_len);
+        editor.insert(0, "short\nfile\n");
+        editor.cursor = 0;
+        editor.ensure_cursor_visible_with_metrics(0, 0, false, 4, 320.0, 8.0, 16.0, None, true);
+        assert!(editor.scroll_row < editor.line_count());
     }
 }
 

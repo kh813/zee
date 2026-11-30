@@ -82,6 +82,9 @@ impl EditorView {
             font_size,
             cx,
         );
+        workspace.update(cx, |w, _| {
+            w.sync_font_metrics(ascii_width, cjk_width);
+        });
 
         Self {
             workspace,
@@ -203,6 +206,10 @@ impl EditorView {
     }
 
     fn execute_ex_command(cmd_raw: &str, workspace: &Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        workspace.update(cx, |w, _| {
+            w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
+        });
         let ex_cmd = zee_core::parse_ex_command(cmd_raw);
         match ex_cmd {
             zee_core::ExCommand::Write { path, force: _ } => {
@@ -344,15 +351,14 @@ impl EditorView {
             }
             zee_core::ExCommand::GoToLine(line_num) => {
                 workspace.update(cx, |w, cx| {
-                    let word_wrap = w.config.word_wrap;
                     if let Some(editor) = w.active_editor_mut() {
                         let max_line = editor.line_count().saturating_sub(1);
                         let target_line = line_num.saturating_sub(1).min(max_line);
                         editor.cursor = editor.line_col_to_char(target_line, 0);
                         editor.selection = None;
                         editor.selection_anchor = None;
-                        editor.ensure_cursor_visible(30, 80, word_wrap);
                     }
+                    w.ensure_active_editor_cursor_visible(true);
                     w.vi_message = None;
                     cx.notify();
                 });
@@ -410,24 +416,12 @@ impl EditorView {
             }
             zee_core::ExCommand::Substitute { range, pattern, replacement, global, ignore_case } => {
                 workspace.update(cx, |w, cx| {
-                    if let Some(editor) = w.active_editor_mut() {
-                        let (start_l, end_l) = match range {
-                            zee_core::ExRange::CurrentLine => {
-                                let (cur_l, _) = editor.char_to_line_col(editor.cursor);
-                                (cur_l + 1, cur_l + 1)
-                            }
-                            zee_core::ExRange::EntireBuffer => {
-                                (1, editor.line_count())
-                            }
-                            zee_core::ExRange::LineRange(s, e) => (s, e),
-                        };
-                        match editor.substitute_range(start_l, end_l, &pattern, &replacement, global, ignore_case) {
-                            Ok(count) => {
-                                w.vi_message = Some((format!("{} substitution(s) made", count), false));
-                            }
-                            Err(e) => {
-                                w.vi_message = Some((format!("E486: {}", e), true));
-                            }
+                    match w.vi_substitute_range(range, &pattern, &replacement, global, ignore_case) {
+                        Ok(count) => {
+                            w.vi_message = Some((format!("{} substitution(s) made", count), false));
+                        }
+                        Err(e) => {
+                            w.vi_message = Some((format!("E486: {}", e), true));
                         }
                     }
                     cx.notify();
@@ -623,15 +617,20 @@ impl EditorView {
             zee_core::ExCommand::Global { pattern, invert, action } => {
                 workspace.update(cx, |w, cx| {
                     if action == "d" {
+                        let mut deleted = false;
                         if let Some(editor) = w.active_editor_mut() {
                             match editor.global_delete(&pattern, invert) {
                                 Ok(deleted_count) => {
                                     w.vi_message = Some((format!("{} fewer lines", deleted_count), false));
+                                    deleted = true;
                                 }
                                 Err(e) => {
                                     w.vi_message = Some((format!("E486: Pattern error: {}", e), true));
                                 }
                             }
+                        }
+                        if deleted {
+                            w.ensure_active_editor_cursor_visible(true);
                         }
                     } else {
                         w.vi_message = Some((format!("E476: Invalid command: {}", action), true));
@@ -658,6 +657,13 @@ impl EditorView {
         if self.workspace.read(cx).modal_open {
             return;
         }
+        let vp = window.viewport_size();
+        let ascii_w = self.ascii_width_px;
+        let cjk_w = self.cjk_width_px;
+        self.workspace.update(cx, |w, _| {
+            w.sync_font_metrics(ascii_w, cjk_w);
+            w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
+        });
         let raw_key = &event.keystroke.key;
         let shift = event.keystroke.modifiers.shift;
         let control = event.keystroke.modifiers.control;
@@ -813,8 +819,8 @@ impl EditorView {
                                                 editor.move_cursor_down(is_visual);
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -834,8 +840,8 @@ impl EditorView {
                                                 editor.move_cursor_up(is_visual);
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -855,8 +861,8 @@ impl EditorView {
                                                 editor.move_cursor_down(is_visual);
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -876,8 +882,8 @@ impl EditorView {
                                                 editor.move_cursor_up(is_visual);
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -902,8 +908,8 @@ impl EditorView {
                                                 }
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -915,11 +921,12 @@ impl EditorView {
                                 self.workspace.update(cx, |w, cx| {
                                     let word_wrap = w.config.word_wrap;
                                     let tab_size = w.config.tab_size;
+                                    let visible_lines = w.viewport_metrics.visible_lines;
                                     if let Some(editor) = w.active_editor_mut() {
                                         if editor.scroll_row > 0 {
                                             editor.scroll_row -= 1;
                                             let (line, _) = editor.char_to_line_col(editor.cursor);
-                                            if line >= editor.scroll_row + 30 {
+                                            if line >= editor.scroll_row + visible_lines {
                                                 if word_wrap {
                                                     editor.move_cursor_vup_px(max_w, ascii_w, cjk_w, tab_size, is_visual);
                                                 } else {
@@ -927,8 +934,8 @@ impl EditorView {
                                                 }
                                             }
                                         }
-                                        editor.ensure_cursor_visible(30, 80, word_wrap);
                                     }
+                                    w.ensure_active_editor_cursor_visible(false);
                                     cx.notify();
                                 });
                                 return;
@@ -948,21 +955,17 @@ impl EditorView {
                 match vi_mode {
                     zee_core::ViMode::Normal => {
                         self.handle_vi_normal_key(key, shift, cx);
-                        self.workspace.update(cx, |w, _| {
-                            let word_wrap = w.config.word_wrap;
-                            if let Some(editor) = w.active_editor_mut() {
-                                editor.ensure_cursor_visible(30, 80, word_wrap);
-                            }
+                        self.workspace.update(cx, |w, cx| {
+                            w.ensure_active_editor_cursor_visible(false);
+                            cx.notify();
                         });
                         return;
                     }
                     zee_core::ViMode::Visual | zee_core::ViMode::VisualLine | zee_core::ViMode::VisualBlock => {
                         self.handle_vi_visual_key(key, cx);
-                        self.workspace.update(cx, |w, _| {
-                            let word_wrap = w.config.word_wrap;
-                            if let Some(editor) = w.active_editor_mut() {
-                                editor.ensure_cursor_visible(30, 80, word_wrap);
-                            }
+                        self.workspace.update(cx, |w, cx| {
+                            w.ensure_active_editor_cursor_visible(false);
+                            cx.notify();
                         });
                         return;
                     }
@@ -1079,7 +1082,7 @@ impl EditorView {
                 }
                 _ => {}
             }
-            editor.ensure_cursor_visible(30, 80, word_wrap);
+            w.ensure_active_editor_cursor_visible(false);
             cx.notify();
         });
 
@@ -2083,33 +2086,25 @@ impl EditorView {
             }
             "n" => {
                 self.workspace.update(cx, |w, cx| {
-                    if let Some(editor) = w.active_editor_mut() {
-                        editor.find_next_match();
-                    }
+                    w.search_next();
                     cx.notify();
                 });
             }
             "N" => {
                 self.workspace.update(cx, |w, cx| {
-                    if let Some(editor) = w.active_editor_mut() {
-                        editor.find_prev_match();
-                    }
+                    w.search_prev();
                     cx.notify();
                 });
             }
             "*" => {
                 self.workspace.update(cx, |w, cx| {
-                    if let Some(editor) = w.active_editor_mut() {
-                        editor.search_word_at_cursor(true);
-                    }
+                    w.vi_search_word_at_cursor(true);
                     cx.notify();
                 });
             }
             "#" => {
                 self.workspace.update(cx, |w, cx| {
-                    if let Some(editor) = w.active_editor_mut() {
-                        editor.search_word_at_cursor(false);
-                    }
+                    w.vi_search_word_at_cursor(false);
                     cx.notify();
                 });
             }
@@ -2367,7 +2362,6 @@ impl EditorView {
                 self.preedit_text = None;
                 self.preedit_range = None;
                 self.workspace.update(cx, |w, cx| {
-                    let word_wrap = w.config.word_wrap;
                     if let Some(editor) = w.active_editor_mut() {
                         let line = editor.rope.char_to_line(editor.cursor);
                         if line + 1 < editor.rope.len_lines() {
@@ -2377,9 +2371,9 @@ impl EditorView {
                             editor.cursor = editor.line_col_to_char(next_line, indent);
                             editor.selection = None;
                             editor.selection_anchor = None;
-                            editor.ensure_cursor_visible(30, 80, word_wrap);
                         }
                     }
+                    w.ensure_active_editor_cursor_visible(false);
                     cx.notify();
                 });
             }
@@ -3863,6 +3857,8 @@ impl Render for EditorView {
         let theme = &workspace.theme;
 
         if workspace.editors.is_empty() {
+            let (new_tab_hint, new_win_hint, open_hint) =
+                Self::empty_state_shortcuts(cfg!(target_os = "macos"));
             return div()
                 .track_focus(&self.focus_handle)
                 .key_context("Editor")
@@ -3894,11 +3890,11 @@ impl Render for EditorView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child("⌘T : New Tab")
+                                .child(new_tab_hint)
                                 .child("•")
-                                .child("⌘N : New Window")
+                                .child(new_win_hint)
                                 .child("•")
-                                .child("⌘O : Open File")
+                                .child(open_hint)
                         )
                 )
                 .into_any_element();
@@ -4000,6 +3996,31 @@ impl Render for EditorView {
 }
 
 impl EditorView {
+    pub(crate) fn empty_state_shortcuts(is_macos: bool) -> (&'static str, &'static str, &'static str) {
+        if is_macos {
+            ("⌘T : New Tab", "⌘N : New Window", "⌘O : Open File")
+        } else {
+            ("Ctrl+T : New Tab", "Ctrl+N : New Window", "Ctrl+O : Open File")
+        }
+    }
+
+    /// Resolves the underline cursor width when IME is active in insert mode:
+    /// - Over an existing character: matches that character's measured width (half-width for ASCII, full-width for CJK).
+    /// - At end-of-line / empty line (`None`): uses full-width CJK advance (`cjk_width_px`), since Japanese input is expected.
+    pub(crate) fn resolve_ime_underline_width(
+        measured_char_w: Option<f32>,
+        cjk_width_px: f32,
+        ascii_width_px: f32,
+    ) -> f32 {
+        measured_char_w.unwrap_or_else(|| {
+            if cjk_width_px > 0.0 {
+                cjk_width_px
+            } else {
+                ascii_width_px.max(8.0) * 2.0
+            }
+        })
+    }
+
     fn strip_line_endings(mut line_str: String) -> String {
         if line_str.ends_with('\n') {
             line_str.pop();
@@ -4553,7 +4574,11 @@ impl EditorView {
         } else {
             let is_ime_active = self.is_ime_active || self.preedit_text.is_some();
             if is_ime_active {
-                let cursor_w = measured_char_w.unwrap_or_else(|| self.ascii_width_px.max(8.0));
+                let cursor_w = Self::resolve_ime_underline_width(
+                    measured_char_w,
+                    self.cjk_width_px,
+                    self.ascii_width_px,
+                );
                 let ime_cursor_color = gpui::rgb(0xffa726); // Vibrant amber/orange
                 let underscore_height = px(3.0);
                 let underscore_top = line_height - underscore_height;
@@ -4790,5 +4815,51 @@ mod tests {
         assert_eq!(runs3[0].color, expected_code_block_color);
         assert_ne!(expected_code_block_color, expected_h6_color, "CodeBlock must be distinct from Heading6");
         assert_ne!(expected_code_block_color, expected_h2_color, "CodeBlock must be distinct from Heading2");
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_empty_state_shortcuts_per_platform() {
+        assert_eq!(
+            EditorView::empty_state_shortcuts(true),
+            ("⌘T : New Tab", "⌘N : New Window", "⌘O : Open File")
+        );
+        let non_macos = EditorView::empty_state_shortcuts(false);
+        assert_eq!(
+            non_macos,
+            ("Ctrl+T : New Tab", "Ctrl+N : New Window", "Ctrl+O : Open File")
+        );
+        assert!(!non_macos.0.contains('⌘'));
+        assert!(!non_macos.1.contains('⌘'));
+        assert!(!non_macos.2.contains('⌘'));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_ime_underline_cursor_width_fullwidth_at_eol_and_char_width_on_text() {
+        let ascii_w = 7.83f32;
+        let cjk_w = 13.0f32;
+
+        // At EOL / empty line (no character under cursor), IME underline must use full-width CJK advance
+        let eol_w = EditorView::resolve_ime_underline_width(None, cjk_w, ascii_w);
+        assert!((eol_w - cjk_w).abs() < 0.001, "EOL IME underline should match cjk_width_px");
+
+        // Fallback when cjk_width_px is degenerate (<= 0): 2x ASCII width
+        let fallback_w = EditorView::resolve_ime_underline_width(None, 0.0, 8.0);
+        assert!((fallback_w - 16.0).abs() < 0.001);
+
+        // Over an existing ASCII character: match that character's measured width (no bleed into next char)
+        let on_ascii_w = EditorView::resolve_ime_underline_width(Some(ascii_w), cjk_w, ascii_w);
+        assert!((on_ascii_w - ascii_w).abs() < 0.001);
+
+        // Over an existing CJK character: match full-width CJK measured width
+        let on_cjk_w = EditorView::resolve_ime_underline_width(Some(cjk_w), cjk_w, ascii_w);
+        assert!((on_cjk_w - cjk_w).abs() < 0.001);
+
+        // Guard: render_cursor_overlay must use resolve_ime_underline_width (not ascii_width_px fallback)
+        let src = include_str!("editor_view.rs").replace("\r\n", "\n");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            prod_src.contains("Self::resolve_ime_underline_width("),
+            "render_cursor_overlay must resolve IME underline width via resolve_ime_underline_width"
+        );
     }
 }

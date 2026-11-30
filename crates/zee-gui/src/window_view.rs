@@ -110,6 +110,14 @@ impl WindowView {
                 this.config.vi_mode = w_config.vi_mode;
                 menu_changed = true;
             }
+            if this.config.trim_trailing_whitespace != w_config.trim_trailing_whitespace {
+                this.config.trim_trailing_whitespace = w_config.trim_trailing_whitespace;
+                menu_changed = true;
+            }
+            if this.config.ensure_final_newline != w_config.ensure_final_newline {
+                this.config.ensure_final_newline = w_config.ensure_final_newline;
+                menu_changed = true;
+            }
             if this.config.theme != w_config.theme {
                 this.config.theme = w_config.theme.clone();
                 menu_changed = true;
@@ -1584,14 +1592,28 @@ impl WindowView {
 
         self.config.vi_mode = !self.config.vi_mode;
         let vi_mode = self.config.vi_mode;
+        let vp = window.viewport_size();
         self.workspace.update(cx, |w, cx| {
             w.config.vi_mode = vi_mode;
+            w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
             let word_wrap = w.config.word_wrap;
+            let tab_size = w.config.tab_size;
+            let m = w.viewport_metrics;
             for editor in w.editors.iter_mut() {
                 editor.vi_mode = if vi_mode { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
                 editor.selection = None;
                 editor.selection_anchor = None;
-                editor.ensure_cursor_visible(30, 80, word_wrap);
+                editor.ensure_cursor_visible_with_metrics(
+                    m.visible_lines,
+                    m.visible_cols,
+                    word_wrap,
+                    tab_size,
+                    m.wrap_width_px,
+                    m.ascii_width_px,
+                    m.cjk_width_px,
+                    None,
+                    false,
+                );
             }
             cx.notify();
         });
@@ -3397,7 +3419,7 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.edit.paste").to_string(), Some("Ctrl+V"), false, !has_editor, Paste {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.edit.find").to_string(), Some("Ctrl+F"), false, false, Find {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.edit.replace").to_string(), Some("Ctrl+H"), false, false, Replace {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_menu_item(self.i18n.get("menu.edit.replace").to_string(), Some("Ctrl+R"), false, false, Replace {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.edit.project_search").to_string(), Some("Ctrl+Shift+F"), false, false, ProjectSearch {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.edit.select_all").to_string(), Some("Ctrl+A"), false, !has_editor, SelectAll {}, fg, hover_bg, muted_fg, cx))

@@ -65,8 +65,8 @@ impl Default for Config {
             show_hidden: false,
             tab_size: 4,
             expand_tab: false,
-            trim_trailing_whitespace: true,
-            ensure_final_newline: true,
+            trim_trailing_whitespace: false,
+            ensure_final_newline: false,
             font_family: None,
             font_size: 12.0,
             line_height: 19.0,
@@ -671,6 +671,8 @@ plugin_registries = [
         assert_eq!(default_cfg.word_wrap, true);
         assert_eq!(default_cfg.tab_size, 4);
         assert_eq!(default_cfg.expand_tab, false);
+        assert_eq!(default_cfg.trim_trailing_whitespace, false);
+        assert_eq!(default_cfg.ensure_final_newline, false);
         assert_eq!(default_cfg.font_size, 12.0);
         assert_eq!(default_cfg.line_height, 19.0);
         assert_eq!(default_cfg.ui_font_size, 13.0);
@@ -688,6 +690,8 @@ plugin_registries = [
         assert_eq!(parsed.word_wrap, default_cfg.word_wrap, "word_wrap mismatch");
         assert_eq!(parsed.tab_size, default_cfg.tab_size, "tab_size mismatch");
         assert_eq!(parsed.expand_tab, default_cfg.expand_tab, "expand_tab mismatch");
+        assert_eq!(parsed.trim_trailing_whitespace, default_cfg.trim_trailing_whitespace, "trim_trailing_whitespace mismatch");
+        assert_eq!(parsed.ensure_final_newline, default_cfg.ensure_final_newline, "ensure_final_newline mismatch");
         assert_eq!(parsed.font_size, default_cfg.font_size, "font_size mismatch");
         assert_eq!(parsed.line_height, default_cfg.line_height, "line_height mismatch");
         assert_eq!(parsed.ui_font_size, default_cfg.ui_font_size, "ui_font_size mismatch");
@@ -700,6 +704,8 @@ plugin_registries = [
         assert_eq!(parsed_assets.language, default_cfg.language);
         assert_eq!(parsed_assets.sidebar_position, default_cfg.sidebar_position);
         assert_eq!(parsed_assets.ui_font_size, default_cfg.ui_font_size);
+        assert_eq!(parsed_assets.trim_trailing_whitespace, default_cfg.trim_trailing_whitespace);
+        assert_eq!(parsed_assets.ensure_final_newline, default_cfg.ensure_final_newline);
     }
 
     #[test]

@@ -91,6 +91,25 @@ tab_size = 4
 expand_tab = false
 
 
+# Remove trailing spaces/tabs from each line when saving a file.
+# Automatically skipped for Markdown files so trailing two-space hard line breaks
+# and in-progress list items (e.g. "- ") are preserved as typed.
+# Can also be toggled at runtime via File menu or Preferences.
+#
+# Type    : boolean  (true / false)
+# Default : false
+trim_trailing_whitespace = false
+
+
+# Ensure non-empty files end with a newline character when saving.
+# Automatically skipped for Markdown files.
+# Can also be toggled at runtime via File menu or Preferences.
+#
+# Type    : boolean  (true / false)
+# Default : false
+ensure_final_newline = false
+
+
 # Show sidebar (File tree and Markdown Outline).
 # Can also be toggzee at runtime via View > Sidebar (Cmd+B / Ctrl+B).
 #

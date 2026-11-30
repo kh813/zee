@@ -1,6 +1,6 @@
 [package]
 name = "zee-gui"
-version = "0.3.16"
+version = "0.3.17"
 edition = "2021"
 license.workspace = true
 authors.workspace = true
@@ -33,5 +33,5 @@ futures = "0.3"
 smol = "2.0"
 unicode-width = { workspace = true }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

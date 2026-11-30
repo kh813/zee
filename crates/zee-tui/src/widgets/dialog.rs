@@ -3066,12 +3066,17 @@ pub struct SettingsDialog {
     pub i18n_word_wrap: String,
     pub i18n_vi_mode: String,
     pub i18n_show_hidden: String,
+    pub i18n_trim_trailing_whitespace: String,
+    pub i18n_ensure_final_newline: String,
     pub i18n_include_prerelease: String,
     pub i18n_save: String,
     pub i18n_cancel: String,
 }
 
 impl SettingsDialog {
+    pub const SETTINGS_ROW_COUNT: usize = 12;
+    pub const BUTTON_ROW: usize = Self::SETTINGS_ROW_COUNT;
+
     pub fn new(config: zee_core::Config, themes: &[zee_core::theme::Theme], i18n: &zee_core::I18n) -> Self {
         let theme_list: Vec<(String, String)> = themes.iter().map(|t| {
             let id = t.meta.name.to_lowercase().replace(" ", "-");
@@ -3106,6 +3111,8 @@ impl SettingsDialog {
             i18n_word_wrap: i18n.get("menu.view.word_wrap").to_string(),
             i18n_vi_mode: i18n.get("menu.view.vi_mode").to_string(),
             i18n_show_hidden: i18n.get("sidebar.show_hidden").to_string(),
+            i18n_trim_trailing_whitespace: i18n.get("menu.file.trim_trailing_whitespace").to_string(),
+            i18n_ensure_final_newline: i18n.get("menu.file.ensure_final_newline").to_string(),
             i18n_include_prerelease: i18n.get("dialog.settings.include_prerelease").to_string(),
             i18n_save: i18n.get("dialog.save").to_string(),
             i18n_cancel: i18n.get("dialog.cancel").to_string(),
@@ -3251,7 +3258,9 @@ impl SettingsDialog {
             6 => self.config.word_wrap = !self.config.word_wrap,
             7 => self.config.vi_mode = !self.config.vi_mode,
             8 => self.config.show_hidden = !self.config.show_hidden,
-            9 => self.config.include_prerelease = !self.config.include_prerelease,
+            9 => self.config.trim_trailing_whitespace = !self.config.trim_trailing_whitespace,
+            10 => self.config.ensure_final_newline = !self.config.ensure_final_newline,
+            11 => self.config.include_prerelease = !self.config.include_prerelease,
             _ => {}
         }
     }
@@ -3263,7 +3272,7 @@ impl Dialog for SettingsDialog {
     }
 
     fn dimensions(&self) -> (u16, u16) {
-        (66, 15)
+        (68, 17)
     }
 
     fn render(&self, renderer: &mut Renderer, theme: &zee_core::theme::Theme, x: u16, y: u16, w: u16, h: u16) {
@@ -3294,7 +3303,7 @@ impl Dialog for SettingsDialog {
             format!("[ {}{} ▼ ]", truncated, " ".repeat(pad))
         };
 
-        let rows: [(&str, String); 10] = [
+        let rows: [(&str, String); Self::SETTINGS_ROW_COUNT] = [
             (&self.i18n_theme, format_dropdown_box(cur_theme_name, 16)),
             (&self.i18n_lang, format_dropdown_box(cur_lang_name, 16)),
             (&self.i18n_sidebar_pos, format_dropdown_box(cur_sidebar_pos, 16)),
@@ -3304,6 +3313,8 @@ impl Dialog for SettingsDialog {
             (&self.i18n_word_wrap, if self.config.word_wrap { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
             (&self.i18n_vi_mode, if self.config.vi_mode { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
             (&self.i18n_show_hidden, if self.config.show_hidden { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
+            (&self.i18n_trim_trailing_whitespace, if self.config.trim_trailing_whitespace { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
+            (&self.i18n_ensure_final_newline, if self.config.ensure_final_newline { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
             (&self.i18n_include_prerelease, if self.config.include_prerelease { "[ ON ]".to_string() } else { "[ OFF ]".to_string() }),
         ];
 
@@ -3322,14 +3333,14 @@ impl Dialog for SettingsDialog {
             let mut cur_x = x + 3;
             for c in label.chars() {
                 let cw = c.width().unwrap_or(0) as u16;
-                if cur_x + cw < x + 28 {
+                if cur_x + cw < x + 36 {
                     renderer.set_cell(cur_x, row_y, Cell { ch: c, bg: row_bg, fg: row_fg, bold: is_sel, width: cw as u8, ..Default::default() });
                     cur_x += cw;
                 }
             }
 
             // Draw value
-            let mut val_x = x + 29;
+            let mut val_x = x + 37;
             for c in val.chars() {
                 let cw = c.width().unwrap_or(0) as u16;
                 if val_x + cw <= x + w - 3 {
@@ -3339,9 +3350,9 @@ impl Dialog for SettingsDialog {
             }
         }
 
-        // Row 10: Buttons
-        let btn_y = y + 2 + 10 as u16;
-        let is_btn_row = self.selected_row == 10;
+        // Button row
+        let btn_y = y + 2 + Self::BUTTON_ROW as u16;
+        let is_btn_row = self.selected_row == Self::BUTTON_ROW;
 
         // Button 1: Save
         let save_str = format!(" [ {} ] ", self.i18n_save);
@@ -3532,12 +3543,12 @@ impl Dialog for SettingsDialog {
                 if self.selected_row > 0 {
                     self.selected_row -= 1;
                 } else {
-                    self.selected_row = 10;
+                    self.selected_row = Self::BUTTON_ROW;
                 }
                 DialogResult::Pending
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
-                if self.selected_row < 10 {
+                if self.selected_row < Self::BUTTON_ROW {
                     self.selected_row += 1;
                 } else {
                     self.selected_row = 0;
@@ -3545,7 +3556,7 @@ impl Dialog for SettingsDialog {
                 DialogResult::Pending
             }
             KeyCode::Tab => {
-                if self.selected_row < 10 {
+                if self.selected_row < Self::BUTTON_ROW {
                     self.selected_row += 1;
                 } else {
                     self.selected_row = 0;
@@ -3556,12 +3567,12 @@ impl Dialog for SettingsDialog {
                 if self.selected_row > 0 {
                     self.selected_row -= 1;
                 } else {
-                    self.selected_row = 10;
+                    self.selected_row = Self::BUTTON_ROW;
                 }
                 DialogResult::Pending
             }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H') => {
-                if self.selected_row == 10 {
+                if self.selected_row == Self::BUTTON_ROW {
                     self.selected_btn = 0;
                 } else {
                     self.cycle_row(self.selected_row, false);
@@ -3569,7 +3580,7 @@ impl Dialog for SettingsDialog {
                 DialogResult::Pending
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L') => {
-                if self.selected_row == 10 {
+                if self.selected_row == Self::BUTTON_ROW {
                     self.selected_btn = 1;
                 } else {
                     self.cycle_row(self.selected_row, true);
@@ -3581,7 +3592,7 @@ impl Dialog for SettingsDialog {
                     // Open pseudo pull-down menu for multi-choice settings
                     self.open_dropdown(self.selected_row);
                     DialogResult::Pending
-                } else if self.selected_row < 10 {
+                } else if self.selected_row < Self::SETTINGS_ROW_COUNT {
                     // Toggle boolean settings
                     self.cycle_row(self.selected_row, true);
                     DialogResult::Pending
@@ -3598,7 +3609,7 @@ impl Dialog for SettingsDialog {
                 if self.selected_row < 4 {
                     self.open_dropdown(self.selected_row);
                     DialogResult::Pending
-                } else if self.selected_row < 10 {
+                } else if self.selected_row < Self::SETTINGS_ROW_COUNT {
                     self.cycle_row(self.selected_row, true);
                     DialogResult::Pending
                 } else {
@@ -3690,7 +3701,9 @@ impl Dialog for SettingsDialog {
                 if mx >= x && mx < x + w && my >= y && my < y + h {
                     let rel_y = my.saturating_sub(y);
                     let rel_x = mx.saturating_sub(x);
-                    if (2..=11).contains(&rel_y) {
+                    let last_setting_rel_y = 2 + (Self::SETTINGS_ROW_COUNT as u16) - 1;
+                    let btn_rel_y = 2 + Self::BUTTON_ROW as u16;
+                    if (2..=last_setting_rel_y).contains(&rel_y) {
                         let row = (rel_y - 2) as usize;
                         self.selected_row = row;
                         if row < 2 {
@@ -3707,8 +3720,8 @@ impl Dialog for SettingsDialog {
                             self.cycle_row(row, true);
                         }
                         return DialogResult::Pending;
-                    } else if rel_y == 12 {
-                        self.selected_row = 10;
+                    } else if rel_y == btn_rel_y {
+                        self.selected_row = Self::BUTTON_ROW;
                         let mid_x = w / 2;
                         if rel_x < mid_x {
                             self.selected_btn = 0;
@@ -4648,14 +4661,26 @@ mod tests {
         dialog.handle_key(make_key(KeyCode::Right));
         assert_eq!(dialog.config.tab_size, 8);
 
-        // Navigate to Buttons row (row 10)
+        // Toggle trim_trailing_whitespace (row 9) and ensure_final_newline (row 10) from default false -> true
+        assert!(!dialog.config.trim_trailing_whitespace);
+        assert!(!dialog.config.ensure_final_newline);
+        dialog.selected_row = 9;
+        dialog.handle_key(make_key(KeyCode::Enter));
+        assert!(dialog.config.trim_trailing_whitespace);
         dialog.selected_row = 10;
+        dialog.handle_key(make_key(KeyCode::Enter));
+        assert!(dialog.config.ensure_final_newline);
+
+        // Navigate to Buttons row
+        dialog.selected_row = SettingsDialog::BUTTON_ROW;
         dialog.selected_btn = 0; // Save & Apply
 
         match dialog.handle_key(make_key(KeyCode::Enter)) {
             DialogResult::Ok(Action::SaveSettings(new_cfg)) => {
                 assert_eq!(new_cfg.sidebar_position, "right");
                 assert_eq!(new_cfg.tab_size, 8);
+                assert!(new_cfg.trim_trailing_whitespace);
+                assert!(new_cfg.ensure_final_newline);
             }
             _ => panic!("Expected Action::SaveSettings"),
         }

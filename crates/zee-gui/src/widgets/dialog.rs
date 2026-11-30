@@ -2070,6 +2070,8 @@ impl Dialog {
                 let expand_tab = workspace.config.expand_tab;
                 let line_numbers = workspace.config.line_numbers;
                 let word_wrap = workspace.config.word_wrap;
+                let trim_trailing_whitespace = workspace.config.trim_trailing_whitespace;
+                let ensure_final_newline = workspace.config.ensure_final_newline;
                 let sidebar_position = workspace.config.sidebar_position.clone();
                 let include_prerelease = workspace.config.include_prerelease;
 
@@ -2959,6 +2961,102 @@ impl Dialog {
                                      })
                              )
                      )
+                    // Save Formatting Toggles (opt-in; Markdown always skipped)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .pt_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(with_alpha(fg, 0.75))
+                                            .child(self.i18n.get("menu.file.trim_trailing_whitespace").to_string())
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(24.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if trim_trailing_whitespace { accent } else { chip_border })
+                                            .bg(if trim_trailing_whitespace { chip_active_bg } else { chip_bg })
+                                            .text_size(px(11.5))
+                                            .font_weight(if trim_trailing_whitespace { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                this.workspace.update(cx, |w, cx| {
+                                                    w.config.trim_trailing_whitespace = !w.config.trim_trailing_whitespace;
+                                                    let _ = zee_core::config::Config::write_key(
+                                                        "trim_trailing_whitespace",
+                                                        if w.config.trim_trailing_whitespace { "true" } else { "false" },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(if trim_trailing_whitespace { "✓ ON" } else { "OFF" })
+                                    )
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(with_alpha(fg, 0.75))
+                                            .child(self.i18n.get("menu.file.ensure_final_newline").to_string())
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(24.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if ensure_final_newline { accent } else { chip_border })
+                                            .bg(if ensure_final_newline { chip_active_bg } else { chip_bg })
+                                            .text_size(px(11.5))
+                                            .font_weight(if ensure_final_newline { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                this.workspace.update(cx, |w, cx| {
+                                                    w.config.ensure_final_newline = !w.config.ensure_final_newline;
+                                                    let _ = zee_core::config::Config::write_key(
+                                                        "ensure_final_newline",
+                                                        if w.config.ensure_final_newline { "true" } else { "false" },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(if ensure_final_newline { "✓ ON" } else { "OFF" })
+                                    )
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(with_alpha(fg, 0.55))
+                                    .child(self.i18n.get("dialog.settings.save_cleanup_markdown_note").to_string())
+                            )
+                    )
                     // Update Channel / Pre-release Toggle Row
                     .child(
                         div()
@@ -3107,7 +3205,9 @@ impl Dialog {
                                             w.config.line_height = 19.0;
                                             w.config.ui_font_size = 13.0;
                                             w.config.tab_size = 4;
-                                            w.config.expand_tab = true;
+                                            w.config.expand_tab = false;
+                                            w.config.trim_trailing_whitespace = false;
+                                            w.config.ensure_final_newline = false;
                                             w.config.sidebar_position = "right".to_string();
                                             w.config.language = "auto".to_string();
                                             let _ = zee_core::config::Config::write_key("language", "auto");
@@ -3116,7 +3216,9 @@ impl Dialog {
                                             let _ = zee_core::config::Config::write_key("line_height", "19.0");
                                             let _ = zee_core::config::Config::write_key("ui_font_size", "13.0");
                                             let _ = zee_core::config::Config::write_key("tab_size", "4");
-                                            let _ = zee_core::config::Config::write_key("expand_tab", "true");
+                                            let _ = zee_core::config::Config::write_key("expand_tab", "false");
+                                            let _ = zee_core::config::Config::write_key("trim_trailing_whitespace", "false");
+                                            let _ = zee_core::config::Config::write_key("ensure_final_newline", "false");
                                             let _ = zee_core::config::Config::write_key("sidebar_position", "right");
                                             cx.notify();
                                         });

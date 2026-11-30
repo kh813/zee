@@ -28,6 +28,27 @@ pub struct TabDisplayLabel {
     pub full_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorViewportMetrics {
+    pub visible_lines: usize,
+    pub visible_cols: usize,
+    pub wrap_width_px: f32,
+    pub ascii_width_px: f32,
+    pub cjk_width_px: f32,
+}
+
+impl Default for EditorViewportMetrics {
+    fn default() -> Self {
+        Self {
+            visible_lines: 30,
+            visible_cols: 80,
+            wrap_width_px: 800.0,
+            ascii_width_px: 8.0,
+            cjk_width_px: 16.0,
+        }
+    }
+}
+
 const MAX_CLOSED_TABS_HISTORY: usize = 20;
 
 pub struct Workspace {
@@ -48,6 +69,9 @@ pub struct Workspace {
     pub plugins_version: usize,
     pub modal_open: bool,
     pub available_update: Option<String>,
+    pub viewport_metrics: EditorViewportMetrics,
+    pub find_panel_visible: bool,
+    pub find_panel_replace_mode: bool,
 }
 
 impl Workspace {
@@ -108,7 +132,321 @@ impl Workspace {
             plugins_version: 0,
             modal_open: false,
             available_update: zee_core::selfupdate::get_cached_available_update(),
+            viewport_metrics: EditorViewportMetrics::default(),
+            find_panel_visible: false,
+            find_panel_replace_mode: false,
         }
+    }
+
+    /// Computes accurate editor viewport metrics (visible lines, visible columns, and wrap width)
+    /// from the window dimensions and active chrome (tab bar, menu bar, find/replace panel,
+    /// status bar, vi command line, sidebar, and line-number gutter).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_editor_viewport_metrics(
+        viewport_width_px: f32,
+        viewport_height_px: f32,
+        line_height_px: f32,
+        sidebar_visible: bool,
+        line_numbers: bool,
+        vi_mode: bool,
+        find_panel_visible: bool,
+        find_panel_replace_mode: bool,
+        ascii_width_px: f32,
+        cjk_width_px: f32,
+    ) -> EditorViewportMetrics {
+        let line_h = line_height_px.max(1.0);
+        let ascii_w = if ascii_width_px > 0.0 { ascii_width_px } else { 8.0 };
+        let cjk_w = if cjk_width_px > 0.0 { cjk_width_px } else { ascii_w * 2.0 };
+
+        let tab_bar_height = 36.0f32;
+        #[cfg(not(target_os = "macos"))]
+        let menu_bar_height = 28.0f32;
+        #[cfg(target_os = "macos")]
+        let menu_bar_height = 0.0f32;
+        let status_bar_height = if vi_mode { 46.0f32 } else { 24.0f32 };
+        let find_panel_height = if !find_panel_visible {
+            0.0f32
+        } else if find_panel_replace_mode {
+            80.0f32
+        } else {
+            46.0f32
+        };
+
+        let chrome_height = tab_bar_height + menu_bar_height + status_bar_height + find_panel_height;
+        let editor_height = (viewport_height_px - chrome_height).max(line_h);
+        let visible_lines = (editor_height / line_h).floor().max(1.0) as usize;
+
+        let sidebar_width = if sidebar_visible { 240.0f32 } else { 0.0f32 };
+        let gutter_width = if line_numbers { 52.0f32 } else { 0.0f32 };
+        let text_left_padding = if line_numbers { 6.0f32 } else { 0.0f32 };
+        let wrap_width_px = (viewport_width_px - sidebar_width - gutter_width - text_left_padding - 16.0).max(100.0);
+        let visible_cols = (wrap_width_px / ascii_w).floor().max(1.0) as usize;
+
+        EditorViewportMetrics {
+            visible_lines,
+            visible_cols,
+            wrap_width_px,
+            ascii_width_px: ascii_w,
+            cjk_width_px: cjk_w,
+        }
+    }
+
+    pub fn sync_font_metrics(&mut self, ascii_width_px: f32, cjk_width_px: f32) {
+        if ascii_width_px > 0.0 {
+            self.viewport_metrics.ascii_width_px = ascii_width_px;
+        }
+        if cjk_width_px > 0.0 {
+            self.viewport_metrics.cjk_width_px = cjk_width_px;
+        }
+    }
+
+    pub fn sync_viewport_from_window_size(&mut self, viewport_width_px: f32, viewport_height_px: f32) {
+        self.viewport_metrics = Self::compute_editor_viewport_metrics(
+            viewport_width_px,
+            viewport_height_px,
+            self.config.line_height,
+            self.sidebar_visible,
+            self.config.line_numbers,
+            self.config.vi_mode,
+            self.find_panel_visible,
+            self.find_panel_replace_mode,
+            self.viewport_metrics.ascii_width_px,
+            self.viewport_metrics.cjk_width_px,
+        );
+    }
+
+    pub fn ensure_active_editor_cursor_visible(&mut self, center_if_offscreen: bool) {
+        self.ensure_active_editor_range_visible(None, center_if_offscreen);
+    }
+
+    pub fn ensure_active_editor_range_visible(
+        &mut self,
+        visible_range: Option<std::ops::Range<usize>>,
+        center_if_offscreen: bool,
+    ) {
+        let word_wrap = self.config.word_wrap;
+        let tab_size = self.config.tab_size;
+        let m = self.viewport_metrics;
+        if let Some(editor) = self.active_editor_mut() {
+            editor.ensure_cursor_visible_with_metrics(
+                m.visible_lines,
+                m.visible_cols,
+                word_wrap,
+                tab_size,
+                m.wrap_width_px,
+                m.ascii_width_px,
+                m.cjk_width_px,
+                visible_range,
+                center_if_offscreen,
+            );
+        }
+    }
+
+    /// Runs a search in the active editor, selects the first match at or after the current
+    /// cursor (wrapping to the top if none), and scrolls the viewport so the match is visible.
+    pub fn run_search(&mut self, query: &zee_core::search::SearchQuery) -> usize {
+        let matched_range = {
+            let editor = match self.active_editor_mut() {
+                Some(e) => e,
+                None => return 0,
+            };
+            if query.pattern.is_empty() {
+                editor.find_results.clear();
+                editor.current_match_idx = None;
+                editor.selection = None;
+                editor.selection_anchor = None;
+                return 0;
+            }
+            editor.find_results = editor.search(query);
+            if !editor.find_results.is_empty() {
+                let cursor = editor.cursor;
+                let idx = editor
+                    .find_results
+                    .iter()
+                    .position(|m| m.char_range.start >= cursor)
+                    .unwrap_or(0);
+                editor.current_match_idx = Some(idx);
+                let range = editor.find_results[idx].char_range.clone();
+                editor.cursor = range.start;
+                editor.selection = Some(range.clone());
+                editor.selection_anchor = None;
+                Some((editor.find_results.len(), range))
+            } else {
+                editor.current_match_idx = None;
+                editor.selection = None;
+                editor.selection_anchor = None;
+                None
+            }
+        };
+
+        if let Some((count, range)) = matched_range {
+            self.ensure_active_editor_range_visible(Some(range), true);
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Jumps to the next search match in the active editor and scrolls it into view.
+    pub fn search_next(&mut self) -> Option<usize> {
+        let target = {
+            let editor = self.active_editor_mut()?;
+            if editor.find_results.is_empty() {
+                return None;
+            }
+            let idx = match editor.current_match_idx {
+                Some(i) => (i + 1) % editor.find_results.len(),
+                None => 0,
+            };
+            editor.current_match_idx = Some(idx);
+            let range = editor.find_results[idx].char_range.clone();
+            editor.cursor = range.start;
+            editor.selection = Some(range.clone());
+            editor.selection_anchor = None;
+            (idx, range)
+        };
+        self.ensure_active_editor_range_visible(Some(target.1), true);
+        Some(target.0)
+    }
+
+    /// Jumps to the previous search match in the active editor and scrolls it into view.
+    pub fn search_prev(&mut self) -> Option<usize> {
+        let target = {
+            let editor = self.active_editor_mut()?;
+            if editor.find_results.is_empty() {
+                return None;
+            }
+            let idx = match editor.current_match_idx {
+                Some(i) => {
+                    if i == 0 {
+                        editor.find_results.len() - 1
+                    } else {
+                        i - 1
+                    }
+                }
+                None => editor.find_results.len() - 1,
+            };
+            editor.current_match_idx = Some(idx);
+            let range = editor.find_results[idx].char_range.clone();
+            editor.cursor = range.start;
+            editor.selection = Some(range.clone());
+            editor.selection_anchor = None;
+            (idx, range)
+        };
+        self.ensure_active_editor_range_visible(Some(target.1), true);
+        Some(target.0)
+    }
+
+    /// Replaces the currently selected match in the active editor, re-runs the search to advance
+    /// to the next match, and ensures the next match (or replaced position when no matches remain)
+    /// is scrolled into view.
+    pub fn replace_current(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> bool {
+        let replaced = {
+            let editor = match self.active_editor_mut() {
+                Some(e) => e,
+                None => return false,
+            };
+            if let Some(idx) = editor.current_match_idx {
+                if idx < editor.find_results.len() {
+                    let m = editor.find_results[idx].clone();
+                    if m.char_range.end <= editor.rope.len_chars() {
+                        editor.replace(m.char_range, replace_text);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        let remaining = self.run_search(query);
+        if replaced && remaining == 0 {
+            self.ensure_active_editor_cursor_visible(true);
+        }
+        replaced
+    }
+
+    /// Replaces all occurrences matching `query` in the active editor and scrolls the viewport
+    /// so the resulting position (or next remaining match) is visible and scroll bounds are valid.
+    pub fn replace_all(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> usize {
+        let count = {
+            let editor = match self.active_editor_mut() {
+                Some(e) => e,
+                None => return 0,
+            };
+            if query.pattern.is_empty() {
+                editor.find_results.clear();
+                editor.current_match_idx = None;
+                editor.selection = None;
+                return 0;
+            }
+            let results = editor.search(query);
+            let count = results.len();
+            for m in results.into_iter().rev() {
+                editor.replace(m.char_range, replace_text);
+            }
+            count
+        };
+
+        let remaining = self.run_search(query);
+        if count > 0 && remaining == 0 {
+            self.ensure_active_editor_cursor_visible(true);
+        }
+        count
+    }
+
+    /// Vi `*` / `#` word search at cursor with automatic scrolling to the matched word.
+    pub fn vi_search_word_at_cursor(&mut self, forward: bool) {
+        let sel = {
+            let editor = match self.active_editor_mut() {
+                Some(e) => e,
+                None => return,
+            };
+            editor.search_word_at_cursor(forward);
+            editor.selection.clone()
+        };
+        if sel.is_some() {
+            self.ensure_active_editor_range_visible(sel, true);
+        } else {
+            self.ensure_active_editor_cursor_visible(false);
+        }
+    }
+
+    /// Vi `:s///` range substitution with automatic scrolling to the substituted line.
+    pub fn vi_substitute_range(
+        &mut self,
+        range: zee_core::ExRange,
+        pattern: &str,
+        replacement: &str,
+        global: bool,
+        ignore_case: bool,
+    ) -> Result<usize, String> {
+        let result = {
+            let editor = match self.active_editor_mut() {
+                Some(e) => e,
+                None => return Ok(0),
+            };
+            let (start_l, end_l) = match range {
+                zee_core::ExRange::CurrentLine => {
+                    let (cur_l, _) = editor.char_to_line_col(editor.cursor);
+                    (cur_l + 1, cur_l + 1)
+                }
+                zee_core::ExRange::EntireBuffer => (1, editor.line_count()),
+                zee_core::ExRange::LineRange(s, e) => (s, e),
+            };
+            editor.substitute_range(start_l, end_l, pattern, replacement, global, ignore_case)
+        };
+
+        if let Ok(count) = result {
+            if count > 0 {
+                self.ensure_active_editor_cursor_visible(true);
+            }
+        }
+        result
     }
 
 
@@ -264,9 +602,10 @@ impl Workspace {
     pub fn save_as_active_editor<P: AsRef<std::path::Path>>(&mut self, path: P) -> anyhow::Result<()> {
         let trim = self.config.trim_trailing_whitespace;
         let ensure_nl = self.config.ensure_final_newline;
+        let path_ref = path.as_ref();
         if let Some(editor) = self.active_editor_mut() {
-            editor.cleanup_on_save(trim, ensure_nl);
-            editor.save_as(path)
+            editor.cleanup_on_save_for_path(Some(path_ref), trim, ensure_nl);
+            editor.save_as(path_ref)
         } else {
             anyhow::bail!("No active editor")
         }
@@ -2723,6 +3062,496 @@ mod tests {
         assert_eq!(restored_2.editors.len(), 1);
         assert!(restored_2.editors[0].is_modified());
         assert_eq!(restored_2.editors[0].rope.to_string(), "# Two\ndraft");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_gui_search_and_navigation_auto_scrolls_into_viewport() {
+        let mut config = Config::default();
+        config.word_wrap = false;
+        config.line_height = 20.0;
+        let mut ws = Workspace::new(config);
+        ws.sidebar_visible = false;
+        ws.find_panel_visible = true;
+        ws.find_panel_replace_mode = false;
+        ws.sync_font_metrics(8.0, 16.0);
+        // Window 600x400 with FindPanel open -> visible_lines is well below 20 (strictly < hardcoded 30)
+        ws.sync_viewport_from_window_size(600.0, 400.0);
+        let vis_lines = ws.viewport_metrics.visible_lines;
+        let vis_cols = ws.viewport_metrics.visible_cols;
+        assert!(vis_lines < 20, "Small window with FindPanel should have < 20 visible lines, got {}", vis_lines);
+        assert!(vis_lines >= 10);
+
+        // Build 200-line document with matches at lines 19 (offscreen in small window!), 100, and 180
+        let mut lines: Vec<String> = (0..200).map(|i| format!("Line {:03}: normal content", i)).collect();
+        lines[19] = "Line 019: first NEEDLE match".to_string();
+        lines[100] = "Line 100: middle NEEDLE match".to_string();
+        lines[180] = "Line 180: bottom NEEDLE match".to_string();
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, &lines.join("\n"));
+            ed.cursor = 0;
+            ed.scroll_row = 0;
+        }
+
+        let query = zee_core::search::SearchQuery {
+            pattern: "NEEDLE".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+
+        // 1. Initial search jumps to line 19 and scrolls it into the actual viewport
+        assert_eq!(ws.run_search(&query), 3);
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 19);
+            assert_eq!(ed.current_match_idx, Some(0));
+            assert!(
+                ed.scroll_row <= line && line < ed.scroll_row + vis_lines,
+                "Match on line 19 must be visible inside [{}..{}), scroll_row={}",
+                ed.scroll_row, ed.scroll_row + vis_lines, ed.scroll_row
+            );
+        }
+
+        // 2. Next -> line 100, auto-scrolled into viewport
+        assert_eq!(ws.search_next(), Some(1));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 100);
+            assert!(ed.scroll_row <= line && line < ed.scroll_row + vis_lines);
+        }
+
+        // 3. Next -> line 180, auto-scrolled into viewport
+        assert_eq!(ws.search_next(), Some(2));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 180);
+            assert!(ed.scroll_row <= line && line < ed.scroll_row + vis_lines);
+        }
+
+        // 4. Next wraps back to line 19 -> scrolls back up into viewport
+        assert_eq!(ws.search_next(), Some(0));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 19);
+            assert!(ed.scroll_row <= line && line < ed.scroll_row + vis_lines);
+        }
+
+        // 5. Prev wraps to line 180 -> scrolls down into viewport
+        assert_eq!(ws.search_prev(), Some(2));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 180);
+            assert!(ed.scroll_row <= line && line < ed.scroll_row + vis_lines);
+        }
+
+        // 6. Horizontal scroll on long ASCII & CJK lines (word_wrap = false)
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            let len = ed.rope.len_chars();
+            ed.delete(0..len);
+            let long_ascii = format!("{}FAR_RIGHT_MATCH", "x".repeat(vis_cols + 40));
+            let long_cjk = format!("{}日本語ターゲット", "あ".repeat(vis_cols));
+            ed.insert(0, &format!("{}\n{}\n", long_ascii, long_cjk));
+            ed.cursor = 0;
+            ed.scroll_row = 0;
+            ed.scroll_col = 0;
+        }
+        let q_ascii = zee_core::search::SearchQuery {
+            pattern: "FAR_RIGHT_MATCH".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.run_search(&q_ascii), 1);
+        {
+            let ed = ws.active_editor().unwrap();
+            let start_col = vis_cols + 40;
+            let end_col = start_col + "FAR_RIGHT_MATCH".len();
+            assert!(ed.scroll_col <= start_col && end_col <= ed.scroll_col + vis_cols,
+                "Horizontal match {}..{} must fit inside [{}..{})",
+                start_col, end_col, ed.scroll_col, ed.scroll_col + vis_cols);
+        }
+
+        let q_cjk = zee_core::search::SearchQuery {
+            pattern: "日本語ターゲット".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.run_search(&q_cjk), 1);
+        {
+            let ed = ws.active_editor().unwrap();
+            let start_vcol = vis_cols * 2;
+            let end_vcol = start_vcol + "日本語ターゲット".chars().count() * 2;
+            assert!(ed.scroll_col <= start_vcol && end_vcol <= ed.scroll_col + vis_cols,
+                "CJK horizontal match visual cols {}..{} must fit inside [{}..{})",
+                start_vcol, end_vcol, ed.scroll_col, ed.scroll_col + vis_cols);
+        }
+
+        // 7. Word wrap enabled: search match pushed below viewport by wrapped lines must auto-scroll
+        ws.config.word_wrap = true;
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            let len = ed.rope.len_chars();
+            ed.delete(0..len);
+            let mut wrapped = Vec::new();
+            for i in 0..8 {
+                wrapped.push(format!("W{:02} {}", i, "z".repeat(vis_cols * 4)));
+            }
+            wrapped.push("WRAPPED_TARGET".to_string());
+            ed.insert(0, &wrapped.join("\n"));
+            ed.cursor = 0;
+            ed.scroll_row = 0;
+        }
+        let q_wrap = zee_core::search::SearchQuery {
+            pattern: "WRAPPED_TARGET".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.run_search(&q_wrap), 1);
+        {
+            let ed = ws.active_editor().unwrap();
+            let m = ws.viewport_metrics;
+            assert_eq!(ed.scroll_col, 0);
+            assert!(ed.scroll_row > 0, "Word-wrapped match must advance scroll_row");
+            let mut vrows = 0;
+            for l in ed.scroll_row..8 {
+                vrows += ed.wrap_line_px(l, m.wrap_width_px, m.ascii_width_px, m.cjk_width_px, ws.config.tab_size).len().max(1);
+            }
+            assert!(vrows < m.visible_lines, "Match at line 8 must appear within visible_lines={}, got vrow={}", m.visible_lines, vrows);
+        }
+    }
+
+    #[test]
+    fn test_gui_replace_replace_all_and_vi_search_substitute_auto_scroll() {
+        let mut config = Config::default();
+        config.word_wrap = false;
+        config.line_height = 20.0;
+        let mut ws = Workspace::new(config);
+        ws.sidebar_visible = false;
+        ws.find_panel_visible = true;
+        ws.find_panel_replace_mode = true;
+        ws.sync_font_metrics(8.0, 16.0);
+        ws.sync_viewport_from_window_size(640.0, 420.0);
+        let vis_lines = ws.viewport_metrics.visible_lines;
+
+        let mut lines: Vec<String> = (0..200).map(|i| format!("Row {:03}: filler", i)).collect();
+        lines[10] = "Row 010: OLD_TOKEN first".to_string();
+        lines[80] = "Row 080: OLD_TOKEN second".to_string();
+        lines[160] = "Row 160: OLD_TOKEN third".to_string();
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, &lines.join("\n"));
+            // Position cursor at line 75 so initial search picks match on line 80 (index 1)
+            ed.cursor = ed.line_col_to_char(75, 0);
+            ed.scroll_row = 70;
+        }
+
+        let query = zee_core::search::SearchQuery {
+            pattern: "OLD_TOKEN".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+
+        assert_eq!(ws.run_search(&query), 3);
+        assert_eq!(ws.active_editor().unwrap().current_match_idx, Some(1));
+        assert_eq!(ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0, 80);
+
+        // 1. Replace current (line 80) -> must advance to line 160 (NOT jump back to line 10) and auto-scroll
+        assert!(ws.replace_current(&query, "NEW_TOKEN"));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 160, "Replace must advance to next match at line 160");
+            assert!(ed.scroll_row <= 160 && 160 < ed.scroll_row + vis_lines,
+                "Next match on line 160 must be scrolled into viewport");
+            assert!(ed.rope.line(80).to_string().contains("NEW_TOKEN"));
+        }
+
+        // 2. Replace current (line 160) -> wraps to remaining match on line 10 and scrolls up
+        assert!(ws.replace_current(&query, "NEW_TOKEN"));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 10, "Replace must wrap to remaining match at line 10");
+            assert!(ed.scroll_row <= 10 && 10 < ed.scroll_row + vis_lines);
+        }
+
+        // 3. Replace final match (line 10) -> 0 matches remain, replaced position stays visible
+        ws.active_editor_mut().unwrap().scroll_row = 150; // simulate user scrolled away before clicking Replace
+        assert!(ws.replace_current(&query, "NEW_TOKEN"));
+        {
+            let ed = ws.active_editor().unwrap();
+            assert!(ed.find_results.is_empty());
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 10);
+            assert!(ed.scroll_row <= 10 && 10 < ed.scroll_row + vis_lines,
+                "Final replacement position must be scrolled into viewport even when 0 matches remain");
+        }
+
+        // 4. Replacement text containing the search query ("foo" -> "foobar") must advance without looping
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            let len = ed.rope.len_chars();
+            ed.delete(0..len);
+            let mut l: Vec<String> = (0..120).map(|i| format!("L{:03}", i)).collect();
+            l[5] = "L005 foo".to_string();
+            l[95] = "L095 foo".to_string();
+            ed.insert(0, &l.join("\n"));
+            ed.cursor = 0;
+            ed.scroll_row = 0;
+        }
+        let q_foo = zee_core::search::SearchQuery {
+            pattern: "foo".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.run_search(&q_foo), 2);
+        assert!(ws.replace_current(&q_foo, "foobar"));
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 95, "Replacing 'foo' with 'foobar' must advance to line 95");
+            assert!(ed.scroll_row <= 95 && 95 < ed.scroll_row + vis_lines);
+        }
+
+        // 5. Replace All offscreen + shrinking document must keep viewport valid and visible
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            let len = ed.rope.len_chars();
+            ed.delete(0..len);
+            let mut l: Vec<String> = (0..150).map(|i| format!("Item {:03}", i)).collect();
+            l[140] = "Item 140: ZZZ".to_string();
+            ed.insert(0, &l.join("\n"));
+            ed.cursor = 0;
+            ed.scroll_row = 0;
+        }
+        let q_zzz = zee_core::search::SearchQuery {
+            pattern: "ZZZ".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.replace_all(&q_zzz, "AAA"), 1);
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 140);
+            assert!(ed.scroll_row <= 140 && 140 < ed.scroll_row + vis_lines,
+                "Replace All must scroll to replaced position on line 140");
+        }
+
+        // Replace All that deletes many lines using regex must clamp scroll_row within new line count
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.scroll_row = 130;
+        }
+        let q_multiline = zee_core::search::SearchQuery {
+            pattern: r"Item \d+.*\n?".to_string(),
+            flags: zee_core::search::SearchFlags {
+                match_case: true,
+                whole_word: false,
+                use_regex: true,
+            },
+        };
+        assert!(ws.replace_all(&q_multiline, "") > 0);
+        {
+            let ed = ws.active_editor().unwrap();
+            assert!(ed.scroll_row < ed.line_count(),
+                "scroll_row={} must be clamped below line_count={}", ed.scroll_row, ed.line_count());
+        }
+
+        // 6. Vi `*`, `#`, and `:s///` must auto-scroll to matched / substituted offscreen lines
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            let len = ed.rope.len_chars();
+            ed.delete(0..len);
+            let mut l: Vec<String> = (0..180).map(|i| format!("line_{:03} plain", i)).collect();
+            l[2] = "line_002 alpha_word".to_string();
+            l[150] = "line_150 alpha_word".to_string();
+            ed.insert(0, &l.join("\n"));
+            ed.cursor = ed.line_col_to_char(2, 10); // on "alpha_word"
+            ed.scroll_row = 0;
+        }
+        ws.vi_search_word_at_cursor(true);
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 150);
+            assert!(ed.scroll_row <= 150 && 150 < ed.scroll_row + vis_lines,
+                "Vi '*' search must auto-scroll to line 150");
+        }
+        ws.vi_search_word_at_cursor(false);
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 2);
+            assert!(ed.scroll_row <= 2 && 2 < ed.scroll_row + vis_lines,
+                "Vi '#' search must auto-scroll back to line 2");
+        }
+
+        // Vi `:151,151s/alpha_word/beta_word/` (1-based line 151 = 0-based line 150) while viewing line 2 -> scrolls to line 150
+        let count = ws
+            .vi_substitute_range(zee_core::ExRange::LineRange(151, 151), "alpha_word", "beta_word", true, false)
+            .unwrap();
+        assert_eq!(count, 1);
+        {
+            let ed = ws.active_editor().unwrap();
+            let (line, _) = ed.char_to_line_col(ed.cursor);
+            assert_eq!(line, 150);
+            assert!(ed.scroll_row <= line && line < ed.scroll_row + vis_lines);
+        }
+    }
+
+    #[test]
+    fn test_gui_find_panel_and_editor_view_scroll_wiring_guard() {
+        let find_panel_src = include_str!("widgets/find_panel.rs").replace("\r\n", "\n");
+        assert!(
+            !find_panel_src.contains("self.workspace.update(cx, |w, _|"),
+            "FindPanel must notify workspace (|w, cx| ... cx.notify()) on every search/replace update so EditorView repaints immediately"
+        );
+        for required in [
+            "w.sync_viewport_from_window_size(",
+            "w.run_search(&query)",
+            "w.search_next()",
+            "w.search_prev()",
+            "w.replace_current(&query, &replace_text)",
+            "w.replace_all(&query, &replace_text)",
+        ] {
+            assert!(
+                find_panel_src.contains(required),
+                "FindPanel must delegate to `{}` for viewport-aware auto-scroll",
+                required
+            );
+        }
+
+        let editor_view_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        for required in [
+            "w.search_next();",
+            "w.search_prev();",
+            "w.vi_search_word_at_cursor(true);",
+            "w.vi_search_word_at_cursor(false);",
+            "w.vi_substitute_range(",
+        ] {
+            assert!(
+                editor_view_src.contains(required),
+                "EditorView must delegate Vi search/substitute to `{}` so matches auto-scroll into view",
+                required
+            );
+        }
+    }
+
+    #[test]
+    fn test_linux_gui_compatibility_guards() {
+        let gui_cargo = include_str!("../Cargo.toml").replace("\r\n", "\n");
+        assert!(
+            gui_cargo.contains("[target.'cfg(windows)'.build-dependencies]"),
+            "Windows-only winres build dependency must be scoped to cfg(windows) so Linux/macOS builds stay clean"
+        );
+        assert!(
+            !gui_cargo.contains("[build-dependencies]\nwinres"),
+            "winres must not be an unconditional [build-dependencies] entry"
+        );
+
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        assert!(
+            window_view_src.contains(r#"self.render_menu_item(self.i18n.get("menu.edit.replace").to_string(), Some("Ctrl+R"), false, false, Replace {}"#),
+            "Non-macOS Edit menu Replace shortcut label must match the actual ctrl-r keybinding"
+        );
+    }
+
+    #[test]
+    fn test_gui_save_defaults_off_markdown_skipped_and_go_formatted_when_enabled() {
+        let temp_dir = std::env::temp_dir().join(format!("zee_gui_save_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let md_path = temp_dir.join("memo.md");
+        let go_path = temp_dir.join("main.go");
+        std::fs::write(&md_path, "").unwrap();
+        std::fs::write(&go_path, "").unwrap();
+
+        // 1. Default config has save formatting OFF -> neither .md nor .go is modified on save
+        let mut ws = Workspace::new(Config::default());
+        assert!(!ws.config.trim_trailing_whitespace);
+        assert!(!ws.config.ensure_final_newline);
+
+        let mut go_ed = Editor::from_file(&go_path).unwrap();
+        go_ed.insert(0, "package main   \nfunc main() {} ");
+        ws.add_editor(go_ed);
+        ws.save_active_editor().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&go_path).unwrap(),
+            "package main   \nfunc main() {} ",
+            "Default config must preserve exact bytes on save"
+        );
+
+        // 2. Opt-in ON: .go file is trimmed & newline-terminated while keeping cursor on the same line
+        ws.config.trim_trailing_whitespace = true;
+        ws.config.ensure_final_newline = true;
+        let line_before = ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0;
+        ws.save_active_editor().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&go_path).unwrap(),
+            "package main\nfunc main() {}\n"
+        );
+        let line_after = ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0;
+        assert_eq!(line_after, line_before, "Saving .go with cleanup ON must not move cursor to next line");
+
+        // 3. Even with opt-in ON, Markdown files must NEVER be auto-formatted on save
+        let mut md_ed = Editor::from_file(&md_path).unwrap();
+        let md_content = "- aaaa\n- bbbb \n- ";
+        md_ed.insert(0, md_content);
+        let md_cursor_before = md_ed.cursor;
+        ws.add_editor(md_ed);
+        ws.save_active_editor().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&md_path).unwrap(),
+            md_content,
+            "Markdown file must keep '- ' and trailing spaces even when cleanup options are enabled"
+        );
+        assert_eq!(ws.active_editor().unwrap().cursor, md_cursor_before);
+
+        // 3b. Untitled plain-text buffer saved via Save As to `untitled_memo.md` for the very first time
+        //     must ALSO skip auto-formatting even when both options are ON
+        let untitled_md_path = temp_dir.join("untitled_memo.md");
+        ws.new_tab();
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            assert!(ed.path.is_none());
+            assert!(ed.syntax_highlighter.is_none());
+            ed.insert(0, md_content);
+        }
+        let untitled_md_cursor_before = ws.active_editor().unwrap().cursor;
+        ws.save_as_active_editor(&untitled_md_path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&untitled_md_path).unwrap(),
+            md_content,
+            "First Save As from untitled plain text to .md must preserve '- ' and trailing spaces without newline"
+        );
+        assert_eq!(ws.active_editor().unwrap().rope.to_string(), md_content);
+        assert_eq!(ws.active_editor().unwrap().cursor, untitled_md_cursor_before);
+
+        // 3c. Untitled plain-text buffer saved via Save As to `new_main.go` with cleanup ON formats and keeps cursor line
+        let untitled_go_path = temp_dir.join("new_main.go");
+        ws.new_tab();
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, "package main   \nfunc main() {} ");
+        }
+        let go_line_before = ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0;
+        ws.save_as_active_editor(&untitled_go_path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&untitled_go_path).unwrap(),
+            "package main\nfunc main() {}\n"
+        );
+        assert_eq!(
+            ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0,
+            go_line_before
+        );
+
+        // 4. UI guard: GUI Settings dialog exposes toggles for both save cleanup options
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(dialog_src.contains("menu.file.trim_trailing_whitespace"));
+        assert!(dialog_src.contains("menu.file.ensure_final_newline"));
+        assert!(dialog_src.contains("dialog.settings.save_cleanup_markdown_note"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

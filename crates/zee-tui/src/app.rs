@@ -2486,13 +2486,25 @@ impl App {
             KeyCode::Char('n') => self.find_next(),
             KeyCode::Char('N') => self.find_prev(),
             KeyCode::Char('*') => {
-                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                let matched_range = if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     buffer.search_word_at_cursor(true);
+                    buffer.selection.clone()
+                } else {
+                    None
+                };
+                if let Some(range) = matched_range {
+                    self.ensure_range_visible(range);
                 }
             }
             KeyCode::Char('#') => {
-                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                let matched_range = if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     buffer.search_word_at_cursor(false);
+                    buffer.selection.clone()
+                } else {
+                    None
+                };
+                if let Some(range) = matched_range {
+                    self.ensure_range_visible(range);
                 }
             }
             KeyCode::Char('%') => {
@@ -2995,7 +3007,7 @@ impl App {
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                 let trim = self.config.trim_trailing_whitespace;
                                 let ensure_nl = self.config.ensure_final_newline;
-                                buffer.cleanup_on_save(trim, ensure_nl);
+                                buffer.cleanup_on_save_for_path(Some(std::path::Path::new(p)), trim, ensure_nl);
                                 match buffer.save_as(p) {
                                     Ok(()) => {
                                         self.vi_message = Some((format!("\"{}\" [New] written", p), false));
@@ -3043,7 +3055,7 @@ impl App {
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                 let trim = self.config.trim_trailing_whitespace;
                                 let ensure_nl = self.config.ensure_final_newline;
-                                buffer.cleanup_on_save(trim, ensure_nl);
+                                buffer.cleanup_on_save_for_path(Some(std::path::Path::new(p)), trim, ensure_nl);
                                 if buffer.save_as(p).is_ok() {
                                     write_ok = true;
                                 } else {
@@ -3133,6 +3145,7 @@ impl App {
                             buffer.selection = None;
                             buffer.selection_anchor = None;
                         }
+                        self.ensure_cursor_visible();
                         self.vi_message = None;
                     }
                     zee_core::ExCommand::NoHighlight => {
@@ -3186,6 +3199,7 @@ impl App {
                         }
                     }
                     zee_core::ExCommand::Substitute { range, pattern, replacement, global, ignore_case } => {
+                        let mut substituted = false;
                         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                             let (start_l, end_l) = match range {
                                 zee_core::ExRange::CurrentLine => {
@@ -3200,11 +3214,16 @@ impl App {
                             match buffer.substitute_range(start_l, end_l, &pattern, &replacement, global, ignore_case) {
                                 Ok(count) => {
                                     self.vi_message = Some((format!("{} substitution(s) made", count), false));
+                                    substituted = count > 0;
                                 }
                                 Err(e) => {
                                     self.vi_message = Some((format!("E486: {}", e), true));
                                 }
                             }
+                        }
+                        if substituted {
+                            self.recompute_layout();
+                            self.ensure_cursor_visible();
                         }
                     }
                     zee_core::ExCommand::Plugin { subcmd, arg, extra } => {
@@ -3384,15 +3403,21 @@ impl App {
                     }
                     zee_core::ExCommand::Global { pattern, invert, action } => {
                         if action == "d" {
+                            let mut deleted = false;
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                 match buffer.global_delete(&pattern, invert) {
                                     Ok(deleted_count) => {
                                         self.vi_message = Some((format!("{} fewer lines", deleted_count), false));
+                                        deleted = deleted_count > 0;
                                     }
                                     Err(e) => {
                                         self.vi_message = Some((format!("E486: Pattern error: {}", e), true));
                                     }
                                 }
+                            }
+                            if deleted {
+                                self.recompute_layout();
+                                self.ensure_cursor_visible();
                             }
                         } else {
                             self.vi_message = Some((format!("E476: Invalid command: {}", action), true));
@@ -3553,18 +3578,42 @@ impl App {
 
     fn ensure_cursor_visible(&mut self) {
         let (_ex, _ey, ew, eh) = self.layout.editor_bounds();
+        let ew = ew as usize;
+        let eh = eh as usize;
+        if ew == 0 || eh == 0 {
+            return;
+        }
         let buffer = if let Some(b) = self.buffers.get_mut(self.active_buffer) {
             b
         } else {
             return;
         };
 
+        let line_count = buffer.line_count();
+        if line_count == 0 {
+            buffer.scroll_row = 0;
+            buffer.scroll_vrow = 0;
+            buffer.scroll_col = 0;
+            return;
+        }
+
+        buffer.cursor = buffer.cursor.min(buffer.rope.len_chars());
+        if buffer.scroll_row >= line_count {
+            buffer.scroll_row = line_count.saturating_sub(1);
+            buffer.scroll_vrow = 0;
+        }
+
         let (line, col) = buffer.char_to_line_col(buffer.cursor);
-        let tab_size = self.config.tab_size;
-        
+        let tab_size = self.config.tab_size.max(1);
+
         if self.config.word_wrap {
+            let scroll_wraps_len = buffer.wrap_line(buffer.scroll_row, ew, tab_size).len().max(1);
+            if buffer.scroll_vrow >= scroll_wraps_len {
+                buffer.scroll_vrow = scroll_wraps_len - 1;
+            }
+
             // Find visual line of cursor
-            let wraps = buffer.wrap_line(line, ew as usize, tab_size);
+            let wraps = buffer.wrap_line(line, ew, tab_size);
             let mut v_idx = 0;
             for (i, range) in wraps.iter().enumerate() {
                 if col >= range.start && (col < range.end || (col == range.end && i == wraps.len() - 1)) {
@@ -3582,27 +3631,27 @@ impl App {
                 let mut total_vrows = 0;
                 let mut current_l = buffer.scroll_row;
                 let mut current_v = buffer.scroll_vrow;
-                
+
                 while current_l < line {
-                    let w = buffer.wrap_line(current_l, ew as usize, tab_size);
-                    total_vrows += w.len() - current_v;
+                    let w = buffer.wrap_line(current_l, ew, tab_size);
+                    total_vrows += w.len().saturating_sub(current_v);
                     current_l += 1;
                     current_v = 0;
                 }
-                total_vrows += v_idx - current_v;
-                
-                if total_vrows >= eh as usize {
+                total_vrows += v_idx.saturating_sub(current_v);
+
+                if total_vrows >= eh {
                     // Scroll down
-                    let mut target_vrows = total_vrows - eh as usize + 1;
+                    let mut target_vrows = total_vrows - eh + 1;
                     while target_vrows > 0 {
-                        let w = buffer.wrap_line(buffer.scroll_row, ew as usize, tab_size);
-                        let remaining_in_line = w.len() - buffer.scroll_vrow;
+                        let w = buffer.wrap_line(buffer.scroll_row, ew, tab_size);
+                        let remaining_in_line = w.len().saturating_sub(buffer.scroll_vrow).max(1);
                         if target_vrows >= remaining_in_line {
                             target_vrows -= remaining_in_line;
                             buffer.scroll_row += 1;
                             buffer.scroll_vrow = 0;
-                            if buffer.scroll_row >= buffer.line_count() {
-                                buffer.scroll_row = buffer.line_count() - 1;
+                            if buffer.scroll_row >= line_count {
+                                buffer.scroll_row = line_count - 1;
                                 buffer.scroll_vrow = 0;
                                 break;
                             }
@@ -3613,32 +3662,56 @@ impl App {
                     }
                 }
             }
+            buffer.scroll_col = 0;
         } else {
             // Vertical scroll
             if line < buffer.scroll_row {
                 buffer.scroll_row = line;
-            } else if line >= buffer.scroll_row + eh as usize {
-                buffer.scroll_row = line - eh as usize + 1;
+            } else if line >= buffer.scroll_row + eh {
+                buffer.scroll_row = line.saturating_sub(eh - 1);
             }
+            buffer.scroll_vrow = 0;
 
             // Horizontal scroll
-            let mut visual_col = 0;
-            let line_content = buffer.line(line);
-            let cursor_in_line = buffer.cursor - buffer.rope.line_to_char(line);
-            for (i, c) in line_content.chars().enumerate() {
-                if i >= cursor_in_line { break; }
-                if c == '\t' {
-                    let tab_size = self.config.tab_size;
-                    visual_col += tab_size - (visual_col % tab_size);
-                } else {
-                    visual_col += c.width().unwrap_or(0);
-                }
-            }
+            let (_, visual_col) = buffer.char_to_visual_col(buffer.cursor, tab_size);
 
             if visual_col < buffer.scroll_col {
                 buffer.scroll_col = visual_col;
-            } else if visual_col >= buffer.scroll_col + ew as usize {
-                buffer.scroll_col = visual_col - ew as usize + 1;
+            } else if visual_col >= buffer.scroll_col + ew {
+                buffer.scroll_col = visual_col.saturating_sub(ew - 1);
+            }
+        }
+    }
+
+    /// Ensures the cursor and (when word wrap is off and the match fits horizontally)
+    /// the entire matched text range are scrolled into the visible editor viewport.
+    fn ensure_range_visible(&mut self, range: std::ops::Range<usize>) {
+        self.ensure_cursor_visible();
+        if self.config.word_wrap {
+            return;
+        }
+        let (_ex, _ey, ew, _eh) = self.layout.editor_bounds();
+        let ew = ew as usize;
+        if ew == 0 {
+            return;
+        }
+        let tab_size = self.config.tab_size.max(1);
+        if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+            let max_pos = buffer.rope.len_chars();
+            let r_start = range.start.min(range.end).min(max_pos);
+            let r_end = range.start.max(range.end).min(max_pos);
+            let (start_line, start_vcol) = buffer.char_to_visual_col(r_start, tab_size);
+            let (end_line, end_vcol) = buffer.char_to_visual_col(r_end, tab_size);
+            let target_end_vcol = if end_line == start_line && r_end > r_start {
+                end_vcol.max(start_vcol + 1)
+            } else {
+                start_vcol + 1
+            };
+            if target_end_vcol > buffer.scroll_col + ew {
+                buffer.scroll_col = target_end_vcol.saturating_sub(ew).min(start_vcol);
+            }
+            if start_vcol < buffer.scroll_col {
+                buffer.scroll_col = start_vcol;
             }
         }
     }
@@ -4116,6 +4189,9 @@ impl App {
                         let _ = Config::write_key("line_numbers", &new_cfg.line_numbers.to_string());
                         let _ = Config::write_key("word_wrap", &new_cfg.word_wrap.to_string());
                         let _ = Config::write_key("vi_mode", &new_cfg.vi_mode.to_string());
+                        let _ = Config::write_key("trim_trailing_whitespace", &new_cfg.trim_trailing_whitespace.to_string());
+                        let _ = Config::write_key("ensure_final_newline", &new_cfg.ensure_final_newline.to_string());
+                        let _ = Config::write_key("include_prerelease", &new_cfg.include_prerelease.to_string());
                         let _ = Config::save_show_hidden(new_cfg.show_hidden);
 
                         self.config = *new_cfg;
@@ -4507,7 +4583,7 @@ impl App {
     }
 
     fn run_search(&mut self) {
-        if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+        let matched_range = if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
             let query = zee_core::search::SearchQuery {
                 pattern: self.find_panel.find_text.clone(),
                 flags: self.find_panel.flags.clone(),
@@ -4525,16 +4601,25 @@ impl App {
 
                 // Scroll to current match
                 if let Some(idx) = buffer.current_match_idx {
-                    let m = &buffer.find_results[idx];
-                    buffer.cursor = m.char_range.start;
-                    self.ensure_cursor_visible();
+                    let range = buffer.find_results[idx].char_range.clone();
+                    buffer.cursor = range.start;
+                    Some(range)
+                } else {
+                    None
                 }
             } else {
                 buffer.current_match_idx = None;
                 if !self.find_panel.find_text.is_empty() {
                     buffer.search_status = Some(self.i18n.get("status.no_matches").to_string());
                 }
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(range) = matched_range {
+            self.ensure_range_visible(range);
         }
     }
 
@@ -4552,11 +4637,14 @@ impl App {
         };
 
         if let Some(next_idx) = next_idx {
-            let buffer = &mut self.buffers[self.active_buffer];
-            buffer.current_match_idx = Some(next_idx);
-            let m = &buffer.find_results[next_idx];
-            buffer.cursor = m.char_range.start;
-            self.ensure_cursor_visible();
+            let range = {
+                let buffer = &mut self.buffers[self.active_buffer];
+                buffer.current_match_idx = Some(next_idx);
+                let range = buffer.find_results[next_idx].char_range.clone();
+                buffer.cursor = range.start;
+                range
+            };
+            self.ensure_range_visible(range);
             if wrapped {
                 let msg = self.i18n.get("status.search_wrapped_top").to_string();
                 self.buffers[self.active_buffer].search_status = Some(msg);
@@ -4580,11 +4668,14 @@ impl App {
         };
 
         if let Some(prev_idx) = prev_idx {
-            let buffer = &mut self.buffers[self.active_buffer];
-            buffer.current_match_idx = Some(prev_idx);
-            let m = &buffer.find_results[prev_idx];
-            buffer.cursor = m.char_range.start;
-            self.ensure_cursor_visible();
+            let range = {
+                let buffer = &mut self.buffers[self.active_buffer];
+                buffer.current_match_idx = Some(prev_idx);
+                let range = buffer.find_results[prev_idx].char_range.clone();
+                buffer.cursor = range.start;
+                range
+            };
+            self.ensure_range_visible(range);
             if wrapped {
                 let msg = self.i18n.get("status.search_wrapped_bottom").to_string();
                 self.buffers[self.active_buffer].search_status = Some(msg);
@@ -4598,14 +4689,23 @@ impl App {
         let mut replaced = false;
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
             if let Some(idx) = buffer.current_match_idx {
-                let m = buffer.find_results[idx].clone();
-                buffer.delete(m.char_range.clone());
-                buffer.insert(m.char_range.start, &self.find_panel.replace_text);
-                replaced = true;
+                if idx < buffer.find_results.len() {
+                    let m = buffer.find_results[idx].clone();
+                    if m.char_range.end <= buffer.rope.len_chars() {
+                        buffer.replace(m.char_range, &self.find_panel.replace_text);
+                        replaced = true;
+                    }
+                }
             }
+        }
+        if replaced {
+            self.recompute_layout();
         }
         self.run_search();
         if replaced {
+            if self.buffers.get(self.active_buffer).map_or(false, |b| b.find_results.is_empty()) {
+                self.ensure_cursor_visible();
+            }
             let msg = self.i18n.get("status.replaced_count").replace("{n}", "1");
             self.buffers[self.active_buffer].search_status = Some(msg);
         }
@@ -4614,7 +4714,7 @@ impl App {
     fn replace_all(&mut self) {
         let (pattern, flags, replace_text) = (self.find_panel.find_text.clone(), self.find_panel.flags.clone(), self.find_panel.replace_text.clone());
         let mut count = 0;
-        
+
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
             let query = zee_core::search::SearchQuery {
                 pattern,
@@ -4627,15 +4727,20 @@ impl App {
             }
 
             for m in results.into_iter().rev() {
-                buffer.delete(m.char_range.clone());
-                buffer.insert(m.char_range.start, &replace_text);
+                buffer.replace(m.char_range, &replace_text);
                 count += 1;
             }
             let msg = self.i18n.get("status.replaced_count").replace("{n}", &count.to_string());
             buffer.search_status = Some(msg);
         }
+        if count > 0 {
+            self.recompute_layout();
+        }
         self.run_search();
         if count > 0 {
+            if self.buffers.get(self.active_buffer).map_or(false, |b| b.find_results.is_empty()) {
+                self.ensure_cursor_visible();
+            }
             let msg = self.i18n.get("status.replaced_count").replace("{n}", &count.to_string());
             self.buffers[self.active_buffer].search_status = Some(msg);
         }
@@ -4820,7 +4925,7 @@ impl App {
 
     pub fn save_as_buffer(&mut self, idx: usize, path: &std::path::Path) -> anyhow::Result<()> {
         if let Some(buffer) = self.buffers.get_mut(idx) {
-            buffer.cleanup_on_save(self.config.trim_trailing_whitespace, self.config.ensure_final_newline);
+            buffer.cleanup_on_save_for_path(Some(path), self.config.trim_trailing_whitespace, self.config.ensure_final_newline);
             let res = buffer.save_as(path);
             if res.is_ok() {
                 if zee_core::gdrive::GDriveManager::is_gdrive_path(path) {
@@ -6695,6 +6800,10 @@ impl App {
                                 } else if is_ime_active {
                                     renderer.set_cell(rx, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
                                     visual_x += 1;
+                                    if visual_x < ew {
+                                        renderer.set_cell(ex + visual_x, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
+                                        visual_x += 1;
+                                    }
                                 } else if bg != line_bg {
                                     renderer.set_cell(rx, ry, Cell { ch: ' ', bg, fg, width: 1, ..Default::default() });
                                     visual_x += 1;
@@ -6734,6 +6843,10 @@ impl App {
                                 } else if is_ime_active {
                                     renderer.set_cell(ex + visual_x, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
                                     visual_x += 1;
+                                    if visual_x < ew {
+                                        renderer.set_cell(ex + visual_x, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
+                                        visual_x += 1;
+                                    }
                                 }
                             } else if has_newline_at_end {
                                 let in_sel = if buffer.vi_mode == zee_core::ViMode::VisualBlock {
@@ -6920,6 +7033,10 @@ impl App {
                                 } else if is_ime_active {
                                     renderer.set_cell(rx, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
                                     visual_x += 1;
+                                    if rx + 1 < ex + ew {
+                                        renderer.set_cell(rx + 1, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
+                                        visual_x += 1;
+                                    }
                                 } else if bg != line_bg {
                                     renderer.set_cell(rx, ry, Cell { ch: ' ', bg, fg, ..Default::default() });
                                     visual_x += 1;
@@ -6954,10 +7071,17 @@ impl App {
                              };
                              if !is_insert_mode {
                                  renderer.set_cell(rx, ry, Cell { ch: ' ', bg: cursor_bg, fg: cursor_fg, ..Default::default() });
+                                 visual_x += 1;
                              } else if is_ime_active {
                                  renderer.set_cell(rx, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
+                                 visual_x += 1;
+                                 if rx + 1 < ex + ew {
+                                     renderer.set_cell(rx + 1, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
+                                     visual_x += 1;
+                                 }
+                             } else {
+                                 visual_x += 1;
                              }
-                             visual_x += 1;
                          }
                 }
                 for dx in (visual_x.saturating_sub(buffer.scroll_col as u16))..ew {
@@ -8239,10 +8363,10 @@ mod tests {
         };
         app.handle_mouse(mouse_down);
 
-        // Simulate click on Save & Apply button (row 10: dy + 2 + 10 = dy + 12)
+        // Simulate click on Save & Apply button (BUTTON_ROW: dy + 2 + BUTTON_ROW)
         // Click left half of buttons row (Save button is on left half)
         let save_click_x = dx + 10;
-        let save_click_y = dy + 12;
+        let save_click_y = dy + 2 + crate::widgets::dialog::SettingsDialog::BUTTON_ROW as u16;
         let mouse_save = MouseEvent {
             kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: save_click_x,
@@ -10179,6 +10303,432 @@ mod tests {
                 "TUI ({filename}): keyword on line {kw_line} must not be broken by preceding multiline/escaped strings"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_tui_search_and_navigation_auto_scrolls_vertical_horizontal_and_wrap() {
+        // Helper to check whether `needle` appears highlighted as current match (Green bg) on screen
+        let screen_contains_green_match = |app: &App, needle: &str| -> bool {
+            let (ex, ey, ew, eh) = app.layout.editor_bounds();
+            let chars: Vec<char> = needle.chars().collect();
+            for dy in 0..eh {
+                let mut row_green = Vec::new();
+                let mut x = 0u16;
+                while x < ew {
+                    let cell = app.renderer.get_cell(ex + x, ey + dy);
+                    if cell.bg == Color::Green {
+                        row_green.push(cell.ch);
+                    }
+                    x += (cell.width as u16).max(1);
+                }
+                if !row_green.is_empty() && row_green.windows(chars.len()).any(|w| w == chars.as_slice()) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // 1. Vertical search + Next + Prev + Wrap-around in 200-line document (word_wrap = false)
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        app.config.word_wrap = false;
+        let mut lines: Vec<String> = (0..200).map(|i| format!("Line {:03}: body", i)).collect();
+        lines[10] = "Line 010: TARGET_ONE".to_string();
+        lines[100] = "Line 100: TARGET_TWO".to_string();
+        lines[180] = "Line 180: TARGET_THREE".to_string();
+        {
+            let buf = &mut app.buffers[app.active_buffer];
+            buf.insert(0, &lines.join("\n"));
+            buf.cursor = 0;
+            buf.scroll_row = 0;
+        }
+        app.recompute_layout();
+
+        // Open Find panel and search "TARGET"
+        app.handle_key(make_ctrl_key(KeyCode::Char('f')));
+        for c in "TARGET".chars() {
+            app.handle_key(make_key(KeyCode::Char(c)));
+        }
+        let (_, _, _ew, eh) = app.layout.editor_bounds();
+        let eh = eh as usize;
+
+        // First match at line 10
+        assert_eq!(app.buffers[0].current_match_idx, Some(0));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 10);
+        assert!(app.buffers[0].scroll_row <= 10 && 10 < app.buffers[0].scroll_row + eh);
+        app.render_editor();
+        assert!(screen_contains_green_match(&app, "TARGET"), "Line 10 match must render visibly in Green");
+
+        // Enter -> line 100 (offscreen -> must auto-scroll down)
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(app.buffers[0].current_match_idx, Some(1));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 100);
+        assert!(app.buffers[0].scroll_row <= 100 && 100 < app.buffers[0].scroll_row + eh);
+        app.render_editor();
+        assert!(screen_contains_green_match(&app, "TARGET"), "Line 100 match must render visibly in Green");
+
+        // Enter -> line 180 (offscreen -> must auto-scroll down)
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(app.buffers[0].current_match_idx, Some(2));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 180);
+        assert!(app.buffers[0].scroll_row <= 180 && 180 < app.buffers[0].scroll_row + eh);
+        app.render_editor();
+        assert!(screen_contains_green_match(&app, "TARGET"), "Line 180 match must render visibly in Green");
+
+        // Enter wraps back to line 10 -> must auto-scroll back up
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(app.buffers[0].current_match_idx, Some(0));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 10);
+        assert!(app.buffers[0].scroll_row <= 10 && 10 < app.buffers[0].scroll_row + eh);
+        app.render_editor();
+        assert!(screen_contains_green_match(&app, "TARGET"), "Wrapped line 10 match must render visibly in Green");
+
+        // Shift+Enter wraps back to line 180 -> must auto-scroll down
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.buffers[0].current_match_idx, Some(2));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 180);
+        assert!(app.buffers[0].scroll_row <= 180 && 180 < app.buffers[0].scroll_row + eh);
+        app.render_editor();
+        assert!(screen_contains_green_match(&app, "TARGET"), "Shift+Enter line 180 match must render visibly in Green");
+
+        // 2. Horizontal scroll: entire match string (including match straddling right edge & CJK prefix) renders visibly
+        app.handle_key(make_key(KeyCode::Esc));
+        let (_, _, ew_u16, _) = app.layout.editor_bounds();
+        let ew = ew_u16 as usize;
+        {
+            let buf = &mut app.buffers[0];
+            let len = buf.rope.len_chars();
+            buf.delete(0..len);
+            let edge_line = format!("{}NEEDLE_WORD_END", "a".repeat(ew.saturating_sub(3)));
+            let cjk_line = format!("{}日本語一致", "あ".repeat(ew));
+            buf.insert(0, &format!("{}\n{}\n", edge_line, cjk_line));
+            buf.cursor = 0;
+            buf.scroll_row = 0;
+            buf.scroll_col = 0;
+        }
+        app.find_panel.find_text.clear();
+        app.handle_key(make_ctrl_key(KeyCode::Char('f')));
+        for c in "NEEDLE_WORD_END".chars() {
+            app.handle_key(make_key(KeyCode::Char(c)));
+        }
+        app.render_editor();
+        assert!(
+            screen_contains_green_match(&app, "NEEDLE_WORD_END"),
+            "Match straddling right viewport edge must scroll horizontally so the ENTIRE match is visible"
+        );
+
+        // CJK horizontal search
+        app.find_panel.find_text = "日本語一致".to_string();
+        app.run_search();
+        app.render_editor();
+        assert!(
+            screen_contains_green_match(&app, "日本語一致"),
+            "Match after wide CJK prefix must scroll horizontally into view"
+        );
+
+        // 3. Word wrap enabled: match pushed below viewport by wrapped lines must auto-scroll into view
+        app.config.word_wrap = true;
+        {
+            let buf = &mut app.buffers[0];
+            let len = buf.rope.len_chars();
+            buf.delete(0..len);
+            let mut wrapped = Vec::new();
+            for i in 0..15 {
+                wrapped.push(format!("W{:02} {}", i, "m".repeat(ew * 3)));
+            }
+            wrapped.push("WRAP_MATCH".to_string());
+            buf.insert(0, &wrapped.join("\n"));
+            buf.cursor = 0;
+            buf.scroll_row = 0;
+            buf.scroll_vrow = 0;
+        }
+        app.find_panel.find_text = "WRAP_MATCH".to_string();
+        app.run_search();
+        app.render_editor();
+        assert!(app.buffers[0].scroll_row > 0, "Word-wrap search must scroll down past wrapped rows");
+        assert!(
+            screen_contains_green_match(&app, "WRAP_MATCH"),
+            "Word-wrapped match must render visibly in Green"
+        );
+    }
+
+    #[test]
+    fn test_tui_replace_replace_all_and_vi_search_substitute_auto_scroll() {
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        app.config.word_wrap = false;
+        let mut lines: Vec<String> = (0..200).map(|i| format!("Row {:03}: text", i)).collect();
+        lines[10] = "Row 010: OLD_VAL one".to_string();
+        lines[90] = "Row 090: OLD_VAL two".to_string();
+        lines[170] = "Row 170: OLD_VAL three".to_string();
+        {
+            let buf = &mut app.buffers[0];
+            buf.insert(0, &lines.join("\n"));
+            buf.cursor = buf.line_col_to_char(85, 0);
+            buf.scroll_row = 80;
+        }
+        app.recompute_layout();
+
+        // Open Replace panel (Ctrl+R)
+        app.handle_key(make_ctrl_key(KeyCode::Char('r')));
+        assert!(app.find_panel.is_replace_mode);
+        let (_, _, _, eh) = app.layout.editor_bounds();
+        let eh = eh as usize;
+
+        app.find_panel.find_text = "OLD_VAL".to_string();
+        app.find_panel.replace_text = "NEW_VAL".to_string();
+        app.run_search();
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 90);
+        assert!(app.buffers[0].scroll_row <= 90 && 90 < app.buffers[0].scroll_row + eh);
+
+        // 1. Replace current (line 90) -> advances to line 170 and auto-scrolls down
+        app.replace_current();
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 170);
+        assert!(app.buffers[0].scroll_row <= 170 && 170 < app.buffers[0].scroll_row + eh);
+
+        // 2. Replace current (line 170) -> wraps to line 10 and auto-scrolls up
+        app.replace_current();
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 10);
+        assert!(app.buffers[0].scroll_row <= 10 && 10 < app.buffers[0].scroll_row + eh);
+
+        // 3. Replace last match (line 10) while viewport scrolled away -> scrolls back to line 10
+        app.buffers[0].scroll_row = 160;
+        app.replace_current();
+        assert!(app.buffers[0].find_results.is_empty());
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 10);
+        assert!(app.buffers[0].scroll_row <= 10 && 10 < app.buffers[0].scroll_row + eh,
+            "Last replacement must scroll cursor into view even when 0 matches remain");
+
+        // 4. Replace All offscreen match -> must scroll replaced line into view
+        {
+            let buf = &mut app.buffers[0];
+            let len = buf.rope.len_chars();
+            buf.delete(0..len);
+            let mut l: Vec<String> = (0..180).map(|i| format!("Line {:03}", i)).collect();
+            l[165] = "Line 165: BULK_OLD".to_string();
+            buf.insert(0, &l.join("\n"));
+            buf.cursor = 0;
+            buf.scroll_row = 0;
+        }
+        app.find_panel.find_text = "BULK_OLD".to_string();
+        app.find_panel.replace_text = "BULK_NEW".to_string();
+        app.replace_all();
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 165);
+        assert!(app.buffers[0].scroll_row <= 165 && 165 < app.buffers[0].scroll_row + eh,
+            "Replace All must scroll to replaced position on line 165");
+
+        // 5. Replace All shrinking lines drastically must clamp scroll_row safely
+        app.buffers[0].scroll_row = 150;
+        app.find_panel.flags.use_regex = true;
+        app.find_panel.find_text = r"Line \d+.*\n?".to_string();
+        app.find_panel.replace_text = String::new();
+        app.replace_all();
+        assert!(app.buffers[0].scroll_row < app.buffers[0].line_count());
+        app.render_editor(); // must not panic
+
+        // 6. Vi mode `:s///`, `:150` GoToLine, `*`, `#`, `n`, `N` auto-scroll
+        app.handle_key(make_key(KeyCode::Esc));
+        app.config.vi_mode = true;
+        app.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        app.recompute_layout();
+        let (_, _, _, vi_eh) = app.layout.editor_bounds();
+        let vi_eh = vi_eh as usize;
+        {
+            let buf = &mut app.buffers[0];
+            let len = buf.rope.len_chars();
+            buf.delete(0..len);
+            let mut l: Vec<String> = (0..180).map(|i| format!("row_{:03} plain", i)).collect();
+            l[3] = "row_003 token_xyz".to_string();
+            l[155] = "row_155 token_xyz".to_string();
+            buf.insert(0, &l.join("\n"));
+            buf.cursor = buf.line_col_to_char(3, 8);
+            buf.scroll_row = 0;
+        }
+
+        // `*` jumps to line 155 and scrolls it into view
+        app.handle_key(make_key(KeyCode::Char('*')));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 155);
+        assert!(app.buffers[0].scroll_row <= 155 && 155 < app.buffers[0].scroll_row + vi_eh);
+
+        // `#` jumps back to line 3 and scrolls it into view
+        app.handle_key(make_key(KeyCode::Char('#')));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 3);
+        assert!(app.buffers[0].scroll_row <= 3 && 3 < app.buffers[0].scroll_row + vi_eh);
+
+        // `:156,156s/token_xyz/token_replaced/` (1-based line 156 = 0-based line 155) -> scrolls to line 155
+        app.handle_key(make_key(KeyCode::Char(':')));
+        for c in "156,156s/token_xyz/token_replaced/".chars() {
+            app.handle_key(make_key(KeyCode::Char(c)));
+        }
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 155);
+        assert!(app.buffers[0].scroll_row <= 155 && 155 < app.buffers[0].scroll_row + vi_eh,
+            "Vi :s/// must auto-scroll substituted line into viewport");
+        assert!(app.buffers[0].rope.line(155).to_string().contains("token_replaced"));
+
+        // `:5` GoToLine while viewing line 155 -> scrolls back to line 4
+        app.handle_key(make_key(KeyCode::Char(':')));
+        app.handle_key(make_key(KeyCode::Char('5')));
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(app.buffers[0].char_to_line_col(app.buffers[0].cursor).0, 4);
+        assert!(app.buffers[0].scroll_row <= 4 && 4 < app.buffers[0].scroll_row + vi_eh,
+            "Vi :5 GoToLine must auto-scroll target line into viewport");
+    }
+
+    #[test]
+    fn test_tui_ime_underline_cursor_fullwidth_at_eol_and_char_width_on_text() {
+        struct SshGuard(Option<String>);
+        impl Drop for SshGuard {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.0 {
+                    unsafe { std::env::set_var("SSH_CONNECTION", v); }
+                } else {
+                    unsafe { std::env::remove_var("SSH_CONNECTION"); }
+                }
+            }
+        }
+        let _lock = SSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ssh_guard = SshGuard(std::env::var("SSH_CONNECTION").ok());
+        unsafe { std::env::set_var("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22"); }
+
+        for word_wrap in [false, true] {
+            let mut app = App::new(vec![]).expect("Failed to init App");
+            app.config.word_wrap = word_wrap;
+            app.config.vi_mode = false;
+            app.focus = Focus::Editor;
+            app.buffers[0].insert(0, "abあ\n\nend");
+            app.recompute_layout();
+            let (ex, ey, _ew, _eh) = app.layout.editor_bounds();
+
+            // Enable IME
+            app.adaptive_ime_active = true;
+            assert!(app.is_ime_active());
+
+            // 1. At EOL of line 0 ("abあ\n", cursor at '\n' -> visual col 4): 2 cells of '_' (full-width)
+            app.buffers[0].cursor = 3;
+            app.render_editor();
+            assert_eq!(app.cursor_screen_pos, Some((ex + 4, ey)));
+            assert_eq!(app.renderer.get_cell(ex + 4, ey).ch, '_');
+            assert!(app.renderer.get_cell(ex + 4, ey).underline);
+            assert_eq!(app.renderer.get_cell(ex + 5, ey).ch, '_');
+            assert!(app.renderer.get_cell(ex + 5, ey).underline);
+            assert_eq!(app.renderer.get_cell(ex + 6, ey).ch, ' ');
+
+            // 2. On empty line 1: 2 cells of '_' (full-width)
+            app.buffers[0].cursor = 4;
+            app.render_editor();
+            assert_eq!(app.cursor_screen_pos, Some((ex, ey + 1)));
+            assert_eq!(app.renderer.get_cell(ex, ey + 1).ch, '_');
+            assert_eq!(app.renderer.get_cell(ex + 1, ey + 1).ch, '_');
+            assert_eq!(app.renderer.get_cell(ex + 2, ey + 1).ch, ' ');
+
+            // 3. At EOF without trailing newline ("end", cursor at col 3): 2 cells of '_' (full-width)
+            app.buffers[0].cursor = app.buffers[0].rope.len_chars();
+            app.render_editor();
+            assert_eq!(app.cursor_screen_pos, Some((ex + 3, ey + 2)));
+            assert_eq!(app.renderer.get_cell(ex + 3, ey + 2).ch, '_');
+            assert_eq!(app.renderer.get_cell(ex + 4, ey + 2).ch, '_');
+            assert_eq!(app.renderer.get_cell(ex + 5, ey + 2).ch, ' ');
+
+            // 4. Over existing ASCII char 'a' (cursor = 0): underlines only 'a', does not bleed to 'b'
+            app.buffers[0].cursor = 0;
+            app.render_editor();
+            assert_eq!(app.renderer.get_cell(ex, ey).ch, 'a');
+            assert!(app.renderer.get_cell(ex, ey).underline);
+            assert_eq!(app.renderer.get_cell(ex + 1, ey).ch, 'b');
+            assert!(!app.renderer.get_cell(ex + 1, ey).underline);
+
+            // 5. Over existing full-width CJK char 'あ' (cursor = 2): underlines full-width cell
+            app.buffers[0].cursor = 2;
+            app.render_editor();
+            let cjk_cell = app.renderer.get_cell(ex + 2, ey);
+            assert_eq!(cjk_cell.ch, 'あ');
+            assert_eq!(cjk_cell.width, 2);
+            assert!(cjk_cell.underline);
+
+            // 6. With IME off at EOF: no '_' rendered
+            app.adaptive_ime_active = false;
+            app.buffers[0].cursor = app.buffers[0].rope.len_chars();
+            app.render_editor();
+            assert_eq!(app.renderer.get_cell(ex + 3, ey + 2).ch, ' ');
+            assert_eq!(app.renderer.get_cell(ex + 4, ey + 2).ch, ' ');
+        }
+    }
+
+    #[test]
+    fn test_tui_save_cleanup_defaults_off_markdown_skipped_and_go_formatted() {
+        let temp_dir = std::env::temp_dir().join(format!("zee_tui_save_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let md_path = temp_dir.join("notes.md");
+        let go_path = temp_dir.join("main.go");
+        std::fs::write(&md_path, "").unwrap();
+        std::fs::write(&go_path, "").unwrap();
+
+        let mut app = App::new(vec![go_path.clone(), md_path.clone()]).expect("Failed to init App");
+        app.config.trim_trailing_whitespace = false;
+        app.config.ensure_final_newline = false;
+
+        // 1. Default OFF: saving .go keeps trailing spaces and no extra newline
+        app.active_buffer = 0;
+        app.buffers[0].insert(0, "package main   \nfunc main() {} ");
+        app.perform_action(Action::Save);
+        assert_eq!(std::fs::read_to_string(&go_path).unwrap(), "package main   \nfunc main() {} ");
+
+        // 2. Opt-in ON via config/Settings: saving .go trims whitespace & appends final newline without jumping cursor line
+        app.config.trim_trailing_whitespace = true;
+        app.config.ensure_final_newline = true;
+        let line_before = app.buffers[0].char_to_line_col(app.buffers[0].cursor).0;
+        app.perform_action(Action::Save);
+        assert_eq!(std::fs::read_to_string(&go_path).unwrap(), "package main\nfunc main() {}\n");
+        let line_after = app.buffers[0].char_to_line_col(app.buffers[0].cursor).0;
+        assert_eq!(line_after, line_before);
+
+        // 3. Even with both options ON, saving Markdown keeps "- aaaa\n- bbbb \n- " untouched
+        app.active_buffer = 1;
+        let md_content = "- aaaa\n- bbbb \n- ";
+        app.buffers[1].insert(0, md_content);
+        let md_cursor_before = app.buffers[1].cursor;
+        app.perform_action(Action::Save);
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), md_content);
+        assert_eq!(app.buffers[1].cursor, md_cursor_before);
+
+        // 4. Untitled plain-text buffer saved via Save As to `untitled_memo.md` for the first time
+        //    must skip auto-formatting even when both options are ON
+        let untitled_md_path = temp_dir.join("untitled_memo.md");
+        app.perform_action(Action::New);
+        let new_idx = app.active_buffer;
+        assert!(app.buffers[new_idx].path.is_none());
+        assert!(app.buffers[new_idx].syntax_highlighter.is_none());
+        app.buffers[new_idx].insert(0, md_content);
+        let untitled_cursor_before = app.buffers[new_idx].cursor;
+        app.save_as_buffer(new_idx, &untitled_md_path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&untitled_md_path).unwrap(),
+            md_content,
+            "TUI Save As from untitled plain text to .md must preserve '- ' and trailing spaces"
+        );
+        assert_eq!(app.buffers[new_idx].rope.to_string(), md_content);
+        assert_eq!(app.buffers[new_idx].cursor, untitled_cursor_before);
+
+        // 5. Vi `:w <path.md>` from untitled plain-text buffer must also skip auto-formatting
+        let vi_md_path = temp_dir.join("vi_memo.md");
+        app.perform_action(Action::New);
+        let vi_idx = app.active_buffer;
+        app.config.vi_mode = true;
+        app.buffers[vi_idx].vi_mode = zee_core::ViMode::Normal;
+        app.buffers[vi_idx].insert(0, md_content);
+        app.handle_key(make_key(KeyCode::Char(':')));
+        for c in format!("w {}", vi_md_path.display()).chars() {
+            app.handle_key(make_key(KeyCode::Char(c)));
+        }
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(
+            std::fs::read_to_string(&vi_md_path).unwrap(),
+            md_content,
+            "TUI Vi :w memo.md from untitled plain text must preserve '- ' and trailing spaces"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

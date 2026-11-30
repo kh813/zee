@@ -153,3 +153,21 @@ When updating the local macOS application bundle (`/Users/hiroshi/Applications/Z
   ```
   This script builds the release binary, updates `Zee.app/Contents/MacOS/zeeg`, clears extended quarantine attributes (`xattr -cr`), and executes `codesign --force --deep --sign -` followed by verification (`codesign -vvv --deep`).
 
+---
+
+## 8. Linux GUI Future-Compatibility Guidelines (将来のLinux GUIサポートを阻害しない実装原則)
+
+Linux GUI (`zeeg`) is planned for future official support. Even while regular tag releases ship macOS GUI, Windows GUI, and Linux CLI only, **never introduce code or architectural choices that make future Linux GUI support harder**:
+
+1. **Never Assume `#[cfg(not(target_os = "macos"))]` Means Windows Only**:
+   - Use `#[cfg(not(target_os = "macos"))]` strictly for behavior shared by **both Windows and Linux** (e.g., `Ctrl+...` shortcuts, in-window menu bar, non-AppKit window lifecycle).
+   - Put Windows-only APIs, paths, shells (`cmd`, `explorer`), fonts (`Cascadia Mono`), or build dependencies (`winres`) strictly behind `#[cfg(target_os = "windows")]` / `[target.'cfg(windows)'.build-dependencies]` with explicit Linux/Unix fallbacks (`#[cfg(all(unix, not(target_os = "macos")))]` or `else`).
+2. **Isolate OS-Native FFI & Stay Wayland-Safe**:
+   - Any macOS (`CoreGraphics`, Cocoa) or Windows (`Win32`, registry) FFI must be isolated behind OS-specific `#[cfg]` blocks with safe cross-platform fallbacks.
+   - Window placement, multi-monitor, and tab tear-off features must degrade gracefully when global screen coordinates are unavailable (as on Wayland).
+3. **Avoid OS-Hardcoded UI Strings & Platform Shortcuts**:
+   - Never hardcode macOS symbols (`⌘`) or Windows-only labels in cross-platform GUI views; branch cleanly on `cfg!(target_os = "macos")` and keep displayed shortcut labels in sync with actual keybindings.
+4. **Keep Logic in Platform-Independent Layers & Preserve Linux CI**:
+   - Keep editing, search, replace, viewport scroll math, and state transitions inside `zee-core` / `Workspace` so they remain uniformly testable across all OSes.
+   - Keep `ubuntu-latest` running `cargo test --workspace` (including `zee-gui`) in `.github/workflows/ci.yml` so Linux GUI compilation regressions are caught immediately.
+

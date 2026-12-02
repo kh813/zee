@@ -1,0 +1,23 @@
+[meta]
+name = "Diff"
+extensions = ["diff", "patch"]
+
+# File headers (diff --git, ---, +++, Index:)
+[[rule]]
+token = "keyword"
+pattern = "^(?:diff --git|index |--- |\\+\\+\\+ |Index: ).*"
+
+# Hunk headers (@@ -1,4 +1,5 @@)
+[[rule]]
+token = "attribute"
+pattern = "^@@[^@]*@@.*"
+
+# Added lines
+[[rule]]
+token = "string"
+pattern = "^\\+.*"
+
+# Removed lines
+[[rule]]
+token = "error"
+pattern = "^-.*"

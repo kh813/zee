@@ -1,0 +1,49 @@
+[meta]
+name = "LaTeX"
+extensions = ["tex", "latex", "sty", "cls", "bib", "dtx"]
+line_comment = "%"
+
+# Escaped percent (\%) is not a comment; highlight as constant/escape first
+[[rule]]
+token = "constant"
+pattern = "\\\\[%$&#_{}~^\\\\]"
+
+# Single-line comments (% ...)
+[[rule]]
+token = "comment"
+pattern = "%.*"
+
+# Display math regions ($$ ... $$)
+[[rule]]
+token = "string"
+start = "\\$\\$"
+end = "\\$\\$"
+
+# Inline math ($ ... $)
+[[rule]]
+token = "string"
+pattern = "\\$[^$\\r\\n]+\\$"
+
+# Sectioning & environment structural commands
+[[rule]]
+token = "keyword"
+pattern = "\\\\(?:documentclass|usepackage|begin|end|part|chapter|section|subsection|subsubsection|paragraph|subparagraph|newcommand|renewcommand|newenvironment|renewenvironment|def|let|input|include|bibliography|bibliographystyle|label|ref|eqref|cite|pageref|title|author|date|maketitle|tableofcontents)\\*?\\b"
+
+# General LaTeX control sequences (\alpha, \textbf, etc.)
+[[rule]]
+token = "function"
+pattern = "\\\\[a-zA-Z@]+\\*?"
+
+# Optional bracket arguments [...]
+[[rule]]
+token = "attribute"
+pattern = "\\[[^\\]\\r\\n]*\\]"
+
+[[rule]]
+token = "number"
+pattern = "-?[0-9]+(?:\\.[0-9]+)?(?:pt|em|ex|mm|cm|in|bp|pc|dd|cc|sp|px)?"
+word_boundary = true
+
+[[rule]]
+token = "punctuation"
+pattern = "[{}\\[\\]&]"

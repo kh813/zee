@@ -1,0 +1,37 @@
+[meta]
+name = "Dockerfile"
+extensions = ["dockerfile"]
+line_comment = "#"
+
+[[rule]]
+token = "comment"
+pattern = "^\\s*#.*"
+
+[[rule]]
+token = "keyword"
+pattern = "(?i)^\\s*(?:FROM|RUN|CMD|LABEL|MAINTAINER|EXPOSE|ENV|ADD|COPY|ENTRYPOINT|VOLUME|USER|WORKDIR|ARG|ONBUILD|STOPSIGNAL|HEALTHCHECK|SHELL)\\b"
+
+[[rule]]
+token = "keyword"
+pattern = "(?i)\\bAS\\b"
+
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\r\\n]*'"
+
+[[rule]]
+token = "attribute"
+pattern = "\\$\\{[^}]+\\}|\\$[a-zA-Z_][a-zA-Z0-9_]*|--[a-zA-Z0-9_-]+(?:=[^\\s]+)?"
+
+[[rule]]
+token = "number"
+pattern = "[0-9]+"
+word_boundary = true
+
+[[rule]]
+token = "operator"
+pattern = "&&|\\|\\||\\\\$"

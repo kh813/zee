@@ -171,3 +171,27 @@ Linux GUI (`zeeg`) is planned for future official support. Even while regular ta
    - Keep editing, search, replace, viewport scroll math, and state transitions inside `zee-core` / `Workspace` so they remain uniformly testable across all OSes.
    - Keep `ubuntu-latest` running `cargo test --workspace` (including `zee-gui`) in `.github/workflows/ci.yml` so Linux GUI compilation regressions are caught immediately.
 
+---
+
+## 9. In-Code Implementation & Design Documentation (実装設計コメントの必須化)
+
+Because high-level specifications (`app_specs.md`, `MANUAL.md`) do not capture low-level engineering constraints, **every non-trivial file, struct, and function must include clear comments explaining the implementation design**:
+
+- **Document the "Why" and Threading/State Invariants**:
+  - Explain thread boundaries (e.g., what runs on the UI main thread vs. `background_executor` to prevent macOS beachballs / UI freezes), caching and invalidation strategies, race-condition guards (such as editor IDs and `undo_stack` snapshot matching during async saves), and OS-specific constraints (AppKit sheet reentrancy, Wayland coordinate limits, Windows `CREATE_NO_WINDOW`).
+  - Document the intended architecture ("how this component is supposed to work") alongside invariants that future edits must not violate.
+- **Avoid Trivial Noise**: Focus comments on architectural intent, subtle invariants, and non-obvious edge cases rather than restating obvious line-by-line syntax.
+
+---
+
+## 10. Automated Testing as Primary Bug Prevention Across All OSes (全環境自動テストによるバグ予防原則)
+
+Manual QA cannot be performed on every target environment (macOS GUI, Windows GUI, Linux CLI, and future Linux GUI) for every change. Therefore, **comprehensive automated tests executed during local verification, CI, and pre-release builds are the primary defense against regressions**:
+
+- **Extract & Test Everything Testable**:
+  - Whenever fixing a bug or implementing core functionality (file I/O, async save state machines, caching, search/replace, cursor/IME rendering, dialogs, menu sync), factor state transitions and decision logic into pure/headless-testable structs or functions and write thorough unit tests covering normal paths, edge cases, and concurrency/reentrancy scenarios.
+- **Structural Regression Guards for UI/Platform Wiring**:
+  - For behaviors wired inside GPUI/AppKit/Win32 event handlers that cannot be driven in headless unit tests, add structural regression guard tests verifying that prohibited patterns (e.g., synchronous `git` process calls or blocking file I/O on the UI main thread, unguarded modal dialogs, missing `cx.notify()`) are never reintroduced.
+- **Build-Time / Pre-Release Gate**:
+  - Every change must pass `./scripts/verify-all-targets.sh` locally (macOS full test suite + Windows cross-target check + Linux Docker test suite) and full multi-OS GitHub Actions CI before release.
+

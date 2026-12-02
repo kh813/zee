@@ -1,11 +1,18 @@
 [package]
 name = "zee-tui"
-version = "0.3.17"
+version = "0.3.18"
 edition = "2021"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+
+[features]
+# Standard full-featured CLI build (`zee` / `zee-cli`).
+default = ["zee-core/default", "clipboard"]
+# Native desktop clipboard integration (`arboard`: X11/Wayland/macOS/Windows).
+# Disabled in `zee-lite` (`--no-default-features`); OSC 52 terminal clipboard remains available.
+clipboard = ["dep:arboard"]
 
 [lib]
 name = "zee_tui"
@@ -19,11 +26,17 @@ path = "src/main.rs"
 name = "zee-cli"
 path = "src/bin/zee_cli.rs"
 
+# Lightweight embedded/headless CLI binary target.
+# Build with: cargo build --profile release-lite -p zee-tui --bin zee-lite --no-default-features
+[[bin]]
+name = "zee-lite"
+path = "src/bin/zee_lite.rs"
+
 [dependencies]
-zee-core  = { path = "../zee-core" }
+zee-core  = { path = "../zee-core", default-features = false }
 crossterm = "0.28"
 anyhow    = { workspace = true }
 base64    = "0.22"
 unicode-width = { workspace = true }
 chrono    = { workspace = true }
-arboard = "3.6.1"
+arboard   = { version = "3.6.1", optional = true }

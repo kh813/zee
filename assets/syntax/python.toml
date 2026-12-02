@@ -1,6 +1,6 @@
 [meta]
 name = "Python"
-extensions = ["py"]
+extensions = ["py", "pyw", "pyi"]
 line_comment = "#"
 
 [[rule]]

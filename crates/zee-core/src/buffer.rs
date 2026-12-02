@@ -1,12 +1,64 @@
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::ops::Range;
+//! Core text buffer (`Editor`) data model, editing operations, and save pipeline.
+//!
+//! # Two-Phase Save Architecture
+//! GUI frontends must never run blocking filesystem I/O (`File::create`, `write_all`, `flush`)
+//! or syntax compilation on the UI main thread—doing so stalls the platform event loop and
+//! triggers the macOS spinning cursor ("beachball") or Windows "Not Responding" state on slow
+//! volumes (network mounts, Google Drive, iCloud, antivirus scans).
+//!
+//! To support both synchronous callers (CLI/TUI, unit tests) and non-blocking async GUI saves
+//! without duplicating encoding or cleanup logic, saving is split into three composable steps:
+//! 1. [`Editor::prepare_save_payload`] (UI thread, fast in-memory): optionally runs
+//!    [`Editor::cleanup_on_save_for_path`], serializes the rope with line-ending conversion and
+//!    character encoding/BOM, and captures a `(snapshot_undo_len, snapshot_fingerprint)` pair.
+//! 2. [`Editor::write_save_payload_to_disk`] (background thread, blocking I/O): writes the
+//!    serialized bytes to disk and flushes the file handle.
+//! 3. [`Editor::mark_saved`] (UI thread, fast in-memory): matched by [`Editor::id`] so tab
+//!    switching/reordering/closing during background I/O cannot mark the wrong buffer clean,
+//!    and verified against `(snapshot_undo_len, snapshot_fingerprint)` so edits made while the
+//!    write was in flight keep `is_modified() == true`.
+
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use ropey::Rope;
 use crate::{Encoding, LineEnding, ViMode};
 use encoding_rs::*;
+
+/// Generates a process-unique monotonic identifier for each [`Editor`] instance.
+///
+/// Used by asynchronous GUI operations (such as background file saves) to locate the exact
+/// buffer when an async task finishes, even if the user switched, reordered, or closed tabs
+/// while disk I/O was in flight.
+fn next_editor_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Immutable snapshot of a buffer ready to be written to disk on a background thread.
+///
+/// Created on the UI thread by [`Editor::prepare_save_payload`] and consumed by
+/// [`Editor::write_save_payload_to_disk`], then acknowledged back on the UI thread via
+/// [`Editor::mark_saved`].
+#[derive(Debug, Clone)]
+pub struct SavePayload {
+    pub target_path: PathBuf,
+    pub bytes: Vec<u8>,
+    /// `undo_stack.len()` captured immediately after save-time cleanup.
+    pub snapshot_undo_len: usize,
+    /// Content/encoding/line-ending fingerprint captured at snapshot time so concurrent edits
+    /// (including Undo + new Insert that keep `undo_stack.len()` unchanged) are never lost.
+    pub snapshot_fingerprint: u64,
+    /// True if the buffer had no syntax highlighter at snapshot time (e.g. first Save As
+    /// from an untitled document) so the background task can compile one off the UI thread.
+    pub needs_syntax_detection: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct EditDelta {
@@ -17,6 +69,9 @@ pub struct EditDelta {
 }
 
 pub struct Editor {
+    /// Process-unique identifier for correlating async tasks (e.g. background save) with this
+    /// exact buffer instance regardless of tab index changes.
+    pub id: u64,
     pub rope: Rope,
     pub path: Option<PathBuf>,
     pub encoding: Encoding,
@@ -58,6 +113,7 @@ impl Default for Editor {
 impl Editor {
     pub fn new() -> Self {
         Self {
+            id: next_editor_id(),
             rope: Rope::new(),
             path: None,
             encoding: Encoding::Utf8,
@@ -109,6 +165,7 @@ impl Editor {
 
         let line_count = content.lines().count().max(1);
         let mut editor = Self {
+            id: next_editor_id(),
             rope: Rope::from_str(&content),
             path: Some(path.clone()),
             encoding,
@@ -231,6 +288,16 @@ impl Editor {
                     Some("Python")
                 } else if lower.contains("node") || lower.contains("deno") || lower.contains("bun") {
                     Some("JavaScript")
+                } else if lower.contains("ruby") {
+                    Some("Ruby")
+                } else if lower.contains("elixir") {
+                    Some("Elixir")
+                } else if lower.contains("lua") {
+                    Some("Lua")
+                } else if lower.contains("perl") {
+                    Some("Perl")
+                } else if lower.contains("php") {
+                    Some("PHP")
                 } else {
                     None
                 };
@@ -2330,15 +2397,50 @@ impl Editor {
         modified
     }
 
-    pub fn save(&mut self) -> Result<()> {
-        if let Some(path) = self.path.clone() {
-            self.save_as(path)
-        } else {
-            anyhow::bail!("No path associated with buffer")
+    /// Computes a lightweight fingerprint of the buffer's text content, encoding, and line
+    /// ending style.
+    ///
+    /// # Design Note
+    /// Comparing only `undo_stack.len()` is insufficient to detect concurrent edits during an
+    /// asynchronous background save: if a user presses Undo and then inserts a different
+    /// character while disk I/O is in flight, `undo_stack.len()` returns to its pre-save value
+    /// even though the buffer content differs from what was written to disk. Comparing both
+    /// `undo_stack.len()` and `content_fingerprint()` guarantees that any concurrent edit,
+    /// encoding change, or reload keeps `is_modified() == true`.
+    pub fn content_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.rope.len_chars().hash(&mut hasher);
+        for chunk in self.rope.chunks() {
+            chunk.hash(&mut hasher);
         }
+        std::mem::discriminant(&self.encoding).hash(&mut hasher);
+        std::mem::discriminant(&self.line_ending).hash(&mut hasher);
+        hasher.finish()
     }
 
-    pub fn save_as<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+    /// Phase 1 of the two-phase save pipeline (runs on the UI/caller thread, in-memory only).
+    ///
+    /// Optionally applies [`Self::cleanup_on_save_for_path`] (which automatically skips
+    /// Markdown buffers and `.md`/`.markdown` target paths), converts line endings, encodes
+    /// into the configured character encoding with BOM if required, and captures the buffer's
+    /// snapshot state (`snapshot_undo_len`, `snapshot_fingerprint`, `needs_syntax_detection`).
+    ///
+    /// No filesystem I/O or syntax compilation happens here, so GUI callers can safely run
+    /// this on the UI thread before handing the returned [`SavePayload`] to a background task.
+    pub fn prepare_save_payload(
+        &mut self,
+        target_path: PathBuf,
+        trim_trailing_whitespace: bool,
+        ensure_final_newline: bool,
+    ) -> SavePayload {
+        if trim_trailing_whitespace || ensure_final_newline {
+            self.cleanup_on_save_for_path(
+                Some(&target_path),
+                trim_trailing_whitespace,
+                ensure_final_newline,
+            );
+        }
+
         let content = self.rope.to_string();
         let content = match self.line_ending {
             LineEnding::Lf => content.replace("\r\n", "\n").replace('\r', "\n"),
@@ -2366,18 +2468,92 @@ impl Editor {
         let (encoded_bytes, _, _malformed) = encoder.encode(&content);
         bytes.extend_from_slice(&encoded_bytes);
 
-        let mut file = File::create(path.as_ref())?;
-        file.write_all(&bytes)?;
-        file.flush()?;
+        SavePayload {
+            target_path,
+            bytes,
+            snapshot_undo_len: self.undo_stack.len(),
+            snapshot_fingerprint: self.content_fingerprint(),
+            needs_syntax_detection: self.syntax_highlighter.is_none(),
+        }
+    }
 
-        self.path = Some(path.as_ref().to_path_buf());
-        self.modified_since_save = false;
-        self.saved_undo_len = self.undo_stack.len();
+    /// Phase 2 of the two-phase save pipeline (blocking disk I/O; safe to run on any thread).
+    ///
+    /// GUI callers MUST execute this on a background executor so slow volumes (network mounts,
+    /// Google Drive, iCloud, antivirus hooks) cannot freeze the UI main thread.
+    pub fn write_save_payload_to_disk(payload: &SavePayload) -> Result<()> {
+        let mut file = File::create(&payload.target_path)?;
+        file.write_all(&payload.bytes)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Phase 3 of the two-phase save pipeline (runs on the UI/caller thread after disk I/O).
+    ///
+    /// Updates `self.path` and clears the dirty state ONLY if the buffer has not been edited
+    /// since [`Self::prepare_save_payload`] ran (verified via both `undo_stack.len()` and
+    /// [`Self::content_fingerprint`]). If the user edited the buffer while disk I/O was in
+    /// flight, `self.modified_since_save` remains `true` so subsequent edits are never silently
+    /// treated as saved.
+    ///
+    /// If `detected_syntax` was compiled in the background and the editor still has no syntax
+    /// highlighter, applies it now.
+    pub fn mark_saved(
+        &mut self,
+        path: PathBuf,
+        snapshot_undo_len: usize,
+        snapshot_fingerprint: u64,
+        detected_syntax: Option<crate::syntax::SyntaxHighlighter>,
+    ) {
+        self.path = Some(path);
+        let unchanged_since_snapshot = self.undo_stack.len() == snapshot_undo_len
+            && self.content_fingerprint() == snapshot_fingerprint;
+        if unchanged_since_snapshot {
+            self.modified_since_save = false;
+            self.saved_undo_len = snapshot_undo_len;
+        } else {
+            // Buffer diverged while the background write was in flight; keep it marked dirty.
+            self.modified_since_save = true;
+        }
         if self.syntax_highlighter.is_none() {
-            if let Some(highlighter) = Self::detect_syntax(path.as_ref()) {
+            if let Some(highlighter) = detected_syntax {
                 self.update_syntax(Some(highlighter));
             }
         }
+    }
+
+    /// Synchronously saves the buffer to its associated path.
+    ///
+    /// Intended for CLI/TUI and unit tests. GUI callers should use the non-blocking 2-phase
+    /// pipeline (`prepare_save_payload` -> background `write_save_payload_to_disk` -> `mark_saved`).
+    pub fn save(&mut self) -> Result<()> {
+        if let Some(path) = self.path.clone() {
+            self.save_as(path)
+        } else {
+            anyhow::bail!("No path associated with buffer")
+        }
+    }
+
+    /// Synchronously saves the buffer to `path` without modifying buffer text (callers that
+    /// want save-time whitespace/newline cleanup invoke `cleanup_on_save_for_path` beforehand
+    /// or use [`Self::prepare_save_payload`] directly).
+    ///
+    /// Delegates to the same three-step pipeline used by async GUI saves to guarantee identical
+    /// encoding, line-ending conversion, dirty-flag handling, and syntax detection behavior.
+    pub fn save_as<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        let payload = self.prepare_save_payload(path.as_ref().to_path_buf(), false, false);
+        Self::write_save_payload_to_disk(&payload)?;
+        let detected_syntax = if payload.needs_syntax_detection {
+            Self::detect_syntax(&payload.target_path)
+        } else {
+            None
+        };
+        self.mark_saved(
+            payload.target_path,
+            payload.snapshot_undo_len,
+            payload.snapshot_fingerprint,
+            detected_syntax,
+        );
         Ok(())
     }
 
@@ -5052,6 +5228,171 @@ mod tests {
         editor.cursor = 0;
         editor.ensure_cursor_visible_with_metrics(0, 0, false, 4, 320.0, 8.0, 16.0, None, true);
         assert!(editor.scroll_row < editor.line_count());
+    }
+
+    #[test]
+    fn test_two_phase_save_pipeline_and_concurrent_edit_safety() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_two_phase_save_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Every Editor receives a process-unique ID
+        let ed1 = Editor::new();
+        let ed2 = Editor::new();
+        assert_ne!(ed1.id, ed2.id, "Each Editor instance must have a unique id");
+
+        // 2. Clean 2-phase save with UTF-8 BOM + CRLF + first-time syntax detection
+        let rs_path = temp_dir.join("hello.rs");
+        let mut editor = Editor::new();
+        editor.encoding = Encoding::Utf8Bom;
+        editor.line_ending = LineEnding::Crlf;
+        editor.insert(0, "fn main() {}   \nlet x = 1;  ");
+        assert!(editor.is_modified());
+
+        let payload = editor.prepare_save_payload(rs_path.clone(), true, true);
+        assert!(payload.needs_syntax_detection, "Untitled buffer needs syntax detection on first save");
+        assert_eq!(&payload.bytes[..3], &[0xEF, 0xBB, 0xBF], "UTF-8 BOM must be preserved");
+        assert_eq!(
+            std::str::from_utf8(&payload.bytes[3..]).unwrap(),
+            "fn main() {}\r\nlet x = 1;\r\n"
+        );
+
+        Editor::write_save_payload_to_disk(&payload).unwrap();
+        let detected = Editor::detect_syntax(&payload.target_path);
+        assert!(detected.is_some(), "Rust syntax highlighter must be detected for .rs");
+        editor.mark_saved(
+            payload.target_path.clone(),
+            payload.snapshot_undo_len,
+            payload.snapshot_fingerprint,
+            detected,
+        );
+        assert!(!editor.is_modified(), "Clean save with no concurrent edits must clear modified flag");
+        assert_eq!(editor.path.as_deref(), Some(rs_path.as_path()));
+        assert!(editor.syntax_highlighter.is_some());
+
+        // 3. Concurrent insert while background write is in flight keeps buffer dirty
+        let len = editor.rope.len_chars();
+        editor.insert(len, "// line 3\n");
+        let payload2 = editor.prepare_save_payload(rs_path.clone(), false, false);
+        assert!(!payload2.needs_syntax_detection, "Syntax already loaded; must not re-detect");
+        Editor::write_save_payload_to_disk(&payload2).unwrap();
+        // Simulate user typing while background write is still running
+        let len_during = editor.rope.len_chars();
+        editor.insert(len_during, "// typed during io");
+        editor.mark_saved(
+            payload2.target_path.clone(),
+            payload2.snapshot_undo_len,
+            payload2.snapshot_fingerprint,
+            None,
+        );
+        assert!(
+            editor.is_modified(),
+            "Concurrent insert during background save must keep buffer marked dirty"
+        );
+
+        // 4. Undo + different Insert (identical undo_stack.len()!) during background write
+        //    must STILL keep buffer dirty via content_fingerprint
+        let payload3 = editor.prepare_save_payload(rs_path.clone(), false, false);
+        let snap_undo_len = payload3.snapshot_undo_len;
+        Editor::write_save_payload_to_disk(&payload3).unwrap();
+        editor.undo();
+        let len_after_undo = editor.rope.len_chars();
+        editor.insert(len_after_undo, "// different edit!");
+        assert_eq!(
+            editor.undo_stack.len(),
+            snap_undo_len,
+            "Precondition: undo_stack.len() matches snapshot even though content diverged"
+        );
+        editor.mark_saved(
+            payload3.target_path.clone(),
+            payload3.snapshot_undo_len,
+            payload3.snapshot_fingerprint,
+            None,
+        );
+        assert!(
+            editor.is_modified(),
+            "Undo + different Insert during background save must remain dirty via content_fingerprint"
+        );
+
+        // 5. Untitled -> memo.md first Save As via prepare_save_payload skips Markdown cleanup
+        let md_path = temp_dir.join("memo.md");
+        let md_text = "- aaaa\n- bbbb \n- ";
+        let mut md_editor = Editor::new();
+        md_editor.insert(0, md_text);
+        let md_payload = md_editor.prepare_save_payload(md_path.clone(), true, true);
+        assert!(md_payload.needs_syntax_detection);
+        Editor::write_save_payload_to_disk(&md_payload).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&md_path).unwrap(),
+            md_text,
+            "Two-phase Save As to .md must preserve '- ' and trailing spaces without final newline"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_syntax_detection_for_all_builtin_languages_and_shebangs() {
+        let cases = [
+            ("build.bat", "Batch"),
+            ("deploy.cmd", "Batch"),
+            ("settings.ini", "INI"),
+            (".editorconfig", "INI"),
+            (".gitconfig", "INI"),
+            ("app.rb", "Ruby"),
+            ("Gemfile", "Ruby"),
+            ("mix.exs", "Elixir"),
+            ("server.ex", "Elixir"),
+            ("Program.cs", "C#"),
+            ("paper.tex", "LaTeX"),
+            ("init.lua", "Lua"),
+            ("Makefile", "Makefile"),
+            ("rules.mk", "Makefile"),
+            ("index.php", "PHP"),
+            ("script.pl", "Perl"),
+            ("Module.pm", "Perl"),
+            ("figure.ps", "PostScript"),
+            ("diagram.eps", "PostScript"),
+            ("setup.ps1", "PowerShell"),
+            ("query.sql", "SQL"),
+            ("config.yaml", "YAML"),
+            ("config.yml", "YAML"),
+            ("Main.java", "Java"),
+            ("Dockerfile", "Dockerfile"),
+            ("changes.patch", "Diff"),
+            ("page.html", "HTML"),
+            ("styles.scss", "CSS"),
+            ("app.js", "JavaScript"),
+            ("app.tsx", "TypeScript"),
+            ("layout.xml", "XML"),
+            ("tsconfig.jsonc", "JSON"),
+        ];
+
+        for (filename, expected) in cases {
+            let hl = Editor::detect_syntax(Path::new(filename))
+                .unwrap_or_else(|| panic!("Expected syntax '{}' for '{}'", expected, filename));
+            assert_eq!(
+                hl.def.meta.name, expected,
+                "Wrong syntax detected for '{}'",
+                filename
+            );
+        }
+
+        // Shebang detection for extensionless scripts
+        for (shebang, expected) in [
+            ("#!/usr/bin/env ruby\nputs 'hi'\n", "Ruby"),
+            ("#!/usr/bin/env elixir\nIO.puts(:ok)\n", "Elixir"),
+            ("#!/usr/bin/env perl\nprint 1;\n", "Perl"),
+            ("#!/usr/bin/env lua\nprint(1)\n", "Lua"),
+            ("#!/usr/bin/env php\n<?php echo 1;\n", "PHP"),
+        ] {
+            let hl = Editor::detect_syntax_with_content(Path::new("run_script"), Some(shebang))
+                .unwrap_or_else(|| panic!("Expected shebang syntax '{}'", expected));
+            assert_eq!(hl.def.meta.name, expected);
+        }
     }
 }
 

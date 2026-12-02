@@ -1,0 +1,61 @@
+[meta]
+name = "Java"
+extensions = ["java"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+
+[[rule]]
+token = "comment"
+start = "/\\*"
+end = "\\*/"
+
+[[rule]]
+token = "comment"
+pattern = "//.*"
+
+# Text blocks (Java 15+)
+[[rule]]
+token = "string"
+start = "\"\"\""
+end = "\"\"\""
+escape = "\\"
+
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*'"
+
+[[rule]]
+token = "attribute"
+pattern = "@[a-zA-Z_][a-zA-Z0-9_]*"
+
+[[rule]]
+token = "keyword"
+pattern = "abstract|assert|break|case|catch|class|const|continue|default|do|else|enum|extends|final|finally|for|goto|if|implements|import|instanceof|interface|native|new|package|private|protected|public|record|return|sealed|static|strictfp|super|switch|synchronized|this|throw|throws|transient|try|var|volatile|while|yield|permits|non-sealed"
+word_boundary = true
+
+[[rule]]
+token = "type_name"
+pattern = "boolean|byte|char|double|float|int|long|short|void|[A-Z][a-zA-Z0-9_]*"
+word_boundary = true
+
+[[rule]]
+token = "constant"
+pattern = "true|false|null"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)[lLfFdD]?"
+word_boundary = true
+
+[[rule]]
+token = "function"
+pattern = "([a-zA-Z_][a-zA-Z0-9_]*)\\s*\\("
+
+[[rule]]
+token = "operator"
+pattern = "->|::|==|!=|<=|>=|&&|\\|\\||<<|>>|>>>"

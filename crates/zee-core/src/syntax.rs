@@ -1,6 +1,19 @@
+//! Syntax definition loading and regex-based line highlighting.
+//!
+//! # Architecture & Performance Design
+//! - Built-in syntax definitions are embedded via `include_str!` as TOML files and cached
+//!   once per process in [`SyntaxDefinition::builtins_cached`] using `OnceLock`.
+//! - Compiling a [`SyntaxHighlighter`] builds a `Vec<regex::Regex>` for all rules in the
+//!   matched language. While fast in isolation, combining TOML loading, custom user override
+//!   scanning in `~/.config/zee/syntax/`, and regex compilation can cause noticeable frame
+//!   hitches if executed repeatedly on the GUI main thread (e.g. during Save As).
+//! - Callers on the GUI thread should invoke [`Editor::detect_syntax`] on a background
+//!   executor and hand the resulting `Send`-safe [`SyntaxHighlighter`] back to the UI thread.
+
 use serde::{Deserialize, Serialize};
 use regex::Regex;
 use std::ops::Range;
+use std::sync::OnceLock;
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,16 +53,31 @@ pub struct SyntaxDefinition {
 impl SyntaxDefinition {
     pub fn builtins() -> Vec<Self> {
         let files = [
+            include_str!("../../../assets/syntax/batch.toml"),
             include_str!("../../../assets/syntax/c.toml"),
             include_str!("../../../assets/syntax/cpp.toml"),
+            include_str!("../../../assets/syntax/csharp.toml"),
             include_str!("../../../assets/syntax/css.toml"),
+            include_str!("../../../assets/syntax/diff.toml"),
+            include_str!("../../../assets/syntax/dockerfile.toml"),
+            include_str!("../../../assets/syntax/elixir.toml"),
             include_str!("../../../assets/syntax/go.toml"),
             include_str!("../../../assets/syntax/html.toml"),
+            include_str!("../../../assets/syntax/ini.toml"),
+            include_str!("../../../assets/syntax/java.toml"),
             include_str!("../../../assets/syntax/javascript.toml"),
             include_str!("../../../assets/syntax/json.toml"),
+            include_str!("../../../assets/syntax/latex.toml"),
+            include_str!("../../../assets/syntax/lua.toml"),
+            include_str!("../../../assets/syntax/makefile.toml"),
             include_str!("../../../assets/syntax/markdown.toml"),
+            include_str!("../../../assets/syntax/perl.toml"),
+            include_str!("../../../assets/syntax/php.toml"),
             include_str!("../../../assets/syntax/plain-text.toml"),
+            include_str!("../../../assets/syntax/postscript.toml"),
+            include_str!("../../../assets/syntax/powershell.toml"),
             include_str!("../../../assets/syntax/python.toml"),
+            include_str!("../../../assets/syntax/ruby.toml"),
             include_str!("../../../assets/syntax/rust.toml"),
             include_str!("../../../assets/syntax/shell.toml"),
             include_str!("../../../assets/syntax/sql.toml"),
@@ -66,8 +94,23 @@ impl SyntaxDefinition {
             .collect()
     }
 
+    /// Returns a process-wide cached slice of all built-in syntax definitions.
+    ///
+    /// # Design Note
+    /// Parsing all 17+ bundled TOML syntax definitions on every file open or first-time
+    /// Save As adds unnecessary CPU latency (especially when triggered from GUI paths).
+    /// Built-in definitions are immutable at runtime, so caching them in a `OnceLock`
+    /// eliminates repeated TOML deserialization while `load_all()` still dynamically reads
+    /// any user-supplied overrides in `~/.config/zee/syntax/`.
+    pub fn builtins_cached() -> &'static [Self] {
+        static BUILTINS: OnceLock<Vec<SyntaxDefinition>> = OnceLock::new();
+        BUILTINS.get_or_init(Self::builtins).as_slice()
+    }
+
+    /// Loads all syntax definitions by cloning the cached built-ins and merging any custom
+    /// `.toml` definitions found under the user's `syntax/` config directory.
     pub fn load_all() -> Vec<Self> {
-        let mut syntaxes = Self::builtins();
+        let mut syntaxes = Self::builtins_cached().to_vec();
 
         if let Some(syntax_dir) = crate::config::Config::syntax_dir() {
             if syntax_dir.exists() {
@@ -702,6 +745,169 @@ mod tests {
         assert_eq!(swift_states[3], LineState::Normal);
         assert_eq!(swift_states[4], LineState::Normal);
         assert_eq!(swift_hl.highlight_line(&swift_lines[4], swift_states[4])[0].token, TokenType::Keyword);
+    }
+
+    #[test]
+    fn test_builtins_cached_is_stable_and_complete() {
+        let first = SyntaxDefinition::builtins_cached();
+        let second = SyntaxDefinition::builtins_cached();
+        assert!(
+            std::ptr::eq(first.as_ptr(), second.as_ptr()),
+            "builtins_cached() must return the same OnceLock-cached slice across calls"
+        );
+        assert_eq!(first.len(), SyntaxDefinition::builtins().len());
+        for expected in [
+            "Batch", "C", "C++", "C#", "CSS", "Diff", "Dockerfile", "Elixir",
+            "Go", "HTML", "INI", "Java", "JavaScript", "JSON", "LaTeX", "Lua",
+            "Makefile", "Markdown", "Perl", "PHP", "Plain Text", "PostScript",
+            "PowerShell", "Python", "Ruby", "Rust", "Shell", "SQL", "Swift",
+            "TOML", "TypeScript", "XML", "YAML",
+        ] {
+            assert!(
+                first.iter().any(|s| s.meta.name.eq_ignore_ascii_case(expected)),
+                "Cached built-in syntaxes must include {}",
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_new_builtin_syntaxes_highlight_accurately() {
+        let builtins = SyntaxDefinition::builtins_cached();
+        let get_hl = |name: &str| {
+            let def = builtins
+                .iter()
+                .find(|s| s.meta.name.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("Missing built-in syntax: {}", name))
+                .clone();
+            SyntaxHighlighter::new(def).unwrap()
+        };
+
+        // Batch (.bat / .cmd)
+        let bat = get_hl("Batch");
+        assert_eq!(bat.highlight_line("REM build script\n", LineState::Normal)[0].token, TokenType::Comment);
+        assert_eq!(bat.highlight_line(":: quick comment\n", LineState::Normal)[0].token, TokenType::Comment);
+        let bat_echo = bat.highlight_line("@echo off\n", LineState::Normal);
+        assert!(bat_echo.iter().any(|s| s.token == TokenType::Keyword));
+        let bat_var = bat.highlight_line("set DIR=%~dp0\n", LineState::Normal);
+        assert!(bat_var.iter().any(|s| s.token == TokenType::Attribute));
+        assert_eq!(bat.highlight_line(":done\n", LineState::Normal)[0].token, TokenType::Function);
+
+        // INI (.ini / .cfg / .env / .editorconfig)
+        let ini = get_hl("INI");
+        assert_eq!(ini.highlight_line("; semicolon comment\n", LineState::Normal)[0].token, TokenType::Comment);
+        assert_eq!(ini.highlight_line("[database]\n", LineState::Normal)[0].token, TokenType::Keyword);
+        let ini_kv = ini.highlight_line("enabled = true\n", LineState::Normal);
+        assert_eq!(ini_kv[0].token, TokenType::TypeName);
+        assert!(ini_kv.iter().any(|s| s.token == TokenType::Constant));
+
+        // Ruby (.rb / Gemfile) including =begin .. =end multi-line comment
+        let rb = get_hl("Ruby");
+        let rb_lines = vec![
+            "=begin\n".to_string(),
+            "def not_code\n".to_string(),
+            "=end\n".to_string(),
+            "def greet(name); puts :ok; @count = 1; end\n".to_string(),
+        ];
+        let rb_states = rb.compute_line_states(&rb_lines, LineState::Normal);
+        assert_ne!(rb_states[1], LineState::Normal);
+        assert_eq!(rb.highlight_line(&rb_lines[1], rb_states[1])[0].token, TokenType::Comment);
+        assert_eq!(rb_states[3], LineState::Normal);
+        let rb_code = rb.highlight_line(&rb_lines[3], rb_states[3]);
+        assert!(rb_code.iter().any(|s| s.token == TokenType::Keyword));
+        assert!(rb_code.iter().any(|s| s.token == TokenType::Constant));
+        assert!(rb_code.iter().any(|s| s.token == TokenType::Attribute));
+
+        // Elixir (.ex / .exs) including """ heredoc
+        let ex = get_hl("Elixir");
+        let ex_lines = vec![
+            "@doc \"\"\"\n".to_string(),
+            "def not_code\n".to_string(),
+            "\"\"\"\n".to_string(),
+            "defmodule Demo do :ok |> IO.inspect() end\n".to_string(),
+        ];
+        let ex_states = ex.compute_line_states(&ex_lines, LineState::Normal);
+        assert_ne!(ex_states[1], LineState::Normal);
+        assert_eq!(ex.highlight_line(&ex_lines[1], ex_states[1])[0].token, TokenType::String);
+        assert_eq!(ex_states[3], LineState::Normal);
+        let ex_code = ex.highlight_line(&ex_lines[3], ex_states[3]);
+        assert!(ex_code.iter().any(|s| s.token == TokenType::Keyword));
+        assert!(ex_code.iter().any(|s| s.token == TokenType::Constant));
+        assert!(ex_code.iter().any(|s| s.token == TokenType::Operator));
+
+        // LaTeX (.tex) including escaped \% vs % comment
+        let tex = get_hl("LaTeX");
+        let tex_esc = tex.highlight_line("100\\% done % real comment\n", LineState::Normal);
+        assert!(tex_esc.iter().any(|s| s.token == TokenType::Constant));
+        assert!(tex_esc.iter().any(|s| s.token == TokenType::Comment));
+        assert_eq!(tex.highlight_line("\\section{Intro}\n", LineState::Normal)[0].token, TokenType::Keyword);
+
+        // Perl (.pl / .pm) including =pod .. =cut block
+        let pl = get_hl("Perl");
+        let pl_lines = vec![
+            "=pod\n".to_string(),
+            "sub doc_only {}\n".to_string(),
+            "=cut\n".to_string(),
+            "my $x = 42;\n".to_string(),
+        ];
+        let pl_states = pl.compute_line_states(&pl_lines, LineState::Normal);
+        assert_ne!(pl_states[1], LineState::Normal);
+        assert_eq!(pl_states[3], LineState::Normal);
+        let pl_code = pl.highlight_line(&pl_lines[3], pl_states[3]);
+        assert!(pl_code.iter().any(|s| s.token == TokenType::Keyword));
+        assert!(pl_code.iter().any(|s| s.token == TokenType::Attribute));
+
+        // PostScript (.ps / .eps)
+        let ps = get_hl("PostScript");
+        assert_eq!(ps.highlight_line("%!PS-Adobe-3.0\n", LineState::Normal)[0].token, TokenType::Attribute);
+        let ps_line = ps.highlight_line("/Helvetica findfont 12 scalefont (Hello) show showpage\n", LineState::Normal);
+        assert!(ps_line.iter().any(|s| s.token == TokenType::TypeName));
+        assert!(ps_line.iter().any(|s| s.token == TokenType::Keyword));
+        assert!(ps_line.iter().any(|s| s.token == TokenType::String));
+
+        // PowerShell (.ps1), Lua (.lua), C# (.cs), PHP (.php), Java (.java), Dockerfile, Makefile, Diff
+        let ps1 = get_hl("PowerShell");
+        let ps1_line = ps1.highlight_line("if ($x -eq 1) { Get-ChildItem }\n", LineState::Normal);
+        assert!(ps1_line.iter().any(|s| s.token == TokenType::Keyword));
+        assert!(ps1_line.iter().any(|s| s.token == TokenType::Attribute));
+        assert!(ps1_line.iter().any(|s| s.token == TokenType::Function));
+
+        let lua = get_hl("Lua");
+        assert!(lua.highlight_line("local function hi() return true end\n", LineState::Normal).iter().any(|s| s.token == TokenType::Keyword));
+
+        let cs = get_hl("C#");
+        assert!(cs.highlight_line("public async Task Run() {}\n", LineState::Normal).iter().any(|s| s.token == TokenType::Keyword));
+
+        let php = get_hl("PHP");
+        assert!(php.highlight_line("<?php echo $msg; ?>\n", LineState::Normal).iter().any(|s| s.token == TokenType::Attribute));
+
+        let java = get_hl("Java");
+        assert!(java.highlight_line("@Override public void run() {}\n", LineState::Normal).iter().any(|s| s.token == TokenType::Attribute));
+
+        let docker = get_hl("Dockerfile");
+        assert_eq!(docker.highlight_line("FROM rust:1.80 AS builder\n", LineState::Normal)[0].token, TokenType::Keyword);
+
+        let make = get_hl("Makefile");
+        assert_eq!(make.highlight_line("build: $(SRCS)\n", LineState::Normal)[0].token, TokenType::Function);
+
+        let diff = get_hl("Diff");
+        assert_eq!(diff.highlight_line("@@ -1,2 +1,3 @@\n", LineState::Normal)[0].token, TokenType::Attribute);
+        assert_eq!(diff.highlight_line("+added line\n", LineState::Normal)[0].token, TokenType::String);
+        assert_eq!(diff.highlight_line("-removed line\n", LineState::Normal)[0].token, TokenType::Error);
+    }
+
+    #[test]
+    fn test_manual_documents_all_builtin_syntaxes() {
+        let manual = include_str!("../../../MANUAL.md");
+        for def in SyntaxDefinition::builtins_cached() {
+            let marker = format!("**{}**", def.meta.name);
+            assert!(
+                manual.contains(&marker),
+                "MANUAL.md must document built-in syntax '{}' (expected '{}')",
+                def.meta.name,
+                marker
+            );
+        }
     }
 }
 

@@ -1,4 +1,27 @@
-use std::path::PathBuf;
+//! Top-level GPUI window view coordinating editor, sidebar, tab bar, menus, dialogs, and actions.
+//!
+//! # UI Main-Thread Responsiveness Architecture
+//! All GPUI `WindowView` callbacks execute on the platform UI main thread (AppKit main thread on
+//! macOS, Win32 UI thread on Windows, Wayland/X11 event loop on Linux). Blocking this thread even
+//! briefly triggers OS freeze indicators (macOS spinning beachball, Windows "Not Responding").
+//!
+//! Three design invariants enforce main-thread responsiveness during file save & menu updates:
+//! 1. **Native GPUI save picker + reentrancy guard**: Save / Save As dialogs use GPUI's native
+//!    `cx.prompt_for_new_path` (which integrates cleanly with GPUI's platform window loop on macOS,
+//!    Windows, and Linux) instead of `rfd::AsyncFileDialog`, and are guarded by
+//!    `WindowView::save_dialog_in_flight` so rapid repeated `Cmd+S`/`Ctrl+S` cannot attach
+//!    conflicting modal sheets to the same `NSWindow`.
+//! 2. **Non-blocking two-phase async save**: `spawn_async_save` snapshots and encodes the buffer
+//!    in memory on the UI thread (`Workspace::prepare_active_editor_save_payload`), performs all
+//!    blocking disk I/O, first-time syntax detection (`Editor::detect_syntax`), and Google Drive
+//!    metadata detection (`GDriveManager::is_gdrive_path`) on `cx.background_executor()`, and
+//!    acknowledges completion on the UI thread via `Workspace::complete_editor_save` matched by
+//!    unique `Editor::id` and `(snapshot_undo_len, snapshot_fingerprint)`.
+//! 3. **Background-refreshed native menu Git cache**: `update_native_menus` never spawns
+//!    synchronous `git` subprocesses on the UI thread; instead it reads immediately from
+//!    [`GitMenuCache`] and refreshes stale entries asynchronously on `cx.background_executor()`.
+
+use std::path::{Path, PathBuf};
 use gpui::*;
 #[allow(unused_imports)]
 use gpui::prelude::FluentBuilder;
@@ -23,6 +46,115 @@ use crate::widgets::menu_bar::{MenuBar, SubmenuId};
 
 use crate::widgets::dialog::{Dialog, DialogType, DialogEvent, UnsavedChangesIntent};
 
+/// Caches Git repository/ignore status used by the macOS native menu bar so
+/// [`WindowView::update_native_menus`] never blocks the UI main thread on `git` subprocesses.
+///
+/// # Design & Concurrency Invariants
+/// - `cached_key`: `(root_path, active_file_path)` for which `(is_git_repo, active_file_ignored)`
+///   were computed.
+/// - `in_flight_key`: prevents spawning duplicate concurrent `git` queries when rapid workspace
+///   updates fire while a background query is already running for the same key.
+/// - `generation`: incremented by [`Self::invalidate`] (e.g. after Git actions, `.gitignore`
+///   saves, or file-tree refreshes) so older in-flight results are discarded instead of clobbering
+///   newer state.
+/// - `values_for` preserves `is_git_repo` when switching between files inside the same root
+///   directory so repo-level Git menu items do not flicker while the per-file ignore check runs.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct GitMenuCache {
+    cached_key: Option<(PathBuf, Option<PathBuf>)>,
+    is_git_repo: bool,
+    active_file_ignored: bool,
+    in_flight_key: Option<(PathBuf, Option<PathBuf>)>,
+    generation: u64,
+}
+
+#[allow(dead_code)]
+impl GitMenuCache {
+    /// Returns the best currently known `(is_git_repo, active_file_ignored)` for `key` without
+    /// doing any I/O.
+    pub(crate) fn values_for(&self, key: &(PathBuf, Option<PathBuf>)) -> (bool, bool) {
+        if self.cached_key.as_ref() == Some(key) {
+            return (self.is_git_repo, self.active_file_ignored);
+        }
+        if self.cached_key.as_ref().map(|(root, _)| root) == Some(&key.0) {
+            // Same workspace root, different active file: keep repo status immediately while
+            // per-file ignore status refreshes in the background.
+            return (self.is_git_repo, false);
+        }
+        (false, false)
+    }
+
+    /// Returns `true` if `key` is neither cached nor currently being refreshed in the background.
+    pub(crate) fn needs_refresh(&self, key: &(PathBuf, Option<PathBuf>)) -> bool {
+        self.cached_key.as_ref() != Some(key) && self.in_flight_key.as_ref() != Some(key)
+    }
+
+    /// Marks `key` as in-flight and returns the current cache generation token to pass back to
+    /// [`Self::apply_result`].
+    pub(crate) fn begin_refresh(&mut self, key: (PathBuf, Option<PathBuf>)) -> u64 {
+        self.in_flight_key = Some(key);
+        self.generation
+    }
+
+    /// Applies the result of a background Git query if it still matches the latest in-flight key
+    /// and generation. Returns `true` if the displayed menu state changed and native menus should
+    /// be rebuilt.
+    pub(crate) fn apply_result(
+        &mut self,
+        key: (PathBuf, Option<PathBuf>),
+        generation: u64,
+        is_git_repo: bool,
+        active_file_ignored: bool,
+    ) -> bool {
+        if generation != self.generation || self.in_flight_key.as_ref() != Some(&key) {
+            return false;
+        }
+        let prev_displayed = self.values_for(&key);
+        self.in_flight_key = None;
+        self.cached_key = Some(key);
+        self.is_git_repo = is_git_repo;
+        self.active_file_ignored = active_file_ignored;
+        prev_displayed != (is_git_repo, active_file_ignored)
+    }
+
+    /// Invalidates cached and in-flight state so the next menu refresh re-queries Git status.
+    pub(crate) fn invalidate(&mut self) {
+        self.cached_key = None;
+        self.in_flight_key = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Resolves the initial directory and optional suggested filename passed to GPUI's native
+/// `cx.prompt_for_new_path(directory, suggested_name)` dialog.
+///
+/// Priority for initial directory:
+/// 1. Parent directory of `active_path` (when it exists on disk).
+/// 2. Workspace `root_path` (when it exists on disk).
+/// 3. Fallback to [`zee_core::file_tree::user_root_dir`].
+pub(crate) fn resolve_save_prompt_defaults(
+    active_path: Option<&Path>,
+    root_path: &Path,
+    has_custom_root: bool,
+) -> (PathBuf, Option<String>) {
+    let suggested_name = active_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
+
+    if let Some(parent) = active_path.and_then(|p| p.parent()) {
+        if !parent.as_os_str().is_empty() && parent.is_dir() {
+            return (parent.to_path_buf(), suggested_name);
+        }
+    }
+
+    if (has_custom_root || root_path.is_dir()) && root_path.is_dir() {
+        return (root_path.to_path_buf(), suggested_name);
+    }
+
+    (zee_core::file_tree::user_root_dir(), suggested_name)
+}
+
 pub struct WindowView {
     window_handle: AnyWindowHandle,
     config: Config,
@@ -42,6 +174,10 @@ pub struct WindowView {
     focus_handle: FocusHandle,
     plugins_version: usize,
     last_menu_state: (usize, usize, usize, bool),
+    /// Asynchronous cache of Git menu state so `update_native_menus` never blocks the UI thread.
+    git_menu_cache: GitMenuCache,
+    /// Reentrancy guard preventing overlapping native Save / Save As dialogs on the same window.
+    save_dialog_in_flight: bool,
 }
 
 impl WindowView {
@@ -314,11 +450,13 @@ impl WindowView {
                     this.show_dialog(DialogType::ConfirmDelete { target_path: target.clone() }, None, cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::Refresh => {
+                    this.git_menu_cache.invalidate();
                     this.workspace.update(cx, |w, cx| {
                         w.file_tree.refresh();
                         w.update_outline();
                         cx.notify();
                     });
+                    this.update_native_menus(cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::ToggleShowHidden => {
                     this.workspace.update(cx, |w, cx| {
@@ -359,7 +497,7 @@ impl WindowView {
             }
         }).detach();
 
-        Self {
+        let mut view = Self {
             window_handle: window.window_handle(),
             config,
             i18n,
@@ -378,7 +516,13 @@ impl WindowView {
             focus_handle,
             plugins_version,
             last_menu_state: (0, 0, 0, false),
-        }
+            git_menu_cache: GitMenuCache::default(),
+            save_dialog_in_flight: false,
+        };
+        // Prime Git menu cache asynchronously on startup so both macOS native menus and
+        // Windows/Linux dropdown Git menus are ready without blocking the UI thread.
+        view.schedule_git_menu_refresh(cx);
+        view
     }
 
     fn dismiss_dialog(&mut self, cx: &mut Context<Self>) {
@@ -417,23 +561,80 @@ impl WindowView {
                     }).detach();
                 }
                 DialogEvent::Save(intent) => {
+                    // Use the two-phase async save pipeline so saving from the Unsaved Changes
+                    // dialog never blocks the UI main thread, while still waiting for disk I/O
+                    // to finish before closing the tab/window, reloading, or quitting.
                     let intent = *intent;
-                    this.workspace.update(cx, |w, cx| {
-                        let _ = w.save_active_editor();
-                        if intent == UnsavedChangesIntent::Reload {
-                            let _ = w.reload_active_editor();
-                        }
-                        cx.notify();
+                    let save_job = this.workspace.update(cx, |w, _| {
+                        w.prepare_active_editor_save_payload(None)
                     });
                     this.dismiss_dialog(cx);
-                    if intent == UnsavedChangesIntent::CloseWindow {
-                        this.continue_close_window(cx);
-                        return;
-                    }
-                    
-                    cx.spawn(move |_, cx: &mut AsyncApp| {
-                        let cx = cx.clone();
+
+                    let bg_executor = cx.background_executor().clone();
+                    cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                        let mut cx = cx.clone();
                         async move {
+                            if let Some((editor_id, payload)) = save_job {
+                                let target_path = payload.target_path.clone();
+                                let snapshot_undo_len = payload.snapshot_undo_len;
+                                let snapshot_fingerprint = payload.snapshot_fingerprint;
+                                let needs_syntax_detection = payload.needs_syntax_detection;
+                                let (write_res, detected_syntax) = bg_executor
+                                    .spawn(async move {
+                                        let write_res = Editor::write_save_payload_to_disk(&payload);
+                                        let detected_syntax = if write_res.is_ok() && needs_syntax_detection {
+                                            Editor::detect_syntax(&payload.target_path)
+                                        } else {
+                                            None
+                                        };
+                                        if write_res.is_ok()
+                                            && zee_core::gdrive::GDriveManager::is_gdrive_path(&payload.target_path)
+                                        {
+                                            zee_core::gdrive::GDriveManager::sync_in_background(&payload.target_path, None);
+                                        }
+                                        (write_res, detected_syntax)
+                                    })
+                                    .await;
+
+                                if let Err(err) = write_res {
+                                    eprintln!("Failed to save {:?}: {}", target_path, err);
+                                } else {
+                                    let _ = this_weak.update(&mut cx, |view, cx| {
+                                        view.workspace.update(cx, |w, cx| {
+                                            w.complete_editor_save(
+                                                editor_id,
+                                                target_path.clone(),
+                                                snapshot_undo_len,
+                                                snapshot_fingerprint,
+                                                detected_syntax,
+                                            );
+                                            if intent == UnsavedChangesIntent::Reload {
+                                                let _ = w.reload_active_editor();
+                                            }
+                                            cx.notify();
+                                        });
+                                        if target_path.file_name().and_then(|n| n.to_str()) == Some(".gitignore") {
+                                            view.git_menu_cache.invalidate();
+                                        }
+                                        view.update_native_menus(cx);
+                                    });
+                                }
+                            } else if intent == UnsavedChangesIntent::Reload {
+                                let _ = this_weak.update(&mut cx, |view, cx| {
+                                    view.workspace.update(cx, |w, cx| {
+                                        let _ = w.reload_active_editor();
+                                        cx.notify();
+                                    });
+                                });
+                            }
+
+                            if intent == UnsavedChangesIntent::CloseWindow {
+                                let _ = this_weak.update(&mut cx, |view, cx| {
+                                    view.continue_close_window(cx);
+                                });
+                                return;
+                            }
+
                             cx.update(|cx| {
                                 // Restore focus
                                 if let Some(window_handle) = cx.active_window() {
@@ -447,8 +648,8 @@ impl WindowView {
                                         }
                                     });
                                 }
-                                
-                                // Dispatch action
+
+                                // Dispatch follow-up action after disk write has completed
                                 match intent {
                                     UnsavedChangesIntent::Quit => cx.dispatch_action(&Quit {}),
                                     UnsavedChangesIntent::CloseTab => cx.dispatch_action(&CloseTab {}),
@@ -703,64 +904,151 @@ impl WindowView {
         self.show_dialog(DialogType::GoogleDrive, Some(window), cx);
     }
 
-    fn handle_save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let path_opt = workspace.read(cx).active_editor().and_then(|e| e.path.clone());
-        if path_opt.is_none() && workspace.read(cx).active_editor().is_none() {
+    /// Runs the two-phase asynchronous save pipeline for the active editor.
+    ///
+    /// - Phase 1 (UI thread, fast in-memory): calls [`Workspace::prepare_active_editor_save_payload`]
+    ///   to run save-time cleanup (skipping Markdown), encode bytes, and snapshot undo/content state.
+    /// - Phase 2 (background executor, off UI thread): writes the encoded bytes to disk, compiles
+    ///   syntax highlighting on first save (`Editor::detect_syntax`), and checks whether the saved
+    ///   path belongs to Google Drive (`GDriveManager::is_gdrive_path`) to trigger background sync.
+    /// - Phase 3 (UI thread): calls [`Workspace::complete_editor_save`] matched by `editor_id` so
+    ///   tab switching/reordering/closing during disk I/O cannot affect another buffer, and
+    ///   refreshes native menus (invalidating [`GitMenuCache`] if `.gitignore` was saved).
+    fn spawn_async_save(&mut self, target_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some((editor_id, payload)) = self.workspace.update(cx, |w, _| {
+            w.prepare_active_editor_save_payload(target_path)
+        }) else {
             return;
-        }
-        if let Some(path) = path_opt {
-            workspace.update(cx, |w, cx| {
-                let _ = w.save_active_editor();
-                cx.notify();
-            });
-            if zee_core::gdrive::GDriveManager::is_gdrive_path(&path) {
-                zee_core::gdrive::GDriveManager::sync_in_background(&path, None);
-            }
-        } else {
-            cx.spawn(|_, cx: &mut AsyncApp| {
-                let cx = cx.clone();
-                async move {
-                    let file = rfd::AsyncFileDialog::new()
-                        .save_file()
-                        .await;
-                    if let Some(file) = file {
-                        let path = file.path().to_path_buf();
-                        cx.update(|cx| {
-                            workspace.update(cx, |w, cx| {
-                                let _ = w.save_as_active_editor(&path);
+        };
+
+        let target_path = payload.target_path.clone();
+        let snapshot_undo_len = payload.snapshot_undo_len;
+        let snapshot_fingerprint = payload.snapshot_fingerprint;
+        let needs_syntax_detection = payload.needs_syntax_detection;
+        let bg_executor = cx.background_executor().clone();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let (write_res, detected_syntax) = bg_executor
+                    .spawn(async move {
+                        let write_res = Editor::write_save_payload_to_disk(&payload);
+                        let detected_syntax = if write_res.is_ok() && needs_syntax_detection {
+                            Editor::detect_syntax(&payload.target_path)
+                        } else {
+                            None
+                        };
+                        if write_res.is_ok()
+                            && zee_core::gdrive::GDriveManager::is_gdrive_path(&payload.target_path)
+                        {
+                            zee_core::gdrive::GDriveManager::sync_in_background(&payload.target_path, None);
+                        }
+                        (write_res, detected_syntax)
+                    })
+                    .await;
+
+                match write_res {
+                    Ok(()) => {
+                        let _ = this.update(&mut cx, |view, cx| {
+                            view.workspace.update(cx, |w, cx| {
+                                w.complete_editor_save(
+                                    editor_id,
+                                    target_path.clone(),
+                                    snapshot_undo_len,
+                                    snapshot_fingerprint,
+                                    detected_syntax,
+                                );
                                 cx.notify();
                             });
+                            if target_path.file_name().and_then(|n| n.to_str()) == Some(".gitignore") {
+                                view.git_menu_cache.invalidate();
+                            }
+                            view.update_native_menus(cx);
                         });
                     }
+                    Err(err) => {
+                        eprintln!("Failed to save {:?}: {}", target_path, err);
+                    }
                 }
-            }).detach();
+            }
+        }).detach();
+    }
+
+    /// Opens GPUI's native Save As dialog (`cx.prompt_for_new_path`) and saves the active buffer
+    /// asynchronously if the user confirms a destination path.
+    ///
+    /// # Why GPUI's `prompt_for_new_path` instead of `rfd::AsyncFileDialog`
+    /// `rfd` creates an `NSSavePanel` modal sheet on macOS directly via `app.mainWindow()` and
+    /// `CGShieldingWindowLevel` outside GPUI's own window/event-loop lifecycle, which can cause
+    /// modal conflicts or spinning cursors (especially if `Cmd+S` is pressed twice).
+    /// GPUI's `prompt_for_new_path` is implemented natively for macOS, Windows, and Linux and
+    /// coordinates directly with GPUI's platform dispatcher. `self.save_dialog_in_flight` further
+    /// guarantees that at most one save sheet is active per window at a time, and is always reset
+    /// on every exit path (confirm, cancel, or platform error).
+    fn prompt_and_save_as(&mut self, cx: &mut Context<Self>) {
+        if self.save_dialog_in_flight {
+            return;
+        }
+        let (dir, suggested) = {
+            let ws = self.workspace.read(cx);
+            let Some(active) = ws.active_editor() else {
+                return;
+            };
+            resolve_save_prompt_defaults(
+                active.path.as_deref(),
+                &ws.file_tree.root_path,
+                ws.has_custom_root,
+            )
+        };
+
+        self.save_dialog_in_flight = true;
+        let path_receiver = cx.prompt_for_new_path(&dir, suggested.as_deref());
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let chosen_path = match path_receiver.await {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(err)) => {
+                        eprintln!("Save dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
+
+                let _ = this.update(&mut cx, |view, cx| {
+                    view.save_dialog_in_flight = false;
+                    if let Some(path) = chosen_path {
+                        view.spawn_async_save(Some(path), cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn handle_save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
+        let (has_editor, has_path) = {
+            let ws = self.workspace.read(cx);
+            match ws.active_editor() {
+                Some(editor) => (true, editor.path.is_some()),
+                None => (false, false),
+            }
+        };
+        if !has_editor {
+            return;
+        }
+        if has_path {
+            self.spawn_async_save(None, cx);
+        } else {
+            self.prompt_and_save_as(cx);
         }
     }
 
     fn handle_save_as(&mut self, _: &SaveAs, _window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        if workspace.read(cx).active_editor().is_none() {
+        if self.workspace.read(cx).active_editor().is_none() {
             return;
         }
-        cx.spawn(|_, cx: &mut AsyncApp| {
-            let cx = cx.clone();
-            async move {
-                let file = rfd::AsyncFileDialog::new()
-                    .save_file()
-                    .await;
-                
-                if let Some(file) = file {
-                    let path = file.path().to_path_buf();
-                    cx.update(|cx| {
-                        workspace.update(cx, |w, cx| {
-                            let _ = w.save_as_active_editor(&path);
-                            cx.notify();
-                        });
-                    });
-                }
-            }
-        }).detach();
+        self.prompt_and_save_as(cx);
     }
 
     fn handle_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1512,35 +1800,96 @@ impl WindowView {
     }
 
     fn handle_refresh_file_tree(&mut self, _: &RefreshFileTree, _window: &mut Window, cx: &mut Context<Self>) {
+        self.git_menu_cache.invalidate();
         self.workspace.update(cx, |w, cx| {
             w.file_tree.refresh();
             w.update_outline();
             cx.notify();
         });
+        self.update_native_menus(cx);
         cx.notify();
     }
 
+    /// Schedules a background refresh of [`Self::git_menu_cache`] whenever the workspace root
+    /// or active file path has changed (or the cache was invalidated).
+    ///
+    /// Runs on all desktop platforms (macOS native menu bar and Windows/Linux in-window menu bar)
+    /// so neither `update_native_menus` nor `render_git_menu` ever spawns synchronous `git`
+    /// subprocesses on the UI main thread.
+    fn schedule_git_menu_refresh(&mut self, cx: &mut Context<Self>) {
+        let (root_path, active_file_path) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.file_tree.root_path.clone(),
+                ws.active_editor().and_then(|e| e.path.clone()),
+            )
+        };
+        let cache_key = (root_path.clone(), active_file_path.clone());
+        if !self.git_menu_cache.needs_refresh(&cache_key) {
+            return;
+        }
+
+        let generation = self.git_menu_cache.begin_refresh(cache_key.clone());
+        let bg_executor = cx.background_executor().clone();
+        let bg_root = root_path;
+        let bg_file = active_file_path;
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let (is_repo, is_ignored) = bg_executor
+                    .spawn(async move {
+                        let is_repo = zee_core::git::is_git_repo(&bg_root);
+                        let is_ignored = bg_file
+                            .as_deref()
+                            .map(|p| zee_core::git::is_path_ignored_in_repo(&bg_root, p, is_repo))
+                            .unwrap_or(false);
+                        (is_repo, is_ignored)
+                    })
+                    .await;
+
+                let _ = this.update(&mut cx, |view, cx| {
+                    if view.git_menu_cache.apply_result(cache_key, generation, is_repo, is_ignored) {
+                        view.update_native_menus(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    /// Rebuilds the macOS native menu bar (and refreshes the cross-platform [`GitMenuCache`] in
+    /// the background) without ever performing synchronous Git subprocess calls on the UI thread.
+    ///
+    /// # Design Note
+    /// `WindowView::new` calls this method from `cx.observe(&workspace, ...)` whenever edits,
+    /// selections, tab switches, or saves occur. Previously it invoked `git::is_git_repo` and
+    /// `git::is_path_ignored` synchronously (spawning up to 3 `git` processes on the main thread
+    /// with no timeout), which could stall AppKit and trigger a macOS beachball cursor.
+    ///
+    /// Now it reads immediately from [`GitMenuCache::values_for`] to update menus on the current
+    /// frame, and delegates stale cache entries to [`Self::schedule_git_menu_refresh`] on
+    /// `cx.background_executor()`.
     #[allow(unused_variables)]
-    fn update_native_menus(&self, cx: &mut Context<Self>) {
+    fn update_native_menus(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
-            let ws = self.workspace.read(cx);
-            let root_path = &ws.file_tree.root_path;
-            let is_git_repo = zee_core::git::is_git_repo(root_path);
-            let active_editor = ws.active_editor();
-            let has_active_editor = active_editor.is_some();
-            let has_active_file = active_editor.and_then(|e| e.path.as_ref()).is_some();
-            let active_file_ignored = if is_git_repo {
-                active_editor
-                    .and_then(|e| e.path.as_ref())
-                    .map(|p| zee_core::git::is_path_ignored(root_path, p))
-                    .unwrap_or(false)
-            } else {
-                false
+            let (root_path, active_file_path, has_active_editor, has_active_file, can_undo, can_redo, has_selection) = {
+                let ws = self.workspace.read(cx);
+                let active_editor = ws.active_editor();
+                (
+                    ws.file_tree.root_path.clone(),
+                    active_editor.and_then(|e| e.path.clone()),
+                    active_editor.is_some(),
+                    active_editor.and_then(|e| e.path.as_ref()).is_some(),
+                    active_editor.map(|e| !e.undo_stack.is_empty()).unwrap_or(false),
+                    active_editor.map(|e| !e.redo_stack.is_empty()).unwrap_or(false),
+                    active_editor.map(|e| e.selection.is_some()).unwrap_or(false),
+                )
             };
-            let can_undo = active_editor.map(|e| !e.undo_stack.is_empty()).unwrap_or(false);
-            let can_redo = active_editor.map(|e| !e.redo_stack.is_empty()).unwrap_or(false);
-            let has_selection = active_editor.map(|e| e.selection.is_some()).unwrap_or(false);
+
+            let cache_key = (root_path, active_file_path);
+            let (is_git_repo, active_file_ignored) = self.git_menu_cache.values_for(&cache_key);
 
             let ctx = crate::app::MenuContext {
                 is_git_repo,
@@ -1552,13 +1901,18 @@ impl WindowView {
                 has_selection,
             };
 
-            cx.set_menus(crate::app::build_native_menus(
-                &self.i18n,
-                &self.config,
-                Some(&ws.plugin_manager),
-                Some(&ctx),
-            ));
+            {
+                let ws = self.workspace.read(cx);
+                cx.set_menus(crate::app::build_native_menus(
+                    &self.i18n,
+                    &self.config,
+                    Some(&ws.plugin_manager),
+                    Some(&ctx),
+                ));
+            }
         }
+
+        self.schedule_git_menu_refresh(cx);
     }
 
     fn handle_toggle_line_numbers(&mut self, _: &ToggleLineNumbers, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2128,6 +2482,7 @@ impl WindowView {
             "git_easy_new_draft" => {
                 match zee_core::git::git_new_draft(&root_path, None) {
                     Ok(msg) => {
+                        self.git_menu_cache.invalidate();
                         self.workspace.update(cx, |w, cx| {
                             w.file_tree.refresh();
                             cx.notify();
@@ -2149,6 +2504,7 @@ impl WindowView {
             "git_easy_merge_draft" => {
                 match zee_core::git::git_merge_draft(&root_path) {
                     Ok(msg) => {
+                        self.git_menu_cache.invalidate();
                         self.workspace.update(cx, |w, cx| {
                             w.file_tree.refresh();
                             if let Some(editor) = w.active_editor_mut() {
@@ -2177,6 +2533,7 @@ impl WindowView {
             "git_easy_switch_draft" => {
                 match zee_core::git::git_switch_draft(&root_path) {
                     Ok(msg) => {
+                        self.git_menu_cache.invalidate();
                         self.workspace.update(cx, |w, cx| {
                             w.file_tree.refresh();
                             if let Some(editor) = w.active_editor_mut() {
@@ -2258,6 +2615,7 @@ impl WindowView {
                     match zee_core::git::add_to_gitignore(&root_path, target) {
                         Ok(()) => {
                             let name = target.file_name().unwrap_or_default().to_string_lossy().to_string();
+                            self.git_menu_cache.invalidate();
                             self.workspace.update(cx, |w, cx| {
                                 w.file_tree.refresh();
                                 cx.notify();
@@ -2287,6 +2645,7 @@ impl WindowView {
                     match zee_core::git::remove_from_gitignore(&root_path, target) {
                         Ok(()) => {
                             let name = target.file_name().unwrap_or_default().to_string_lossy().to_string();
+                            self.git_menu_cache.invalidate();
                             self.workspace.update(cx, |w, cx| {
                                 w.file_tree.refresh();
                                 cx.notify();
@@ -3459,19 +3818,15 @@ impl WindowView {
     }
 
     fn render_git_menu(&self, fg: Rgba, hover_bg: Rgba, muted_fg: Rgba, border: Rgba, cx: &mut Context<Self>) -> impl IntoElement {
-        let ws = self.workspace.read(cx);
-        let root_path = &ws.file_tree.root_path;
-        let is_git_repo = zee_core::git::is_git_repo(root_path);
-        let active_editor = ws.active_editor();
-        let has_active_file = active_editor.and_then(|e| e.path.as_ref()).is_some();
-        let is_ignored = if is_git_repo {
-            active_editor
-                .and_then(|e| e.path.as_ref())
-                .map(|p| zee_core::git::is_path_ignored(root_path, p))
-                .unwrap_or(false)
-        } else {
-            false
+        // Read from the background-populated GitMenuCache so rendering the Git dropdown
+        // on Windows/Linux never spawns synchronous `git` subprocesses inside `render()`.
+        let (cache_key, has_active_file) = {
+            let ws = self.workspace.read(cx);
+            let active_file = ws.active_editor().and_then(|e| e.path.clone());
+            let has_file = active_file.is_some();
+            ((ws.file_tree.root_path.clone(), active_file), has_file)
         };
+        let (is_git_repo, is_ignored) = self.git_menu_cache.values_for(&cache_key);
 
         let (ignore_label, ignore_cmd) = if is_ignored {
             (self.i18n.get("menu.git.unignore_file").to_string(), "git_easy_unignore_file".to_string())

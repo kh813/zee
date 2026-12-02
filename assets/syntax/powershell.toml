@@ -1,0 +1,52 @@
+[meta]
+name = "PowerShell"
+extensions = ["ps1", "psm1", "psd1"]
+line_comment = "#"
+block_comment = ["<#", "#>"]
+
+[[rule]]
+token = "comment"
+start = "<#"
+end = "#>"
+
+[[rule]]
+token = "comment"
+pattern = "#.*"
+
+[[rule]]
+token = "string"
+pattern = "\"[^\"`\\r\\n]*(?:`.[^\"`\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'(?:''|[^'\\r\\n])*'"
+
+# Variables ($var, $env:PATH, ${var})
+[[rule]]
+token = "attribute"
+pattern = "\\$\\{[^}]+\\}|\\$[a-zA-Z0-9_:?^]+"
+
+[[rule]]
+token = "constant"
+pattern = "(?i)\\$(?:true|false|null)"
+
+[[rule]]
+token = "keyword"
+pattern = "(?i)(?:begin|break|catch|class|continue|data|define|do|dynamicparam|else|elseif|end|enum|exit|filter|finally|for|foreach|from|function|hidden|if|in|inlinescript|parallel|param|process|return|sequence|static|switch|throw|trap|try|until|using|var|while|workflow)"
+word_boundary = true
+
+# PowerShell comparison / logical operators (-eq, -ne, -and, etc.)
+[[rule]]
+token = "operator"
+pattern = "(?i)-(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split|join|and|or|xor|not|is|isnot|as|f)\\b"
+
+# Cmdlets (Verb-Noun)
+[[rule]]
+token = "function"
+pattern = "[A-Za-z]+-[A-Za-z][A-Za-z0-9]*"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F]+|[0-9]+(?:\\.[0-9]+)?)"
+word_boundary = true

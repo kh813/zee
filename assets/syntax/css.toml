@@ -1,6 +1,6 @@
 [meta]
 name = "CSS"
-extensions = ["css"]
+extensions = ["css", "scss", "less"]
 block_comment = ["/*", "*/"]
 
 [[rule]]

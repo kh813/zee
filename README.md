@@ -76,11 +76,12 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
 - **Direct CLI Line Jumps / コマンドラインからの行指定起動**:
   - Open files directly at specific line numbers: `zee file.rs:42` or `zee +42 file.rs`.
   - *ファイル名に行番号を添えて即座に対象行を開く。*
-- **Extensible Plugins & Customization / プラグイン・カスタマイズ拡張**:
+- **Extensible Plugins & Built-in Syntax Highlighting (33 Languages) / プラグイン・内蔵シンタックスハイライト（33言語対応）**:
+  - Built-in syntax highlighting for **33 languages**: Batch (`.bat`/`.cmd`), C, C++, C#, CSS/SCSS/Less, Diff/Patch, Dockerfile, Elixir, Go, HTML, INI/Config (`.ini`/`.cfg`/`.conf`/`.env`), Java, JavaScript, JSON, LaTeX, Lua, Makefile, Markdown, Perl, PHP, Plain Text, PostScript, PowerShell, Python, Ruby, Rust, Shell, SQL, Swift, TOML, TypeScript, XML, YAML. (See [MANUAL.md](MANUAL.md#built-in-syntax-highlighting--内蔵シンタックスハイライト対応言語一覧) for full extension list.)
   - Sandboxed WASM & Lua runtime for custom text transformers and outlines with an in-app Plugin Manager.
   - Fully customizable color schemes (themes), syntax highlighting (regex-based), and translations (locales) via simple TOML files.
   - Built-in syntax highlighting (e.g. Python, Rust) can be automatically overridden simply by dropping a custom `python.toml` into `~/.config/zee/syntax/`.
-  - *WASM/Luaプラグインによる高機能拡張に加え、テーマ、シンタックスハイライト、UI言語パックをTOMLファイルで自由にカスタマイズ・追加・上書き可能（[開発・カスタマイズガイド](docs/plugin_development_guide.md#10-静的リソース拡張テーマシンタックス言語パック)）。*
+  - *33言語のシンタックスハイライトを標準内蔵（オフライン環境でも即利用可能）。WASM/Luaプラグインによる拡張に加え、テーマ・シンタックス・UI言語パックをTOMLファイルで自由にカスタマイズ・追加・上書き可能（[開発・カスタマイズガイド](docs/plugin_development_guide.md#10-静的リソース拡張テーマシンタックス言語パック)）。*
 - **Optional Vi Mode / Viモード (Vim互換)**:
   - Modal editing (`Normal`, `Insert`, `Visual`, `VisualBlock`) with Ex command line (`:w`, `:q`, `:wq`, `:%s`).
   - Full Japanese IME transparency: automatically normalizes full-width keys (`っ` for `dd`, `い` for `i`).
@@ -128,7 +129,8 @@ Pre-compiled standalone packages and installers are also available on the [Relea
 | :--- | :--- | :--- | :--- |
 | `zee-macos-arm64.zip` | macOS (Apple Silicon) | Native GUI (`Zee.app`) | Drag & drop to `/Applications` (Finder / Spotlight対応) |
 | `zee-windows-x64.zip` | Windows (x86-64) | Native GUI (`zee.exe`) | Standalone desktop executable (デスクトップアプリ単体) |
-| `zee-linux-x64.zip` | Linux (x86-64) | Pure CLI (`zee` & `zee-cli`) | Zero-dependency terminal binaries (サーバー・SSH向け軽量版) |
+| `zee-cli-<ver>-linux-x64.zip` | Linux (x86-64) | Full CLI (`zee`) | Full-featured terminal binary (WASM/Lua plugins, Google Drive, self-update) |
+| `zee-lite-<ver>-linux-x64.zip` | Linux (x86-64) | Lightweight CLI (`zee-lite`) | Ultra-compact (~2–3 MB) terminal binary for embedded/headless Linux (all 33 built-in syntaxes, Vi mode, Git, OSC 52 clipboard; omits WASM/Lua/network) |
 | `zee-desktop-linux-x64.zip` | Linux (x86-64) | Desktop (`zee` dual, `zee-cli`) | Full desktop bundle with .desktop file & icon (デスクトップ向け兼用版) |
 
 ### macOS Gatekeeper Note / macOSでの初回起動時の注意
@@ -184,6 +186,7 @@ make
 
 # Or build individually / 個別ビルド:
 make cli      # Pure CLI binaries: dist/zee-cli and dist/zee
+make lite     # Lightweight embedded CLI (~2-3 MB): dist/zee-lite (--no-default-features)
 make gui      # GUI: dist/Zee.app (macOS) or dist/zee (Linux dual binary)
 
 # Install to ~/.local/bin and ~/Applications (macOS)

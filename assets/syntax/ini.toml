@@ -1,0 +1,47 @@
+[meta]
+name = "INI"
+extensions = ["ini", "cfg", "conf", "env", "properties", "editorconfig", "gitconfig", "service", "desktop"]
+line_comment = "#"
+
+# Full-line comments starting with # or ;
+[[rule]]
+token = "comment"
+pattern = "^\\s*[#;].*"
+
+# Section headers: [section] or [section "subsection"]
+[[rule]]
+token = "keyword"
+pattern = "^\\s*\\[[^\\]\\r\\n]+\\]"
+
+# Keys before = or : (capture group 1 highlights only the key name)
+[[rule]]
+token = "type_name"
+pattern = "^\\s*([a-zA-Z0-9_.\\-/]+)\\s*[=:]"
+
+# Quoted strings
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*'"
+
+# Inline comments preceded by whitespace
+[[rule]]
+token = "comment"
+pattern = "\\s+[#;].*"
+
+[[rule]]
+token = "constant"
+pattern = "(?i)(?:true|false|yes|no|on|off|null|none)"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "-?[0-9]+(?:\\.[0-9]+)?"
+word_boundary = true
+
+[[rule]]
+token = "operator"
+pattern = "[=:]"

@@ -42,6 +42,16 @@ codegen-units = 256
 lto = "off"
 strip = false
 
+# Size-optimized profile for embedded / headless Linux CLI (`zee-lite`).
+# Pair with: cargo build --profile release-lite -p zee-tui --bin zee-lite --no-default-features
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [profile.test]
 debug = 0
 opt-level = 0

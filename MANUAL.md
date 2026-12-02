@@ -272,6 +272,49 @@ line_height = 20.0
 
 ## 5. Custom Themes, Syntaxes & Locales / テーマ・シンタックス・言語パックのカスタマイズ
 
+### Built-in Syntax Highlighting / 内蔵シンタックスハイライト対応言語一覧
+
+Zee includes built-in syntax highlighting for **33 languages / file formats** out of the box (available in both GUI, full CLI `zee`, and lightweight CLI `zee-lite` without requiring network access):  
+*Zee は以下の **33種類の言語・ファイル形式** のシンタックスハイライトを標準内蔵しています（GUI版・通常CLI版 `zee`・軽量CLI版 `zee-lite` のすべてでオフラインのまま利用できます）。*
+
+| Language / 言語 | Extensions & Filenames / 対応拡張子・ファイル名 | Comment / コメント記法 |
+| :--- | :--- | :--- |
+| **Batch** | `.bat`, `.cmd` | `REM ` |
+| **C** | `.c`, `.h` | `//`, `/* ... */` |
+| **C++** | `.cpp`, `.hpp`, `.cc`, `.cxx`, `.c++`, `.hh`, `.hxx` | `//`, `/* ... */` |
+| **C#** | `.cs` | `//`, `/* ... */` |
+| **CSS** | `.css`, `.scss`, `.less` | `/* ... */` |
+| **Diff** | `.diff`, `.patch` | — |
+| **Dockerfile** | `Dockerfile`, `.dockerfile` | `#` |
+| **Elixir** | `.ex`, `.exs`, `.heex`, `.leex`, `.eex` (and `#!/usr/bin/env elixir`) | `#` |
+| **Go** | `.go` | `//`, `/* ... */` |
+| **HTML** | `.html`, `.htm` | `<!-- ... -->` |
+| **INI** | `.ini`, `.cfg`, `.conf`, `.env`, `.properties`, `.editorconfig`, `.gitconfig`, `.service`, `.desktop` | `#` / `;` |
+| **Java** | `.java` | `//`, `/* ... */` |
+| **JavaScript** | `.js`, `.mjs`, `.cjs`, `.jsx` (and `node`/`deno`/`bun` shebang) | `//`, `/* ... */` |
+| **JSON** | `.json`, `.jsonc`, `.jsonl` | — |
+| **LaTeX** | `.tex`, `.latex`, `.sty`, `.cls`, `.bib`, `.dtx` | `%` |
+| **Lua** | `.lua` (and `lua` shebang) | `--`, `--[[ ... ]]` |
+| **Makefile** | `Makefile`, `makefile`, `GNUmakefile`, `.mk`, `.mak` | `#` |
+| **Markdown** | `.md`, `.markdown` | `<!-- ... -->` |
+| **Perl** | `.pl`, `.pm`, `.t`, `.pod` (and `perl` shebang) | `#` |
+| **PHP** | `.php`, `.phtml` (and `php` shebang) | `//`, `/* ... */` |
+| **Plain Text** | `.txt` | — |
+| **PostScript** | `.ps`, `.eps` | `%` |
+| **PowerShell** | `.ps1`, `.psm1`, `.psd1` | `#`, `<# ... #>` |
+| **Python** | `.py`, `.pyw`, `.pyi` (and `python` shebang) | `#` |
+| **Ruby** | `.rb`, `.rake`, `.gemspec`, `.ru`, `Gemfile`, `Rakefile`, `Podfile`, `Vagrantfile` (and `ruby` shebang) | `#` |
+| **Rust** | `.rs` | `//`, `/* ... */` |
+| **Shell** | `.sh`, `.bash`, `.zsh`, `.ksh`, `.csh`, `.tcsh`, `.command`, `.bashrc`, `.zshrc`, `.bash_profile`, `.profile`, `.zprofile` (and `sh`/`bash`/`zsh` shebang) | `#` |
+| **SQL** | `.sql` | `--` |
+| **Swift** | `.swift` | `//`, `/* ... */` |
+| **TOML** | `.toml` | `#` |
+| **TypeScript** | `.ts`, `.tsx`, `.mts`, `.cts` | `//`, `/* ... */` |
+| **XML** | `.xml`, `.svg`, `.plist`, `.xhtml`, `.xsd`, `.xsl`, `.csproj` | `<!-- ... -->` |
+| **YAML** | `.yaml`, `.yml` | `#` |
+
+---
+
 Zee allows you to customize and extend color schemes (themes), syntax definitions, and menu language translations simply by placing TOML files in your configuration folder or installing them via the in-app **Plugin Manager**.  
 *Zee では、設定フォルダに TOML ファイルを配置するか、アプリ内の「プラグイン管理（Plugin Manager）」からインストールすることで、テーマ、シンタックス定義、言語パックを自由にカスタマイズ・追加できます。*
 

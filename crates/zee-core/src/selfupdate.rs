@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
+#[cfg(feature = "network")]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,6 +74,7 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
+#[cfg(feature = "network")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GithubReleaseResponse {
     tag_name: String,
@@ -104,6 +107,7 @@ pub fn check_latest(app_type: AppType) -> Result<ReleaseInfo> {
 }
 
 /// Query GitHub Releases for the latest published release, optionally including pre-releases.
+#[cfg(feature = "network")]
 pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) -> Result<ReleaseInfo> {
     let user_agent = format!("zee-updater/{}", CURRENT_VERSION);
 
@@ -161,6 +165,12 @@ pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) ->
     })
 }
 
+/// Lightweight (`--no-default-features`) fallback when online networking (`network`) is disabled.
+#[cfg(not(feature = "network"))]
+pub fn check_latest_with_options(_app_type: AppType, _include_prerelease: bool) -> Result<ReleaseInfo> {
+    Err(anyhow!("Online update checks are disabled in this lightweight build"))
+}
+
 /// Find matching release asset for the current OS, CPU architecture, and application type.
 pub fn find_matching_asset(assets: &[ReleaseAsset], app_type: AppType) -> Option<&ReleaseAsset> {
     find_matching_asset_for_platform(assets, app_type, std::env::consts::OS, std::env::consts::ARCH)
@@ -181,7 +191,9 @@ pub fn find_matching_asset_for_platform<'a>(
         AppType::Gui => {
             name.starts_with("zee-gui-")
                 || name.starts_with("zeeg-")
-                || (name.starts_with("zee-") && !name.starts_with("zee-cli-"))
+                || (name.starts_with("zee-")
+                    && !name.starts_with("zee-cli-")
+                    && !name.starts_with("zee-lite-"))
         }
         AppType::Cli => {
             if has_cli_prefix {
@@ -190,6 +202,7 @@ pub fn find_matching_asset_for_platform<'a>(
                 name.starts_with("zee-")
                     && !name.starts_with("zee-gui-")
                     && !name.starts_with("zeeg-")
+                    && !name.starts_with("zee-lite-")
             }
         }
     };
@@ -305,6 +318,7 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Download a file from URL to memory.
+#[cfg(feature = "network")]
 pub fn download_file(url: &str) -> Result<Vec<u8>> {
     let resp = ureq::get(url)
         .set("User-Agent", &format!("zee-updater/{}", CURRENT_VERSION))
@@ -320,6 +334,12 @@ pub fn download_file(url: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).context("Failed to read update data")?;
     Ok(bytes)
+}
+
+/// Lightweight (`--no-default-features`) fallback when online networking (`network`) is disabled.
+#[cfg(not(feature = "network"))]
+pub fn download_file(_url: &str) -> Result<Vec<u8>> {
+    Err(anyhow!("Online update downloads are disabled in this lightweight build"))
 }
 
 /// Strips verbatim UNC prefix (`\\?\` or `\\?\UNC\`) added by Windows canonicalize(),
@@ -1834,5 +1854,38 @@ mod tests {
         let res = relaunch_gui(&temp_bin);
         assert!(res.is_ok(), "relaunch_gui should succeed: {:?}", res);
         let _ = fs::remove_file(&temp_bin);
+    }
+
+    #[test]
+    fn test_find_matching_asset_excludes_zee_lite_from_gui_and_cli() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "zee-lite-v0.3.18-linux-x64.zip".to_string(),
+                browser_download_url: "https://example.com/zee-lite.zip".to_string(),
+                size: 2_500_000,
+            },
+            ReleaseAsset {
+                name: "zee-cli-v0.3.18-linux-x64.zip".to_string(),
+                browser_download_url: "https://example.com/zee-cli.zip".to_string(),
+                size: 20_000_000,
+            },
+            ReleaseAsset {
+                name: "zee-v0.3.18-macos-arm64.zip".to_string(),
+                browser_download_url: "https://example.com/zee-macos.zip".to_string(),
+                size: 18_000_000,
+            },
+        ];
+
+        let linux_cli = find_matching_asset_for_platform(&assets, AppType::Cli, "linux", "x86_64");
+        assert_eq!(linux_cli.map(|a| a.name.as_str()), Some("zee-cli-v0.3.18-linux-x64.zip"));
+
+        // Linux GUI release is not in assets -> must return None (NOT zee-lite!)
+        let linux_gui = find_matching_asset_for_platform(&assets, AppType::Gui, "linux", "x86_64");
+        assert!(linux_gui.is_none(), "zee-lite archive must never be mistaken for a GUI asset");
+
+        // Even if only zee-lite exists, neither Gui nor Cli should auto-select it
+        let lite_only = vec![assets[0].clone()];
+        assert!(find_matching_asset_for_platform(&lite_only, AppType::Gui, "linux", "x86_64").is_none());
+        assert!(find_matching_asset_for_platform(&lite_only, AppType::Cli, "linux", "x86_64").is_none());
     }
 }

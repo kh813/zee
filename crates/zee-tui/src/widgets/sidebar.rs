@@ -99,10 +99,7 @@ impl Sidebar {
     }
 
     pub fn ensure_plugins_loaded(&mut self) {
-        if self.plugin_manager.plugins.is_empty()
-            && self.plugin_manager.lua_plugins.is_empty()
-            && self.plugin_manager.component_plugins.is_empty()
-        {
+        if self.plugin_manager.is_empty() {
             self.reload_plugins();
         }
     }

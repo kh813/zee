@@ -1,0 +1,57 @@
+[meta]
+name = "Perl"
+extensions = ["pl", "pm", "t", "pod"]
+line_comment = "#"
+
+# POD documentation blocks (=pod / =head1 ... =cut)
+[[rule]]
+token = "comment"
+start = "^=(?:pod|head[1-4]|over|item|back|begin|for|encoding)\\b"
+end = "^=cut\\b"
+
+# Shebang
+[[rule]]
+token = "attribute"
+pattern = "^#!.*"
+
+# Single-line comments
+[[rule]]
+token = "comment"
+pattern = "#.*"
+
+# Double- and single-quoted strings with escapes
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*'"
+
+# Backtick command strings
+[[rule]]
+token = "string"
+pattern = "`[^`\\\\\\r\\n]*(?:\\\\.[^`\\\\\\r\\n]*)*`"
+
+# Scalars ($var), arrays (@arr), hashes (%hash)
+[[rule]]
+token = "attribute"
+pattern = "[$@%](?:\\{[^}]+\\}|[a-zA-Z_][a-zA-Z0-9_:]*|[0-9]+|[_!@$?&+`'.\\\\/|,-])"
+
+[[rule]]
+token = "keyword"
+pattern = "BEGIN|END|CHECK|INIT|UNITCHECK|and|cmp|continue|default|do|else|elsif|eq|eval|for|foreach|ge|given|goto|gt|if|last|le|local|lt|my|ne|next|no|not|or|our|package|redo|require|return|say|state|sub|unless|until|use|when|while|xor|die|warn|print|printf|open|close|chomp|chop|push|pop|shift|unshift|splice|split|join|map|grep|sort|keys|values|each|exists|delete|defined|undef|ref|bless|strict|warnings"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)"
+word_boundary = true
+
+[[rule]]
+token = "function"
+pattern = "([a-zA-Z_][a-zA-Z0-9_]*)\\s*\\("
+
+[[rule]]
+token = "operator"
+pattern = "=>|->|=~|!~|==|!=|<=|>=|<=>|&&|\\|\\||//|\\.\\.\\.|\\.\\."

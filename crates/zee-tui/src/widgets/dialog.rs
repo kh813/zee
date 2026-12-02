@@ -1798,15 +1798,21 @@ pub struct UpdateDialog {
 
 impl UpdateDialog {
     pub fn new(i18n: &zee_core::I18n, include_prerelease: bool) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx_check = tx.clone();
-        
+        let dialog = Self::new_without_check(i18n);
+        let tx_check = dialog.tx.clone();
         std::thread::spawn(move || {
             let res = zee_core::selfupdate::check_latest_with_options(zee_core::selfupdate::AppType::Cli, include_prerelease)
                 .map_err(|e| e.to_string());
             let _ = tx_check.send(UpdateMsg::CheckDone(res));
         });
+        dialog
+    }
 
+    /// Constructs an `UpdateDialog` without spawning the background network check thread.
+    /// Used by `Self::new` (which attaches the background check) and by deterministic unit
+    /// tests so test assertions never race against an asynchronous `UpdateMsg::CheckDone`.
+    fn new_without_check(i18n: &zee_core::I18n) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
         Self {
             state: std::sync::Mutex::new(UpdateState::Checking),
             selected_btn: std::sync::Mutex::new(0),
@@ -5108,7 +5114,7 @@ mod tests {
     #[test]
     fn test_update_dialog_available_with_and_without_asset() {
         let i18n = zee_core::I18n::load("en");
-        let mut dialog = UpdateDialog::new(&i18n, false);
+        let mut dialog = UpdateDialog::new_without_check(&i18n);
 
         // 1. With downloadable asset_url
         let avail_with_asset = UpdateState::Available {

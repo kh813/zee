@@ -3230,11 +3230,16 @@ impl App {
                         match subcmd.as_str() {
                             "list" => {
                                 let mut names = Vec::new();
-                                for p in &self.sidebar.plugin_manager.plugins {
-                                    names.push(format!("{} (wasm)", p.manifest.name));
-                                }
-                                for p in &self.sidebar.plugin_manager.lua_plugins {
-                                    names.push(format!("{} (lua)", p.manifest.name));
+                                for m in self.sidebar.plugin_manager.all_manifests() {
+                                    match m.plugin_type {
+                                        zee_core::plugin::PluginType::Wasm => {
+                                            names.push(format!("{} (wasm)", m.name));
+                                        }
+                                        zee_core::plugin::PluginType::Lua => {
+                                            names.push(format!("{} (lua)", m.name));
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 if names.is_empty() {
                                     self.vi_message = Some(("No plugins installed".to_string(), false));

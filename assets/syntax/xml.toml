@@ -1,6 +1,6 @@
 [meta]
 name = "XML"
-extensions = ["xml", "svg", "plist"]
+extensions = ["xml", "svg", "plist", "xhtml", "xsd", "xsl", "csproj"]
 block_comment = ["<!--", "-->"]
 
 [[rule]]

@@ -1,0 +1,75 @@
+[meta]
+name = "Elixir"
+extensions = ["ex", "exs", "heex", "leex", "eex"]
+line_comment = "#"
+
+# Single-line comments
+[[rule]]
+token = "comment"
+pattern = "#.*"
+
+# Multi-line heredoc strings / @doc / @moduledoc (must precede single-line strings)
+[[rule]]
+token = "string"
+start = "\"\"\""
+end = "\"\"\""
+escape = "\\"
+
+[[rule]]
+token = "string"
+start = "'''"
+end = "'''"
+escape = "\\"
+
+# Double- and single-quoted strings / charlists
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*'"
+
+# Sigils (~r/.../, ~s"...", ~w(...) etc.)
+[[rule]]
+token = "string"
+pattern = "~[a-zA-Z](?:/[^/\\r\\n]*/|\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|\\([^)\\r\\n]*\\)|\\[[^\\]\\r\\n]*\\]|\\{[^}\\r\\n]*\\})[a-zA-Z]*"
+
+# Module attributes (@doc, @spec, @moduledoc, @impl, @behaviour)
+[[rule]]
+token = "attribute"
+pattern = "@[a-zA-Z_][a-zA-Z0-9_]*"
+
+# Atoms (:ok, :error, :gen_server)
+[[rule]]
+token = "constant"
+pattern = ":[a-zA-Z_][a-zA-Z0-9_@?!]*"
+
+[[rule]]
+token = "keyword"
+pattern = "def|defp|defmodule|defmacro|defmacrop|defstruct|defprotocol|defimpl|defdelegate|defguard|defguardp|defexception|defoverridable|do|end|fn|if|unless|else|case|cond|with|for|in|when|try|catch|rescue|after|raise|throw|receive|send|import|alias|require|use|quote|unquote|unquote_splicing|and|or|not|super"
+word_boundary = true
+
+[[rule]]
+token = "constant"
+pattern = "true|false|nil|__MODULE__|__DIR__|__ENV__|__CALLER__|__STACKTRACE__"
+word_boundary = true
+
+# Module / Struct aliases (PascalCase)
+[[rule]]
+token = "type_name"
+pattern = "[A-Z][a-zA-Z0-9_]*"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)"
+word_boundary = true
+
+[[rule]]
+token = "function"
+pattern = "([a-zA-Z_][a-zA-Z0-9_?!]*)\\s*\\("
+
+[[rule]]
+token = "operator"
+pattern = "\\|>|<-|->|=>|<>|::|===|!==|==|!=|<=|>=|\\+\\+|--|\\|\\||&&|\\\\"

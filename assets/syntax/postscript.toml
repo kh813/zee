@@ -1,0 +1,49 @@
+[meta]
+name = "PostScript"
+extensions = ["ps", "eps"]
+line_comment = "%"
+
+# DSC comments (%!PS-Adobe-..., %%BoundingBox: ...)
+[[rule]]
+token = "attribute"
+pattern = "^%(?:!|%).*"
+
+# Regular comments (% ...)
+[[rule]]
+token = "comment"
+pattern = "%.*"
+
+# PostScript strings in parentheses (...) with backslash escapes
+[[rule]]
+token = "string"
+pattern = "\\([^()\\\\\\r\\n]*(?:\\\\.[^()\\\\\\r\\n]*)*\\)"
+
+# Hexadecimal strings (<4A6F686E>)
+[[rule]]
+token = "string"
+pattern = "<[0-9a-fA-F\\s]*>"
+
+# Literal names (/Helvetica, /myProc)
+[[rule]]
+token = "type_name"
+pattern = "/[a-zA-Z0-9_.$+\\-]+"
+
+# Core PostScript operators & control flow
+[[rule]]
+token = "keyword"
+pattern = "def|bind|load|store|where|begin|end|dict|currentdict|exch|dup|pop|copy|roll|index|clear|count|mark|cleartomark|counttomark|if|ifelse|for|repeat|loop|exit|stop|stopped|forall|exec|add|sub|mul|div|idiv|mod|neg|abs|sqrt|sin|cos|atan|exp|ln|log|round|floor|ceiling|truncate|eq|ne|gt|ge|lt|le|and|or|not|xor|bitshift|array|aload|astore|get|put|getinterval|putinterval|length|string|newpath|moveto|rmoveto|lineto|rlineto|curveto|rcurveto|arc|arcn|arcto|closepath|stroke|fill|eofill|clip|eoclip|gsave|grestore|initgraphics|translate|scale|rotate|concat|setlinewidth|setlinecap|setlinejoin|setmiterlimit|setdash|setgray|setrgbcolor|setcmykcolor|sethsbcolor|findfont|scalefont|makefont|setfont|show|ashow|widthshow|kshow|stringwidth|showpage|copypage|erasepage|save|restore"
+word_boundary = true
+
+[[rule]]
+token = "constant"
+pattern = "true|false|null"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:[0-9]+#[0-9a-zA-Z]+|-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+word_boundary = true
+
+[[rule]]
+token = "punctuation"
+pattern = "<<|>>|[\\[\\]{}]"

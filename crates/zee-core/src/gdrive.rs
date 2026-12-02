@@ -1,15 +1,20 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(feature = "network")]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(feature = "network")]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "network")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+#[cfg(feature = "network")]
 use crate::selfupdate::open_url;
 
 /// Default Google Drive OAuth 2.0 Client ID for Zee Desktop Application.
@@ -363,6 +368,7 @@ impl GDriveManager {
     }
 
     /// Refresh access token using Google OAuth 2.0 token endpoint.
+    #[cfg(feature = "network")]
     pub fn refresh_access_token(refresh_token: &str) -> Result<GDriveToken> {
         let client_id = Self::get_client_id().context("Google Drive Client ID is not configured")?;
         let client_secret = Self::get_client_secret().unwrap_or_default();
@@ -390,9 +396,15 @@ impl GDriveManager {
         })
     }
 
+    #[cfg(not(feature = "network"))]
+    pub fn refresh_access_token(_refresh_token: &str) -> Result<GDriveToken> {
+        Err(anyhow::anyhow!("Google Drive networking is disabled in this lightweight build"))
+    }
+
     /// Start the browser-based OAuth 2.0 loopback flow.
     /// Opens the default browser to authorize, receives callback on 127.0.0.1, exchanges code for token, and saves it.
     /// Times out after 60 seconds if authorization is not completed.
+    #[cfg(feature = "network")]
     pub fn start_oauth_flow() -> Result<GDriveToken> {
         let client_id = Self::get_client_id().context("Google Drive Client ID is not configured. Please enter your OAuth Client ID in Settings.")?;
         let client_secret = Self::get_client_secret().unwrap_or_default();
@@ -507,8 +519,14 @@ impl GDriveManager {
         Ok(token)
     }
 
+    #[cfg(not(feature = "network"))]
+    pub fn start_oauth_flow() -> Result<GDriveToken> {
+        Err(anyhow::anyhow!("Google Drive networking is disabled in this lightweight build"))
+    }
+
     /// List files and folders in Google Drive.
     /// If `parent_id` is None, lists files in root ("My Drive").
+    #[cfg(feature = "network")]
     pub fn list_files(parent_id: Option<&str>, search_query: Option<&str>) -> Result<Vec<GDriveItem>> {
         let access_token = Self::get_valid_access_token()?;
 
@@ -571,7 +589,13 @@ impl GDriveManager {
         Ok(items)
     }
 
+    #[cfg(not(feature = "network"))]
+    pub fn list_files(_parent_id: Option<&str>, _search_query: Option<&str>) -> Result<Vec<GDriveItem>> {
+        Err(anyhow::anyhow!("Google Drive networking is disabled in this lightweight build"))
+    }
+
     /// Download a file's content from Google Drive.
+    #[cfg(feature = "network")]
     pub fn download_file(file_id: &str, mime_type: &str) -> Result<Vec<u8>> {
         let access_token = Self::get_valid_access_token()?;
 
@@ -594,6 +618,11 @@ impl GDriveManager {
         let mut bytes = Vec::new();
         resp.into_reader().read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub fn download_file(_file_id: &str, _mime_type: &str) -> Result<Vec<u8>> {
+        Err(anyhow::anyhow!("Google Drive networking is disabled in this lightweight build"))
     }
 
     /// Download and cache a Google Drive file locally for immediate zero-latency editing.
@@ -624,6 +653,7 @@ impl GDriveManager {
     }
 
     /// Upload/update file content back to Google Drive (creates a new revision).
+    #[cfg(feature = "network")]
     pub fn upload_file(file_id: &str, data: &[u8]) -> Result<()> {
         let access_token = Self::get_valid_access_token()?;
         let upload_url = format!("{}/files/{}?uploadType=media", GOOGLE_DRIVE_UPLOAD_BASE, file_id);
@@ -635,6 +665,11 @@ impl GDriveManager {
             .map_err(|e| parse_ureq_error(e, "Failed to upload updated file content to Google Drive"))?;
 
         Ok(())
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub fn upload_file(_file_id: &str, _data: &[u8]) -> Result<()> {
+        Err(anyhow::anyhow!("Google Drive networking is disabled in this lightweight build"))
     }
 
     /// Load the metadata map of currently cached Google Drive files.
@@ -665,12 +700,25 @@ impl GDriveManager {
     }
 
     /// Check if a given file path is a cached Google Drive file.
+    /// Returns true if `path` corresponds to a cached Google Drive file.
+    ///
+    /// # Design & Performance Note
+    /// Performs a zero-I/O prefix check against `cache_dir()` first, and short-circuits
+    /// immediately if `gdrive_metadata.json` does not exist so users who do not use
+    /// Google Drive never pay JSON deserialization costs. In GUI save flows, this is
+    /// still invoked from the background I/O task rather than the UI main thread.
     pub fn is_gdrive_path<P: AsRef<Path>>(path: P) -> bool {
         let path = path.as_ref();
         if let Some(cache_root) = Self::cache_dir() {
             if path.starts_with(&cache_root) {
                 return true;
             }
+        }
+        let Some(meta_path) = Self::metadata_file_path() else {
+            return false;
+        };
+        if !meta_path.exists() {
+            return false;
         }
         let meta = Self::load_metadata();
         meta.contains_key(path)
@@ -734,6 +782,7 @@ impl GDriveManager {
 }
 
 /// Helper function to URL-encode characters.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn urlencoding_encode(s: &str) -> String {
     let mut encoded = String::new();
     for b in s.bytes() {
@@ -750,6 +799,7 @@ fn urlencoding_encode(s: &str) -> String {
 }
 
 /// Extract query parameter value from an HTTP request line.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn extract_query_param(request_line: &str, param: &str) -> Option<String> {
     // E.g. "GET /?code=4/0A...&scope=... HTTP/1.1"
     let path = request_line.split_whitespace().nth(1)?;
@@ -766,6 +816,7 @@ fn extract_query_param(request_line: &str, param: &str) -> Option<String> {
 }
 
 /// Simple URL decode helper for query param.
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
 fn urlencoding_decode(s: &str) -> String {
     let mut res = String::new();
     let bytes = s.as_bytes();
@@ -791,6 +842,7 @@ fn urlencoding_decode(s: &str) -> String {
 }
 
 /// Parse ureq HTTP/network errors into user-friendly diagnostic messages.
+#[cfg(feature = "network")]
 fn parse_ureq_error(err: ureq::Error, action_context: &str) -> anyhow::Error {
     match err {
         ureq::Error::Status(code, resp) => {

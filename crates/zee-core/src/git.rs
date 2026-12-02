@@ -68,6 +68,15 @@ pub fn is_git_installed() -> bool {
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// Checks whether `root` resides inside a Git working tree.
+///
+/// # Design & Threading Warning
+/// When `.git` is not directly present under `root`, this spawns a synchronous
+/// `git rev-parse --is-inside-work-tree` subprocess without a timeout. On macOS/Windows,
+/// calling this directly on the GUI main thread (e.g., during menu rebuilds or save
+/// notifications) can block the UI event loop and trigger a spinning beachball—especially
+/// when `root` is the user's home directory, iCloud Drive, or a network mount.
+/// GUI callers **must** run this on a background executor and cache the result.
 pub fn is_git_repo(root: &Path) -> bool {
     if root.join(".git").exists() {
         return true;
@@ -114,7 +123,24 @@ pub fn relative_path<'a>(root: &'a Path, target: &'a Path) -> PathBuf {
     target.strip_prefix(root).unwrap_or(target).to_path_buf()
 }
 
+/// Checks whether `target` is ignored by Git under `root`.
+///
+/// # Design & Threading Warning
+/// Falls back to spawning `git check-ignore`, which is a blocking subprocess call.
+/// Prefer calling [`is_path_ignored_in_repo`] on a background executor when `is_git_repo(root)`
+/// has already been computed so `git rev-parse` is not invoked twice.
 pub fn is_path_ignored(root: &Path, target: &Path) -> bool {
+    let is_repo = is_git_repo(root);
+    is_path_ignored_in_repo(root, target, is_repo)
+}
+
+/// Variant of [`is_path_ignored`] that accepts a precomputed `is_repo` flag to avoid
+/// spawning a redundant `git rev-parse` subprocess.
+///
+/// Fast-paths exact filename/relative-path matches against `root/.gitignore` before
+/// invoking `git check-ignore` (when `is_repo` is true). Must be called from a
+/// background thread in GUI code to avoid stalling the UI event loop.
+pub fn is_path_ignored_in_repo(root: &Path, target: &Path, is_repo: bool) -> bool {
     let rel = relative_path(root, target);
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -139,8 +165,8 @@ pub fn is_path_ignored(root: &Path, target: &Path) -> bool {
         }
     }
 
-    // 2. git check-ignore
-    if is_git_repo(root) {
+    // 2. git check-ignore (only when already confirmed to be inside a Git repo)
+    if is_repo {
         let mut cmd = base_git_command(root);
         cmd.args(["check-ignore", &rel_str]);
         if let Ok(output) = cmd.output() {
@@ -588,6 +614,42 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(!items[0].hash.is_empty());
         assert!(items[0].message.contains("First snapshot"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_path_ignored_in_repo_avoids_redundant_repo_check() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_git_ignored_in_repo_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let file = temp_dir.join("secret.txt");
+        std::fs::write(&file, "top secret").unwrap();
+
+        // Non-repo directory with no .gitignore -> false without spawning git
+        assert!(!is_path_ignored_in_repo(&temp_dir, &file, false));
+
+        // Direct .gitignore match works even when is_repo = false
+        add_to_gitignore(&temp_dir, &file).unwrap();
+        assert!(is_path_ignored_in_repo(&temp_dir, &file, false));
+
+        // Removing from .gitignore restores false
+        remove_from_gitignore(&temp_dir, &file).unwrap();
+        assert!(!is_path_ignored_in_repo(&temp_dir, &file, false));
+
+        // Glob pattern in .gitignore is evaluated via git check-ignore when is_repo = true
+        if is_git_installed() {
+            let _ = git_snapshot(&temp_dir, Some("init"));
+            std::fs::write(temp_dir.join(".gitignore"), "*.log\n").unwrap();
+            let log_file = temp_dir.join("app.log");
+            std::fs::write(&log_file, "log").unwrap();
+            assert!(is_path_ignored_in_repo(&temp_dir, &log_file, true));
+            assert!(!is_path_ignored_in_repo(&temp_dir, &file, true));
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

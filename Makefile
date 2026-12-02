@@ -1,4 +1,4 @@
-.PHONY: all default local tui cli gui test check install package clean help
+.PHONY: all default local tui cli lite gui test check install package clean help
 
 SHELL := /bin/bash
 
@@ -69,6 +69,17 @@ cli:
 		codesign --force --sign - $(DIST_DIR)/$(ZEE_TUI_BIN) 2>/dev/null || true; \
 	fi
 	@echo "Built $(DIST_DIR)/$(ZEE_TUI_BIN) and $(DIST_DIR)/zee-cli"
+
+lite:
+	@mkdir -p $(DIST_DIR)
+	@echo "==> Building lightweight CLI (zee-lite, --no-default-features)..."
+	cargo build --profile release-lite -p zee-tui --bin zee-lite --no-default-features
+	@rm -f $(DIST_DIR)/zee-lite$(EXE_EXT)
+	@cp target/release-lite/zee-lite$(EXE_EXT) $(DIST_DIR)/zee-lite$(EXE_EXT)
+	@if [ "$(OS_TYPE)" = "macos" ]; then \
+		codesign --force --sign - $(DIST_DIR)/zee-lite 2>/dev/null || true; \
+	fi
+	@echo "Built $(DIST_DIR)/zee-lite$(EXE_EXT)"
 
 gui: $(GUI_TARGET)
 

@@ -1,0 +1,68 @@
+[meta]
+name = "Ruby"
+extensions = ["rb", "rake", "gemspec", "ru", "gemfile", "rakefile", "podfile", "vagrantfile"]
+line_comment = "#"
+
+# Multi-line embedded doc comments (=begin ... =end)
+[[rule]]
+token = "comment"
+start = "^=begin\\b"
+end = "^=end\\b"
+
+# Single-line comments
+[[rule]]
+token = "comment"
+pattern = "#.*"
+
+# Double- and single-quoted strings with backslash escapes
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\\\\\r\\n]*(?:\\\\.[^\"\\\\\\r\\n]*)*\""
+
+[[rule]]
+token = "string"
+pattern = "'[^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*'"
+
+# Backtick command strings
+[[rule]]
+token = "string"
+pattern = "`[^`\\\\\\r\\n]*(?:\\\\.[^`\\\\\\r\\n]*)*`"
+
+# Symbols (:foo, :bar?, :baz!)
+[[rule]]
+token = "constant"
+pattern = ":[a-zA-Z_][a-zA-Z0-9_?!]*"
+
+# Instance (@var), class (@@var), and global ($var) variables
+[[rule]]
+token = "attribute"
+pattern = "@{1,2}[a-zA-Z_][a-zA-Z0-9_]*|\\$[a-zA-Z_][a-zA-Z0-9_]*"
+
+[[rule]]
+token = "keyword"
+pattern = "alias|and|begin|break|case|class|def|defined\\?|do|else|elsif|end|ensure|for|if|in|module|next|not|or|redo|rescue|retry|return|self|super|then|undef|unless|until|when|while|yield|require|require_relative|include|extend|prepend|attr_reader|attr_writer|attr_accessor|private|protected|public|raise|lambda|proc"
+word_boundary = true
+
+[[rule]]
+token = "constant"
+pattern = "true|false|nil|__FILE__|__LINE__|__ENCODING__"
+word_boundary = true
+
+# Module / Class / Constant identifiers
+[[rule]]
+token = "type_name"
+pattern = "[A-Z][a-zA-Z0-9_]*"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)"
+word_boundary = true
+
+[[rule]]
+token = "function"
+pattern = "([a-zA-Z_][a-zA-Z0-9_?!]*)\\s*\\("
+
+[[rule]]
+token = "operator"
+pattern = "<=>|===|==|!=|<=|>=|=~|!~|=>|->|<<|>>|\\|\\||&&|\\.\\.\\.|\\.\\."

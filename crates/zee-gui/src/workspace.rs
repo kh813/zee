@@ -1,3 +1,18 @@
+//! Per-window workspace model holding open editor tabs, file tree, outline, theme, and config.
+//!
+//! # Async Save Coordination
+//! `Workspace` lives inside a GPUI `Entity<Workspace>` owned by the UI main thread. To avoid
+//! blocking the UI event loop during file writes (which causes macOS beachballs on slow or
+//! cloud-backed filesystems), GUI save handlers use a two-phase protocol via this module:
+//! 1. Call [`Workspace::prepare_active_editor_save_payload`] on the UI thread to run save-time
+//!    cleanup (skipping Markdown), encode bytes in memory, and receive `(editor_id, SavePayload)`.
+//! 2. Execute [`Editor::write_save_payload_to_disk`], [`Editor::detect_syntax`], and any
+//!    Google Drive metadata checks on `cx.background_executor()`.
+//! 3. Call [`Workspace::complete_editor_save`] back on the UI thread. Matching by `editor_id`
+//!    guarantees tab switches/reordering/closes during disk I/O never corrupt another tab,
+//!    and matching `(snapshot_undo_len, snapshot_fingerprint)` ensures edits typed during disk
+//!    I/O keep the tab marked dirty.
+
 use zee_core::buffer::Editor;
 use zee_core::theme::Theme;
 use zee_core::config::Config;
@@ -588,6 +603,74 @@ impl Workspace {
         self.editors.get_mut(self.active_editor_index)
     }
 
+    /// Finds an open editor by its process-unique [`Editor::id`].
+    #[allow(dead_code)]
+    pub fn editor_by_id(&self, id: u64) -> Option<&Editor> {
+        self.editors.iter().find(|e| e.id == id)
+    }
+
+    /// Finds a mutable reference to an open editor by its process-unique [`Editor::id`].
+    pub fn editor_by_id_mut(&mut self, id: u64) -> Option<&mut Editor> {
+        self.editors.iter_mut().find(|e| e.id == id)
+    }
+
+    /// Phase 1 of GUI async save: prepares an immutable [`zee_core::buffer::SavePayload`]
+    /// for the active editor on the UI thread without performing any disk I/O.
+    ///
+    /// - When `target_path` is `Some(p)`, saves to `p` (Save As / first-time Save).
+    /// - When `target_path` is `None`, saves to the active editor's existing `path` (returns
+    ///   `None` if the active editor has no path yet or no editor is active).
+    /// - Save-time cleanup (`trim_trailing_whitespace`, `ensure_final_newline`) is applied
+    ///   using `target_path` so saving an untitled buffer to `.md` skips formatting on the
+    ///   very first save.
+    pub fn prepare_active_editor_save_payload(
+        &mut self,
+        target_path: Option<PathBuf>,
+    ) -> Option<(u64, zee_core::buffer::SavePayload)> {
+        let trim = self.config.trim_trailing_whitespace;
+        let ensure_nl = self.config.ensure_final_newline;
+        let editor = self.active_editor_mut()?;
+        let resolved_path = target_path.or_else(|| editor.path.clone())?;
+        let editor_id = editor.id;
+        let payload = editor.prepare_save_payload(resolved_path, trim, ensure_nl);
+        Some((editor_id, payload))
+    }
+
+    /// Phase 3 of GUI async save: applies the result of a completed background write back to
+    /// the exact editor identified by `editor_id`.
+    ///
+    /// Returns `true` if the editor is still open and was updated, or `false` if the tab was
+    /// closed while disk I/O was in flight (in which case the result is safely ignored).
+    /// Also refreshes the outline if the saved editor is currently active.
+    pub fn complete_editor_save(
+        &mut self,
+        editor_id: u64,
+        path: PathBuf,
+        snapshot_undo_len: usize,
+        snapshot_fingerprint: u64,
+        detected_syntax: Option<zee_core::syntax::SyntaxHighlighter>,
+    ) -> bool {
+        let Some(editor) = self.editor_by_id_mut(editor_id) else {
+            return false;
+        };
+        editor.mark_saved(
+            path,
+            snapshot_undo_len,
+            snapshot_fingerprint,
+            detected_syntax,
+        );
+        if self.active_editor().map(|e| e.id) == Some(editor_id) {
+            self.update_outline();
+        }
+        true
+    }
+
+    /// Synchronously saves the active editor to its existing path.
+    ///
+    /// Kept for unit tests and non-interactive paths; interactive GUI handlers should use
+    /// [`Self::prepare_active_editor_save_payload`] + background disk write +
+    /// [`Self::complete_editor_save`] so disk I/O never blocks the UI thread.
+    #[allow(dead_code)]
     pub fn save_active_editor(&mut self) -> anyhow::Result<()> {
         let trim = self.config.trim_trailing_whitespace;
         let ensure_nl = self.config.ensure_final_newline;
@@ -599,6 +682,11 @@ impl Workspace {
         }
     }
 
+    /// Synchronously saves the active editor to `path`.
+    ///
+    /// Kept for unit tests and non-interactive paths; interactive GUI handlers should use the
+    /// two-phase async save pipeline.
+    #[allow(dead_code)]
     pub fn save_as_active_editor<P: AsRef<std::path::Path>>(&mut self, path: P) -> anyhow::Result<()> {
         let trim = self.config.trim_trailing_whitespace;
         let ensure_nl = self.config.ensure_final_newline;
@@ -3554,6 +3642,293 @@ mod tests {
         assert!(dialog_src.contains("dialog.settings.save_cleanup_markdown_note"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_async_save_pipeline_tab_switch_close_and_concurrent_edit() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_gui_async_save_races_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut config = Config::default();
+        config.trim_trailing_whitespace = true;
+        config.ensure_final_newline = true;
+        let mut ws = Workspace::new(config);
+
+        // 1. Tab A prepared for async save; user switches to Tab B while disk write is in flight.
+        //    Completion must mark Tab A clean by editor_id and leave Tab B dirty.
+        let path_a = temp_dir.join("tab_a.txt");
+        let path_b = temp_dir.join("tab_b.txt");
+        std::fs::write(&path_a, "initial a").unwrap();
+        std::fs::write(&path_b, "initial b").unwrap();
+
+        ws.add_editor(Editor::from_file(&path_a).unwrap());
+        ws.add_editor(Editor::from_file(&path_b).unwrap());
+        // Switch back to Tab A and edit it
+        let idx_a = ws.find_editor_by_path(&path_a).unwrap();
+        ws.active_editor_index = idx_a;
+        ws.active_editor_mut().unwrap().insert(0, "edited ");
+        // Also edit Tab B so it's dirty
+        let idx_b = ws.find_editor_by_path(&path_b).unwrap();
+        ws.editors[idx_b].insert(0, "unsaved ");
+        assert!(ws.editors[idx_a].is_modified());
+        assert!(ws.editors[idx_b].is_modified());
+
+        let (id_a, payload_a) = ws.prepare_active_editor_save_payload(None).unwrap();
+        // Switch active tab to B and open a brand new tab before A's write finishes
+        ws.active_editor_index = idx_b;
+        ws.new_tab();
+
+        Editor::write_save_payload_to_disk(&payload_a).unwrap();
+        let applied = ws.complete_editor_save(
+            id_a,
+            payload_a.target_path.clone(),
+            payload_a.snapshot_undo_len,
+            payload_a.snapshot_fingerprint,
+            None,
+        );
+        assert!(applied, "complete_editor_save must find Tab A by unique id even after tab switch");
+        assert!(!ws.editor_by_id(id_a).unwrap().is_modified(), "Tab A must be marked clean");
+        assert!(ws.editors[idx_b].is_modified(), "Tab B must remain dirty");
+
+        // 2. Closing a tab while its background save is in flight must be handled safely without panic
+        let path_c = temp_dir.join("tab_c.txt");
+        ws.new_tab();
+        ws.active_editor_mut().unwrap().insert(0, "closing soon");
+        let (id_c, payload_c) = ws.prepare_active_editor_save_payload(Some(path_c.clone())).unwrap();
+        ws.close_active_editor();
+        Editor::write_save_payload_to_disk(&payload_c).unwrap();
+        let applied_closed = ws.complete_editor_save(
+            id_c,
+            payload_c.target_path,
+            payload_c.snapshot_undo_len,
+            payload_c.snapshot_fingerprint,
+            None,
+        );
+        assert!(!applied_closed, "Closed tab completion must return false without panicking");
+
+        // 3. Concurrent edit during background write keeps tab dirty
+        let path_d = temp_dir.join("tab_d.txt");
+        ws.new_tab();
+        ws.active_editor_mut().unwrap().insert(0, "before io");
+        let (id_d, payload_d) = ws.prepare_active_editor_save_payload(Some(path_d.clone())).unwrap();
+        let len_d = ws.editor_by_id(id_d).unwrap().rope.len_chars();
+        ws.editor_by_id_mut(id_d).unwrap().insert(len_d, " + typed during io");
+        Editor::write_save_payload_to_disk(&payload_d).unwrap();
+        assert!(ws.complete_editor_save(
+            id_d,
+            payload_d.target_path,
+            payload_d.snapshot_undo_len,
+            payload_d.snapshot_fingerprint,
+            None,
+        ));
+        assert!(
+            ws.editor_by_id(id_d).unwrap().is_modified(),
+            "Concurrent edit during async write must keep tab dirty"
+        );
+
+        // 4. First-time Save As from untitled to memo.md via async pipeline skips Markdown cleanup
+        //    AND attaches Markdown syntax highlighter computed on background thread
+        let md_path = temp_dir.join("async_memo.md");
+        let md_text = "- first\n- second \n- ";
+        ws.new_tab();
+        ws.active_editor_mut().unwrap().insert(0, md_text);
+        let (id_md, payload_md) = ws.prepare_active_editor_save_payload(Some(md_path.clone())).unwrap();
+        assert!(payload_md.needs_syntax_detection);
+        Editor::write_save_payload_to_disk(&payload_md).unwrap();
+        let md_syntax = Editor::detect_syntax(&payload_md.target_path);
+        assert!(md_syntax.is_some(), "Background syntax detection must resolve Markdown highlighter");
+        assert!(ws.complete_editor_save(
+            id_md,
+            payload_md.target_path,
+            payload_md.snapshot_undo_len,
+            payload_md.snapshot_fingerprint,
+            md_syntax,
+        ));
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), md_text);
+        let md_editor = ws.editor_by_id(id_md).unwrap();
+        assert!(!md_editor.is_modified());
+        assert!(md_editor.is_markdown(), "Saved untitled .md must now have Markdown syntax active");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_git_menu_cache_state_machine() {
+        use crate::window_view::GitMenuCache;
+
+        let root1 = PathBuf::from("/tmp/repo1");
+        let root2 = PathBuf::from("/tmp/repo2");
+        let file_a = Some(PathBuf::from("/tmp/repo1/a.rs"));
+        let file_b = Some(PathBuf::from("/tmp/repo1/b.rs"));
+
+        let key_a = (root1.clone(), file_a.clone());
+        let key_b = (root1.clone(), file_b.clone());
+        let key_other_root = (root2.clone(), None);
+
+        let mut cache = GitMenuCache::default();
+
+        // 1. Cold cache: returns (false, false) and requests refresh
+        assert_eq!(cache.values_for(&key_a), (false, false));
+        assert!(cache.needs_refresh(&key_a));
+
+        // 2. Deduplication while in-flight
+        let gen_a = cache.begin_refresh(key_a.clone());
+        assert!(!cache.needs_refresh(&key_a), "Same key must not spawn duplicate background git queries");
+
+        // 3. Applying result updates cache and reports change = true
+        assert!(cache.apply_result(key_a.clone(), gen_a, true, false));
+        assert_eq!(cache.values_for(&key_a), (true, false));
+        assert!(!cache.needs_refresh(&key_a));
+
+        // 4. Switching active file within same root preserves is_git_repo without flicker
+        assert_eq!(cache.values_for(&key_b), (true, false));
+        assert!(cache.needs_refresh(&key_b));
+
+        // 5. Out-of-order stale response is ignored if a newer key started refreshing
+        let gen_b1 = cache.begin_refresh(key_b.clone());
+        let gen_root2 = cache.begin_refresh(key_other_root.clone());
+        assert!(
+            !cache.apply_result(key_b.clone(), gen_b1, true, true),
+            "Stale result for superseded key must be discarded"
+        );
+        assert!(
+            !cache.apply_result(key_other_root.clone(), gen_root2, false, false),
+            "Unchanged displayed values (false, false) must not trigger redundant menu rebuild"
+        );
+        assert_eq!(cache.values_for(&key_other_root), (false, false));
+        assert!(!cache.needs_refresh(&key_other_root));
+
+        // 6. Explicit invalidation bumps generation so older in-flight responses are ignored
+        let gen_stale = cache.begin_refresh(key_a.clone());
+        cache.invalidate();
+        assert!(cache.needs_refresh(&key_a));
+        assert!(
+            !cache.apply_result(key_a.clone(), gen_stale, true, true),
+            "Pre-invalidation result must be rejected after invalidate()"
+        );
+    }
+
+    #[test]
+    fn test_resolve_save_prompt_defaults() {
+        use crate::window_view::resolve_save_prompt_defaults;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_save_prompt_defaults_{}",
+            std::process::id()
+        ));
+        let sub_dir = temp_dir.join("nested");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let existing_file = sub_dir.join("memo.md");
+        std::fs::write(&existing_file, "# hi").unwrap();
+
+        // 1. Existing file uses its parent dir + filename
+        let (dir, name) = resolve_save_prompt_defaults(Some(&existing_file), &temp_dir, true);
+        assert_eq!(dir, sub_dir);
+        assert_eq!(name.as_deref(), Some("memo.md"));
+
+        // 2. Untitled buffer uses workspace root + no suggested name
+        let (dir, name) = resolve_save_prompt_defaults(None, &temp_dir, true);
+        assert_eq!(dir, temp_dir);
+        assert_eq!(name, None);
+
+        // 3. Non-existent parent directory falls back to valid workspace root
+        let ghost_file = temp_dir.join("does_not_exist_dir").join("draft.txt");
+        let (dir, name) = resolve_save_prompt_defaults(Some(&ghost_file), &temp_dir, true);
+        assert_eq!(dir, temp_dir);
+        assert_eq!(name.as_deref(), Some("draft.txt"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_gui_save_and_menu_main_thread_non_blocking_regression_guard() {
+        let src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        // 1. Save / Save As must use GPUI's native prompt_for_new_path + reentrancy guard,
+        //    never rfd::AsyncFileDialog (which risks macOS modal sheet deadlocks/beachballs).
+        let prompt_fn_start = src
+            .find("fn prompt_and_save_as(")
+            .expect("prompt_and_save_as must exist");
+        let save_section_end = src
+            .find("fn handle_close_tab(")
+            .expect("handle_close_tab must exist after handle_save_as");
+        let save_section = &src[prompt_fn_start..save_section_end];
+        assert!(
+            save_section.contains("self.save_dialog_in_flight"),
+            "Save dialog must guard against overlapping invocations"
+        );
+        assert!(
+            save_section.contains("cx.prompt_for_new_path("),
+            "Save / Save As must use GPUI native cx.prompt_for_new_path"
+        );
+        assert!(
+            !save_section.contains("rfd::AsyncFileDialog"),
+            "Save / Save As must NOT use rfd::AsyncFileDialog"
+        );
+        assert!(
+            !save_section.contains("save_active_editor") && !save_section.contains("save_as_active_editor"),
+            "GUI save handlers must NOT perform synchronous save_active_editor / save_as_active_editor on the UI thread"
+        );
+
+        // 2. DialogEvent::Save must also use two-phase async save rather than synchronous save_active_editor
+        let dialog_save_start = src
+            .find("DialogEvent::Save(intent)")
+            .expect("DialogEvent::Save must exist");
+        let dialog_dont_save_start = src
+            .find("DialogEvent::DontSave(intent)")
+            .expect("DialogEvent::DontSave must exist");
+        let dialog_save_section = &src[dialog_save_start..dialog_dont_save_start];
+        assert!(
+            dialog_save_section.contains("prepare_active_editor_save_payload")
+                && dialog_save_section.contains("write_save_payload_to_disk"),
+            "DialogEvent::Save must use two-phase async save on background_executor"
+        );
+        assert!(
+            !dialog_save_section.contains("save_active_editor"),
+            "DialogEvent::Save must NOT call synchronous save_active_editor on UI thread"
+        );
+
+        // 3. update_native_menus and render_git_menu must NEVER run synchronous git subprocesses
+        //    on the UI main thread (only schedule_git_menu_refresh's bg_executor task may).
+        let update_menus_start = src
+            .find("fn update_native_menus(")
+            .expect("update_native_menus must exist");
+        let toggle_ln_start = src
+            .find("fn handle_toggle_line_numbers(")
+            .expect("handle_toggle_line_numbers must exist");
+        let update_menus_section = &src[update_menus_start..toggle_ln_start];
+        assert!(
+            !update_menus_section.contains("zee_core::git::is_git_repo")
+                && !update_menus_section.contains("zee_core::git::is_path_ignored"),
+            "update_native_menus must read from GitMenuCache and never call git synchronously on the UI thread"
+        );
+        assert!(
+            update_menus_section.contains("git_menu_cache.values_for"),
+            "update_native_menus must read cached values from git_menu_cache"
+        );
+
+        let render_git_start = src
+            .find("fn render_git_menu(")
+            .expect("render_git_menu must exist");
+        let render_plugins_start = src
+            .find("fn render_plugins_menu(")
+            .expect("render_plugins_menu must exist");
+        let render_git_section = &src[render_git_start..render_plugins_start];
+        assert!(
+            !render_git_section.contains("zee_core::git::is_git_repo")
+                && !render_git_section.contains("zee_core::git::is_path_ignored"),
+            "render_git_menu must read from GitMenuCache and never spawn git subprocesses inside render()"
+        );
+        assert!(
+            render_git_section.contains("git_menu_cache.values_for"),
+            "render_git_menu must use git_menu_cache.values_for"
+        );
     }
 }
 

@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "plugins-wasm")]
 use wasmi::{Caller, Engine, Func, Linker, Memory, Module, Store, TypedFunc};
 use crate::outline::OutlineNode;
 
@@ -60,6 +61,7 @@ pub struct PluginCapabilities {
     pub commands: Vec<String>,
 }
 
+#[cfg(feature = "plugins-wasm")]
 pub struct WasmPlugin {
     pub manifest: PluginManifest,
     #[allow(dead_code)]
@@ -73,6 +75,7 @@ pub struct WasmPlugin {
     transform_text_fn: Option<TypedFunc<(i32, i32, i32, i32), i64>>,
 }
 
+#[cfg(feature = "plugins-wasm")]
 impl WasmPlugin {
     pub fn load_from_bytes(manifest: PluginManifest, wasm_bytes: &[u8]) -> Result<Self> {
         let engine = Engine::default();
@@ -242,11 +245,13 @@ impl WasmPlugin {
     }
 }
 
+#[cfg(feature = "plugins-lua")]
 pub struct LuaPlugin {
     pub manifest: PluginManifest,
     lua: mlua::Lua,
 }
 
+#[cfg(feature = "plugins-lua")]
 impl LuaPlugin {
     pub fn load_from_str(manifest: PluginManifest, script: &str) -> Result<Self> {
         let lua = mlua::Lua::new();
@@ -413,9 +418,13 @@ pub struct PluginRegistryIndex {
 }
 
 pub struct PluginManager {
+    #[cfg(feature = "plugins-wasm")]
     pub plugins: Vec<WasmPlugin>,
+    #[cfg(feature = "plugins-wasm")]
     pub component_plugins: Vec<(PluginManifest, crate::component_plugin::ComponentPluginInstance)>,
+    #[cfg(feature = "plugins-lua")]
     pub lua_plugins: Vec<LuaPlugin>,
+    #[cfg(feature = "plugins-wasm")]
     component_engine: Option<crate::component_plugin::ComponentEngine>,
 }
 
@@ -428,9 +437,13 @@ impl Default for PluginManager {
 impl PluginManager {
     pub fn empty() -> Self {
         Self {
+            #[cfg(feature = "plugins-wasm")]
             plugins: Vec::new(),
+            #[cfg(feature = "plugins-wasm")]
             component_plugins: Vec::new(),
+            #[cfg(feature = "plugins-lua")]
             lua_plugins: Vec::new(),
+            #[cfg(feature = "plugins-wasm")]
             component_engine: None,
         }
     }
@@ -445,6 +458,7 @@ impl PluginManager {
         crate::config::Config::config_dir().map(|d| d.join("plugins"))
     }
 
+    #[cfg(feature = "plugins-wasm")]
     fn get_or_init_engine(&mut self) -> Result<crate::component_plugin::ComponentEngine> {
         if let Some(engine) = &self.component_engine {
             Ok(engine.clone())
@@ -456,12 +470,19 @@ impl PluginManager {
     }
 
     pub fn all_manifests(&self) -> Vec<PluginManifest> {
-        let mut list: Vec<PluginManifest> = self.plugins.iter().map(|p| p.manifest.clone()).collect();
-        for (m, _) in &self.component_plugins {
-            list.push(m.clone());
+        let mut list: Vec<PluginManifest> = Vec::new();
+        #[cfg(feature = "plugins-wasm")]
+        {
+            list.extend(self.plugins.iter().map(|p| p.manifest.clone()));
+            for (m, _) in &self.component_plugins {
+                list.push(m.clone());
+            }
         }
-        for p in &self.lua_plugins {
-            list.push(p.manifest.clone());
+        #[cfg(feature = "plugins-lua")]
+        {
+            for p in &self.lua_plugins {
+                list.push(p.manifest.clone());
+            }
         }
 
         // Custom Themes
@@ -629,7 +650,15 @@ impl PluginManager {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty() && self.component_plugins.is_empty() && self.lua_plugins.is_empty()
+        #[cfg(feature = "plugins-wasm")]
+        if !self.plugins.is_empty() || !self.component_plugins.is_empty() {
+            return false;
+        }
+        #[cfg(feature = "plugins-lua")]
+        if !self.lua_plugins.is_empty() {
+            return false;
+        }
+        true
     }
 
     pub fn load_installed_plugins(&mut self) {
@@ -688,33 +717,48 @@ impl PluginManager {
         };
 
         if manifest.plugin_type == PluginType::Lua || lua_path.exists() {
-            let entry_file = manifest.entry.as_deref().unwrap_or("init.lua");
-            let target_lua = dir.join(entry_file);
-            if target_lua.exists() {
-                let script = fs::read_to_string(&target_lua)?;
-                let plugin = LuaPlugin::load_from_str(manifest, &script)?;
-                self.lua_plugins.push(plugin);
+            #[cfg(feature = "plugins-lua")]
+            {
+                let entry_file = manifest.entry.as_deref().unwrap_or("init.lua");
+                let target_lua = dir.join(entry_file);
+                if target_lua.exists() {
+                    let script = fs::read_to_string(&target_lua)?;
+                    let plugin = LuaPlugin::load_from_str(manifest, &script)?;
+                    self.lua_plugins.push(plugin);
+                    return Ok(());
+                }
+            }
+            #[cfg(not(feature = "plugins-lua"))]
+            {
                 return Ok(());
             }
         }
 
         if wasm_path.exists() {
-            let wasm_bytes = fs::read(&wasm_path)?;
-            if let Ok(engine) = self.get_or_init_engine() {
-                if let Ok(comp) = crate::component_plugin::ComponentPluginInstance::from_bytes(engine, &wasm_bytes, None) {
-                    self.component_plugins.push((manifest, comp));
-                    return Ok(());
+            #[cfg(feature = "plugins-wasm")]
+            {
+                let wasm_bytes = fs::read(&wasm_path)?;
+                if let Ok(engine) = self.get_or_init_engine() {
+                    if let Ok(comp) = crate::component_plugin::ComponentPluginInstance::from_bytes(engine, &wasm_bytes, None) {
+                        self.component_plugins.push((manifest, comp));
+                        return Ok(());
+                    }
                 }
-            }
 
-            let plugin = WasmPlugin::load_from_bytes(manifest, &wasm_bytes)?;
-            self.plugins.push(plugin);
-            return Ok(());
+                let plugin = WasmPlugin::load_from_bytes(manifest, &wasm_bytes)?;
+                self.plugins.push(plugin);
+                return Ok(());
+            }
+            #[cfg(not(feature = "plugins-wasm"))]
+            {
+                return Ok(());
+            }
         }
 
         Ok(())
     }
 
+    #[cfg(feature = "plugins-wasm")]
     pub fn load_standalone_wasm(&mut self, path: &Path) -> Result<()> {
         let id = path
             .file_stem()
@@ -751,6 +795,12 @@ impl PluginManager {
         Ok(())
     }
 
+    #[cfg(not(feature = "plugins-wasm"))]
+    pub fn load_standalone_wasm(&mut self, _path: &Path) -> Result<()> {
+        anyhow::bail!("WebAssembly plugins are disabled in this lightweight build")
+    }
+
+    #[cfg(feature = "plugins-lua")]
     pub fn load_standalone_lua(&mut self, path: &Path) -> Result<()> {
         let id = path
             .file_stem()
@@ -780,41 +830,51 @@ impl PluginManager {
         Ok(())
     }
 
+    #[cfg(not(feature = "plugins-lua"))]
+    pub fn load_standalone_lua(&mut self, _path: &Path) -> Result<()> {
+        anyhow::bail!("Lua plugins are disabled in this lightweight build")
+    }
+
+    #[allow(unused_variables)]
     pub fn parse_outline(&mut self, lang_or_ext: &str, content: &str) -> Option<Vec<OutlineNode>> {
         let lang = lang_or_ext.to_lowercase();
-        for (manifest, comp) in &self.component_plugins {
-            if manifest.capabilities.outline_provider
-                && (manifest.languages.is_empty()
-                    || manifest
-                        .languages
-                        .iter()
-                        .any(|l| l.to_lowercase() == lang))
-            {
-                if let Ok(nodes) = comp.get_outline(content.to_string(), None) {
-                    if !nodes.is_empty() {
-                        return Some(nodes);
+        #[cfg(feature = "plugins-wasm")]
+        {
+            for (manifest, comp) in &self.component_plugins {
+                if manifest.capabilities.outline_provider
+                    && (manifest.languages.is_empty()
+                        || manifest
+                            .languages
+                            .iter()
+                            .any(|l| l.to_lowercase() == lang))
+                {
+                    if let Ok(nodes) = comp.get_outline(content.to_string(), None) {
+                        if !nodes.is_empty() {
+                            return Some(nodes);
+                        }
+                    }
+                }
+            }
+
+            for plugin in &mut self.plugins {
+                if plugin.manifest.capabilities.outline_provider
+                    && (plugin.manifest.languages.is_empty()
+                        || plugin
+                            .manifest
+                            .languages
+                            .iter()
+                            .any(|l| l.to_lowercase() == lang))
+                {
+                    if let Ok(nodes) = plugin.parse_outline(content) {
+                        if !nodes.is_empty() {
+                            return Some(nodes);
+                        }
                     }
                 }
             }
         }
 
-        for plugin in &mut self.plugins {
-            if plugin.manifest.capabilities.outline_provider
-                && (plugin.manifest.languages.is_empty()
-                    || plugin
-                        .manifest
-                        .languages
-                        .iter()
-                        .any(|l| l.to_lowercase() == lang))
-            {
-                if let Ok(nodes) = plugin.parse_outline(content) {
-                    if !nodes.is_empty() {
-                        return Some(nodes);
-                    }
-                }
-            }
-        }
-
+        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.outline_provider
                 && (plugin.manifest.languages.is_empty()
@@ -835,7 +895,9 @@ impl PluginManager {
         None
     }
 
+    #[allow(unused_variables)]
     pub fn execute_command(&mut self, command: &str, args: &str) -> Option<String> {
+        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.commands.is_empty()
                 || plugin.manifest.capabilities.commands.iter().any(|c| c == command)
@@ -846,18 +908,21 @@ impl PluginManager {
             }
         }
 
-        for (manifest, comp) in &self.component_plugins {
-            if manifest.capabilities.commands.iter().any(|c| c == command) {
-                if let Ok((res, _edits)) = comp.execute_command(command, args.to_string(), None) {
-                    return Some(res);
+        #[cfg(feature = "plugins-wasm")]
+        {
+            for (manifest, comp) in &self.component_plugins {
+                if manifest.capabilities.commands.iter().any(|c| c == command) {
+                    if let Ok((res, _edits)) = comp.execute_command(command, args.to_string(), None) {
+                        return Some(res);
+                    }
                 }
             }
-        }
 
-        for plugin in &mut self.plugins {
-            if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
-                if let Ok(res) = plugin.execute_command(command, args) {
-                    return Some(res);
+            for plugin in &mut self.plugins {
+                if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
+                    if let Ok(res) = plugin.execute_command(command, args) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -865,6 +930,7 @@ impl PluginManager {
     }
 
     pub fn transform_text(&mut self, command: &str, text: &str) -> Option<String> {
+        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.commands.is_empty()
                 || plugin.manifest.capabilities.commands.iter().any(|c| c == command)
@@ -875,18 +941,21 @@ impl PluginManager {
             }
         }
 
-        for (manifest, comp) in &self.component_plugins {
-            if manifest.capabilities.commands.iter().any(|c| c == command) {
-                if let Ok((res, _edits)) = comp.execute_command(command, text.to_string(), None) {
-                    return Some(res);
+        #[cfg(feature = "plugins-wasm")]
+        {
+            for (manifest, comp) in &self.component_plugins {
+                if manifest.capabilities.commands.iter().any(|c| c == command) {
+                    if let Ok((res, _edits)) = comp.execute_command(command, text.to_string(), None) {
+                        return Some(res);
+                    }
                 }
             }
-        }
 
-        for plugin in &mut self.plugins {
-            if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
-                if let Ok(res) = plugin.transform_text(command, text) {
-                    return Some(res);
+            for plugin in &mut self.plugins {
+                if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
+                    if let Ok(res) = plugin.transform_text(command, text) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -1056,6 +1125,7 @@ impl PluginManager {
     }
 
     /// Fetch the plugin catalog from a single registry URL
+    #[cfg(feature = "network")]
     pub fn fetch_registry(registry_url: Option<&str>) -> Result<PluginRegistryIndex> {
         let raw_url = registry_url.unwrap_or(DEFAULT_REGISTRY_URL);
         let normalized = Self::normalize_registry_index_url(raw_url);
@@ -1068,6 +1138,11 @@ impl PluginManager {
         let index: PluginRegistryIndex = resp.into_json()
             .context("Failed to parse registry index JSON")?;
         Ok(index)
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub fn fetch_registry(_registry_url: Option<&str>) -> Result<PluginRegistryIndex> {
+        anyhow::bail!("Online plugin registry is disabled in this lightweight build")
     }
 
     /// Fetch registry indices from multiple URLs and combine the results.
@@ -1146,6 +1221,7 @@ impl PluginManager {
     }
 
     /// Install a plugin by ID from online registries
+    #[cfg(feature = "network")]
     pub fn install_from_registry(
         plugin_id: &str,
         registry_url: Option<&str>,
@@ -1290,6 +1366,15 @@ impl PluginManager {
         }
     }
 
+    #[cfg(not(feature = "network"))]
+    pub fn install_from_registry(
+        _plugin_id: &str,
+        _registry_url: Option<&str>,
+        _configured_sources: Option<&[String]>,
+    ) -> Result<()> {
+        anyhow::bail!("Online plugin installation is disabled in this lightweight build")
+    }
+
     pub fn uninstall_plugin_by_id(id: &str) -> Result<bool> {
         let mut removed = false;
 
@@ -1409,8 +1494,8 @@ mod tests {
 
     #[test]
     fn test_plugin_manager_creation() {
-        let manager = PluginManager::new();
-        assert!(manager.plugins.is_empty() || !manager.plugins.is_empty());
+        let manager = PluginManager::empty();
+        assert!(manager.is_empty());
     }
 
     #[test]
@@ -1434,6 +1519,7 @@ commands = ["outline.refresh"]
     }
 
     #[test]
+    #[cfg(feature = "plugins-wasm")]
     fn test_load_and_run_wasm_plugin() {
         let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1480,6 +1566,7 @@ commands = ["outline.refresh"]
     }
 
     #[test]
+    #[cfg(feature = "plugins-lua")]
     fn test_load_and_run_lua_plugin() {
         let manifest = PluginManifest {
             id: "test-lua".to_string(),
@@ -1520,6 +1607,7 @@ commands = ["outline.refresh"]
     }
 
     #[test]
+    #[cfg(feature = "plugins-lua")]
     fn test_lua_plugin_directory_workflow() {
         let _lock = crate::config::TEST_MUTEX.lock().unwrap();
         let temp_dir = std::env::temp_dir().join(format!("zee_test_lua_dir_{}", std::process::id()));
@@ -1784,6 +1872,7 @@ new = "Nova"
     }
 
     #[test]
+    #[cfg(feature = "plugins-lua")]
     fn test_git_easy_plugin_real_load() {
         let mut pm = PluginManager::new();
         let plugin_dir = PathBuf::from("/Users/hiroshi/dev/zee-plugins/plugins/git-easy");

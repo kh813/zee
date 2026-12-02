@@ -1,0 +1,44 @@
+[meta]
+name = "Batch"
+extensions = ["bat", "cmd"]
+line_comment = "REM "
+
+# Full-line comments: REM / @REM / :: (must precede keywords and labels)
+[[rule]]
+token = "comment"
+pattern = "(?i)^\\s*(?:@?rem(?:\\s.*|$)|::.*)"
+
+# Labels (:loop, :eof)
+[[rule]]
+token = "function"
+pattern = "^\\s*:[a-zA-Z0-9_.-]+"
+
+# Double-quoted strings
+[[rule]]
+token = "string"
+pattern = "\"[^\"\\r\\n]*\""
+
+# Environment, loop, delayed-expansion, and positional variables (%VAR%, %%i, %~dp0, !VAR!)
+[[rule]]
+token = "attribute"
+pattern = "%[^%\\r\\n\\s]+%|![^!\\r\\n\\s]+!|%%[a-zA-Z0-9]|%[~a-zA-Z0-9*]+"
+
+# Case-insensitive Batch keywords & built-in commands
+[[rule]]
+token = "keyword"
+pattern = "(?i)(?:echo|off|on|set|setlocal|endlocal|enabledelayedexpansion|disabledelayedexpansion|enableextensions|disableextensions|if|else|exist|defined|not|for|in|do|goto|call|exit|shift|pause|cls|cd|chdir|md|mkdir|rd|rmdir|del|erase|copy|xcopy|robocopy|move|ren|rename|type|dir|pushd|popd|title|color|start|choice|timeout|find|findstr|where|assoc|ftype|path|prompt|ver|vol|chcp|errorlevel|equ|neq|lss|leq|gtr|geq)"
+word_boundary = true
+
+[[rule]]
+token = "constant"
+pattern = "(?i)(?:nul|con|prn|aux|eof)"
+word_boundary = true
+
+[[rule]]
+token = "number"
+pattern = "(?:0[xX][0-9a-fA-F]+|[0-9]+)"
+word_boundary = true
+
+[[rule]]
+token = "operator"
+pattern = "&&|\\|\\||>>|2>&1|[|&><=@]"

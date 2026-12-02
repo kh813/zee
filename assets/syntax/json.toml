@@ -1,6 +1,6 @@
 [meta]
 name = "JSON"
-extensions = ["json"]
+extensions = ["json", "jsonc", "jsonl"]
 
 [[rule]]
 token = "type_name"

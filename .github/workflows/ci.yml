@@ -97,13 +97,17 @@ jobs:
 
       - name: Run workspace tests (Linux with mold linker)
         if: runner.os == 'Linux'
-        run: cargo test --workspace --lib --bins --tests
+        run: |
+          cargo test --workspace --lib --bins --tests
+          cargo test -p zee-core -p zee-tui --no-default-features --lib --bins
         env:
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
 
       - name: Run workspace tests (macOS / Windows)
         if: runner.os != 'Linux'
-        run: cargo test --workspace --lib --bins --tests
+        run: |
+          cargo test --workspace --lib --bins --tests
+          cargo test -p zee-core -p zee-tui --no-default-features --lib --bins
 
       - name: Show sccache stats
         if: always()

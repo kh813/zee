@@ -1874,7 +1874,7 @@ impl WindowView {
     fn update_native_menus(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
-            let (root_path, active_file_path, has_active_editor, has_active_file, can_undo, can_redo, has_selection) = {
+            let (root_path, active_file_path, has_active_editor, has_active_file, can_undo, can_redo, has_selection, active_syntax) = {
                 let ws = self.workspace.read(cx);
                 let active_editor = ws.active_editor();
                 (
@@ -1885,6 +1885,8 @@ impl WindowView {
                     active_editor.map(|e| !e.undo_stack.is_empty()).unwrap_or(false),
                     active_editor.map(|e| !e.redo_stack.is_empty()).unwrap_or(false),
                     active_editor.map(|e| e.selection.is_some()).unwrap_or(false),
+                    active_editor
+                        .and_then(|e| e.syntax_highlighter.as_ref().map(|h| h.def.meta.name.clone())),
                 )
             };
 
@@ -1899,6 +1901,7 @@ impl WindowView {
                 can_undo,
                 can_redo,
                 has_selection,
+                active_syntax,
             };
 
             {
@@ -2117,13 +2120,17 @@ impl WindowView {
     }
 
     fn handle_set_syntax(&mut self, action: &SetSyntax, _window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |w, cx| {
-            if let Some(_buffer) = w.active_editor_mut() {
-                println!("Setting syntax to {}", action.name);
+        let changed = self.workspace.update(cx, |w, cx| {
+            let updated = w.set_active_syntax(&action.name);
+            if updated {
+                cx.notify();
             }
-            cx.notify();
+            updated
         });
-        cx.notify();
+        if changed {
+            self.update_native_menus(cx);
+            cx.notify();
+        }
     }
 
     fn handle_set_language(&mut self, action: &crate::app::SetLanguage, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3425,9 +3432,15 @@ impl WindowView {
 
             if let Some((sub_id, y_offset)) = open_submenu {
                 let sub_left = left_pos + px(228.0);
-                let sub_top = px(28.0 + (y_offset - 4.0).max(0.0));
+                // Shift long scrollable submenus (e.g. 33+ Syntax definitions) upward so the
+                // list remains visible within standard window heights on Windows and Linux.
+                let sub_top = match sub_id {
+                    SubmenuId::Syntax => px(28.0 + (y_offset - 160.0).max(0.0)),
+                    _ => px(28.0 + (y_offset - 4.0).max(0.0)),
+                };
                 let sub_content = match sub_id {
                     SubmenuId::NewFromTemplate => self.render_templates_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
+                    SubmenuId::Syntax => self.render_syntax_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Language => self.render_language_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 };
 
@@ -3671,6 +3684,50 @@ impl WindowView {
             ))
     }
 
+    fn render_syntax_submenu(
+        &self,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        border: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let has_editor = ws.active_editor().is_some();
+        let current_syntax = ws
+            .active_editor()
+            .and_then(|e| e.syntax_highlighter.as_ref().map(|h| h.def.meta.name.clone()))
+            .unwrap_or_else(|| "Plain Text".to_string());
+
+        // Scrollable container so 33+ built-in and custom syntax entries remain reachable on
+        // Windows/Linux in-window menus regardless of viewport height.
+        let mut menu = div()
+            .id("syntax-submenu-scroll")
+            .flex()
+            .flex_col()
+            .max_h(px(420.0))
+            .overflow_y_scroll();
+
+        for (idx, syntax) in zee_core::syntax::SyntaxDefinition::menu_names().into_iter().enumerate() {
+            let is_plain_text = idx == 0 && syntax.eq_ignore_ascii_case("Plain Text");
+            let is_current = has_editor && syntax.eq_ignore_ascii_case(&current_syntax);
+            menu = menu.child(self.render_submenu_item(
+                syntax.clone(),
+                None,
+                is_current,
+                SetSyntax { name: syntax },
+                fg,
+                hover_bg,
+                muted_fg,
+                cx,
+            ));
+            if is_plain_text {
+                menu = menu.child(self.render_menu_sep(border));
+            }
+        }
+        menu
+    }
+
     fn render_language_submenu(
         &self,
         fg: Rgba,
@@ -3812,7 +3869,8 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.view.word_wrap").to_string(), None, word_wrap_checked, false, ToggleWordWrap {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.vi_mode").to_string(), None, vi_mode_checked, false, ToggleViMode {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
-            .child(self.render_submenu_trigger(SubmenuId::Language, 268.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Syntax, 268.0, self.i18n.get("menu.view.syntax").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Language, 294.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.app.preferences").to_string(), Some("Ctrl+,"), false, false, OpenSettings {}, fg, hover_bg, muted_fg, cx))
     }

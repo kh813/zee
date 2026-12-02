@@ -966,6 +966,9 @@ pub struct MenuContext {
     pub can_undo: bool,
     pub can_redo: bool,
     pub has_selection: bool,
+    /// Display name of the active editor's syntax highlighter (e.g. `"C#"`, `"Rust"`),
+    /// or `None` when the active buffer uses Plain Text (no highlighter) or no tab is open.
+    pub active_syntax: Option<String>,
 }
 
 pub fn build_git_menu_items(i18n: &I18n, is_ignored: bool, is_git: bool, has_active_file: bool) -> Vec<MenuItem> {
@@ -1015,6 +1018,7 @@ pub fn build_native_menus(
         can_undo: true,
         can_redo: true,
         has_selection: true,
+        active_syntax: None,
     };
     let ctx = menu_ctx.unwrap_or(&default_ctx);
     let mut theme_items = Vec::new();
@@ -1036,13 +1040,27 @@ pub fn build_native_menus(
         ));
     }
 
+    // Dynamically populate the View -> Syntax submenu from all built-in + custom syntax
+    // definitions (ordered with "Plain Text" pinned first, then A-Z) so newly added built-in
+    // syntaxes and user-installed `~/.config/zee/syntax/*.toml` files always appear without
+    // maintaining a hardcoded list.
+    let current_syntax = ctx.active_syntax.as_deref().unwrap_or("Plain Text");
     let mut syntax_items = Vec::new();
-    // In a real app we'd load these from core, but for now we'll hardcode or use builtins if available
-    for syntax in ["Plain Text", "Markdown", "Rust", "TOML", "JSON", "Python", "Go", "Swift", "JavaScript", "HTML", "CSS", "XML"] {
-        syntax_items.push(MenuItem::action(
-            syntax,
-            SetSyntax { name: syntax.to_string() },
-        ));
+    for (idx, syntax) in zee_core::syntax::SyntaxDefinition::menu_names().into_iter().enumerate() {
+        let is_plain_text = idx == 0 && syntax.eq_ignore_ascii_case("Plain Text");
+        let is_current = ctx.has_active_editor && syntax.eq_ignore_ascii_case(current_syntax);
+        let label = if is_current {
+            format!("✓ {}", syntax)
+        } else {
+            syntax.clone()
+        };
+        syntax_items.push(
+            MenuItem::action(label, SetSyntax { name: syntax })
+                .disabled(!ctx.has_active_editor),
+        );
+        if is_plain_text {
+            syntax_items.push(MenuItem::separator());
+        }
     }
 
     let encodings = ["UTF-8", "UTF-8 with BOM", "UTF-16 LE", "UTF-16 BE", 

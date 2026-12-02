@@ -709,6 +709,33 @@ impl Workspace {
         self.add_editor(editor);
     }
 
+    /// Switches the active editor's syntax highlighter by display name (case-insensitive,
+    /// matching all built-in and user-installed `~/.config/zee/syntax/*.toml` definitions).
+    ///
+    /// # Design Note
+    /// Selecting `"Plain Text"` attaches the ruleless built-in `"Plain Text"` definition
+    /// rather than clearing `syntax_highlighter` to `None` whenever the definition is available.
+    /// This mirrors `zee-tui`, clears all highlight tokens immediately, reports `"Plain Text"`
+    /// in the status bar and menu checkmarks, and keeps `syntax_highlighter.is_some()` so
+    /// subsequent saves do not auto-detect and overwrite the user's explicit `"Plain Text"` choice.
+    pub fn set_active_syntax(&mut self, syntax_name: &str) -> bool {
+        let Some(editor) = self.active_editor_mut() else {
+            return false;
+        };
+
+        if let Some(def) = zee_core::syntax::SyntaxDefinition::find_by_name(syntax_name) {
+            if let Ok(highlighter) = zee_core::syntax::SyntaxHighlighter::new(def) {
+                editor.update_syntax(Some(highlighter));
+                return true;
+            }
+        } else if syntax_name.eq_ignore_ascii_case("Plain Text") {
+            editor.update_syntax(None);
+            return true;
+        }
+
+        false
+    }
+
     pub fn new_from_template(&mut self, template_id: &str) {
         let templates = zee_core::template::Template::load_all();
         if let Some(tpl) = templates.iter().find(|t| t.id == template_id) {
@@ -2717,6 +2744,7 @@ mod tests {
                 can_undo: false,
                 can_redo: false,
                 has_selection: false,
+                active_syntax: None,
             };
             let menus = crate::app::build_native_menus(&i18n, &config, None, Some(&ctx));
             let edit_menu = menus.iter().find(|m| m.name.as_ref() == "編集").expect("Edit menu exists");
@@ -3928,6 +3956,278 @@ mod tests {
         assert!(
             render_git_section.contains("git_menu_cache.values_for"),
             "render_git_menu must use git_menu_cache.values_for"
+        );
+    }
+
+    #[test]
+    fn test_gui_set_active_syntax_switches_highlighter_and_preserves_plain_text() {
+        let mut ws = Workspace::new(Config::default());
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, "public async Task Run() {}\n");
+            ed.path = Some(PathBuf::from("Program.cs"));
+        }
+
+        // 1. Switch to C# and verify highlighter attaches and tokenizes C# keywords
+        assert!(ws.set_active_syntax("C#"));
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            assert_eq!(
+                ed.syntax_highlighter.as_ref().map(|h| h.def.meta.name.as_str()),
+                Some("C#")
+            );
+            let tokens = ed.highlight_line(0);
+            assert!(
+                tokens.iter().any(|t| t.token == zee_core::syntax::TokenType::Keyword),
+                "C# syntax must highlight C# keywords"
+            );
+        }
+
+        // 2. Case-insensitive switch to another newly added syntax (e.g. PowerShell)
+        assert!(ws.set_active_syntax("powershell"));
+        assert_eq!(
+            ws.active_editor()
+                .and_then(|e| e.syntax_highlighter.as_ref())
+                .map(|h| h.def.meta.name.as_str()),
+            Some("PowerShell")
+        );
+
+        // 3. Switch to Plain Text: clears highlight tokens AND preserves explicit choice on save
+        assert!(ws.set_active_syntax("Plain Text"));
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            assert_eq!(
+                ed.syntax_highlighter.as_ref().map(|h| h.def.meta.name.as_str()),
+                Some("Plain Text")
+            );
+            assert!(
+                ed.highlight_line(0).is_empty(),
+                "Plain Text must produce zero syntax highlight tokens"
+            );
+            let payload = ed.prepare_save_payload(PathBuf::from("Program.cs"), false, false);
+            assert!(
+                !payload.needs_syntax_detection,
+                "Explicitly selecting Plain Text must not be overwritten by auto-detection on save"
+            );
+        }
+
+        // 4. Unknown syntax leaves current highlighter intact and returns false
+        assert!(!ws.set_active_syntax("NoSuchLanguageXYZ"));
+        assert_eq!(
+            ws.active_editor()
+                .and_then(|e| e.syntax_highlighter.as_ref())
+                .map(|h| h.def.meta.name.as_str()),
+            Some("Plain Text")
+        );
+
+        // 5. No open editors returns false safely
+        ws.editors.clear();
+        assert!(!ws.set_active_syntax("C#"));
+    }
+
+    #[test]
+    fn test_gui_syntax_menu_dynamic_all_builtins_and_wired_across_platforms() {
+        // 1. macOS native View -> Syntax submenu must list ALL 33 built-in syntaxes dynamically
+        //    (including C# and all other newly added syntaxes), pin Plain Text first with a
+        //    separator, show checkmark on active syntax, and disable when no editor is open.
+        #[cfg(target_os = "macos")]
+        {
+            use zee_core::i18n::I18n;
+            let i18n = I18n::load("en");
+            let config = Config::default();
+
+            let ctx = crate::app::MenuContext {
+                is_git_repo: false,
+                has_active_editor: true,
+                has_active_file: true,
+                active_file_ignored: false,
+                can_undo: false,
+                can_redo: false,
+                has_selection: false,
+                active_syntax: Some("C#".to_string()),
+            };
+            let menus = crate::app::build_native_menus(&i18n, &config, None, Some(&ctx));
+            let view_menu = menus
+                .iter()
+                .find(|m| m.name.as_ref() == "View")
+                .expect("View menu must exist");
+            let syntax_submenu = view_menu
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    gpui::MenuItem::Submenu(sub) if sub.name.as_ref() == "Syntax" => Some(sub),
+                    _ => None,
+                })
+                .expect("View -> Syntax submenu must exist");
+
+            // First entry must be Plain Text followed by a separator
+            match &syntax_submenu.items[0] {
+                gpui::MenuItem::Action { name, disabled, .. } => {
+                    assert_eq!(name.as_ref(), "Plain Text");
+                    assert!(!*disabled);
+                }
+                _ => panic!("Expected Plain Text action first in Syntax submenu"),
+            }
+            assert!(
+                matches!(syntax_submenu.items[1], gpui::MenuItem::Separator),
+                "Expected separator after Plain Text in Syntax submenu"
+            );
+
+            // Verify every single menu item carries a valid SetSyntax action (never containing
+            // the "✓ " display prefix) and round-trips through Workspace::set_active_syntax().
+            let mut roundtrip_ws = Workspace::new(Config::default());
+            let mut action_labels: Vec<String> = Vec::new();
+            for item in &syntax_submenu.items {
+                if let gpui::MenuItem::Action { name, action, .. } = item {
+                    let label = name.to_string();
+                    let expected_syntax_name = label.strip_prefix("✓ ").unwrap_or(&label);
+                    let set_syntax = action
+                        .as_any()
+                        .downcast_ref::<crate::app::SetSyntax>()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Syntax menu item '{}' must dispatch SetSyntax, got '{}'",
+                                label,
+                                action.name()
+                            )
+                        });
+                    assert_eq!(
+                        set_syntax.name, expected_syntax_name,
+                        "SetSyntax action payload for '{}' must not include checkmark prefix",
+                        label
+                    );
+                    assert!(
+                        roundtrip_ws.set_active_syntax(&set_syntax.name),
+                        "Workspace::set_active_syntax must succeed for menu item '{}'",
+                        set_syntax.name
+                    );
+                    assert_eq!(
+                        roundtrip_ws
+                            .active_editor()
+                            .and_then(|e| e.syntax_highlighter.as_ref())
+                            .map(|h| h.def.meta.name.as_str()),
+                        Some(set_syntax.name.as_str()),
+                        "Active editor highlighter must match selected menu item '{}'",
+                        set_syntax.name
+                    );
+                    action_labels.push(label);
+                }
+            }
+
+            // Every built-in syntax must be present (with or without checkmark prefix)
+            for def in zee_core::syntax::SyntaxDefinition::builtins_cached() {
+                let expected_checked = format!("✓ {}", def.meta.name);
+                assert!(
+                    action_labels.iter().any(|l| l == &def.meta.name || l == &expected_checked),
+                    "macOS View -> Syntax menu is missing built-in syntax '{}'",
+                    def.meta.name
+                );
+            }
+            assert!(
+                action_labels.contains(&"✓ C#".to_string()),
+                "Active syntax 'C#' must display checkmark in View -> Syntax menu"
+            );
+            assert_eq!(
+                action_labels.iter().filter(|l| l.starts_with("✓ ")).count(),
+                1,
+                "Exactly one syntax item should be checked"
+            );
+
+            // When no editor is active, items must be disabled and unchecked
+            let no_editor_ctx = crate::app::MenuContext {
+                has_active_editor: false,
+                active_syntax: Some("C#".to_string()),
+                ..ctx
+            };
+            let menus_disabled = crate::app::build_native_menus(&i18n, &config, None, Some(&no_editor_ctx));
+            let view_disabled = menus_disabled.iter().find(|m| m.name.as_ref() == "View").unwrap();
+            let syntax_disabled = view_disabled
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    gpui::MenuItem::Submenu(sub) if sub.name.as_ref() == "Syntax" => Some(sub),
+                    _ => None,
+                })
+                .unwrap();
+            for item in &syntax_disabled.items {
+                if let gpui::MenuItem::Action { name, disabled, .. } = item {
+                    assert!(*disabled, "Syntax item '{}' must be disabled when no editor is active", name);
+                    assert!(!name.starts_with("✓ "), "Syntax item '{}' must not be checked when no editor is active", name);
+                }
+            }
+        }
+
+        // 2. Cross-platform structural regression guards (macOS, Windows, Linux):
+        //    - app.rs must load syntax menu entries dynamically via SyntaxDefinition::menu_names()
+        //      and never regress to a hardcoded language list.
+        //    - window_view.rs must register on_action(handle_set_syntax), wire handle_set_syntax
+        //      to Workspace::set_active_syntax + update_native_menus, pass active_syntax into
+        //      MenuContext, and expose SubmenuId::Syntax in Windows/Linux render_view_menu.
+        let app_src = include_str!("app.rs");
+        assert!(
+            app_src.contains("SyntaxDefinition::menu_names()"),
+            "app.rs must build macOS View -> Syntax menu dynamically via SyntaxDefinition::menu_names()"
+        );
+        assert!(
+            !app_src.contains("for syntax in [\"Plain Text\""),
+            "app.rs must not hardcode a partial syntax list"
+        );
+
+        let window_view_src = include_str!("window_view.rs");
+        assert!(
+            window_view_src.contains(".on_action(cx.listener(Self::handle_set_syntax))"),
+            "WindowView must register the SetSyntax GPUI action handler"
+        );
+
+        let update_menus_start = window_view_src
+            .find("fn update_native_menus(")
+            .expect("update_native_menus must exist");
+        let toggle_ln_start = window_view_src
+            .find("fn handle_toggle_line_numbers(")
+            .expect("handle_toggle_line_numbers must exist");
+        let update_menus_section = &window_view_src[update_menus_start..toggle_ln_start];
+        assert!(
+            update_menus_section.contains("active_syntax")
+                && update_menus_section.contains("syntax_highlighter"),
+            "update_native_menus must populate MenuContext.active_syntax from the active editor"
+        );
+
+        let set_syntax_start = window_view_src
+            .find("fn handle_set_syntax(")
+            .expect("handle_set_syntax must exist");
+        let set_lang_start = window_view_src
+            .find("fn handle_set_language(")
+            .expect("handle_set_language must exist");
+        let set_syntax_section = &window_view_src[set_syntax_start..set_lang_start];
+        assert!(
+            set_syntax_section.contains("set_active_syntax"),
+            "handle_set_syntax must delegate to Workspace::set_active_syntax"
+        );
+        assert!(
+            set_syntax_section.contains("self.update_native_menus(cx)"),
+            "handle_set_syntax must refresh native menus so the checkmark updates immediately"
+        );
+        assert!(
+            !set_syntax_section.contains("println!"),
+            "handle_set_syntax must not be a println! stub"
+        );
+
+        let view_menu_start = window_view_src
+            .find("fn render_view_menu(")
+            .expect("render_view_menu must exist");
+        let git_menu_start = window_view_src
+            .find("fn render_git_menu(")
+            .expect("render_git_menu must exist");
+        let view_menu_section = &window_view_src[view_menu_start..git_menu_start];
+        assert!(
+            view_menu_section.contains("render_submenu_trigger(SubmenuId::Syntax"),
+            "Windows/Linux render_view_menu must expose the SubmenuId::Syntax trigger"
+        );
+        assert!(
+            window_view_src.contains("SubmenuId::Syntax => self.render_syntax_submenu(")
+                && window_view_src.contains("fn render_syntax_submenu(")
+                && window_view_src.contains("SyntaxDefinition::menu_names()"),
+            "Windows/Linux dropdown must dispatch SubmenuId::Syntax to a dynamic scrollable render_syntax_submenu"
         );
     }
 }

@@ -508,14 +508,18 @@ impl App {
             }
         }).collect();
 
-        let syntax_items = syntax_defs.iter().map(|s| {
-            MenuItem::Toggle {
-                label: s.meta.name.clone(),
-                action: Action::SetSyntax(s.meta.name.clone()),
-                checked: cur_syntax == s.meta.name,
-                is_radio: true,
-            }
-        }).collect();
+        let syntax_items = zee_core::syntax::SyntaxDefinition::menu_names_from_defs(syntax_defs)
+            .into_iter()
+            .map(|name| {
+                let checked = cur_syntax.eq_ignore_ascii_case(&name);
+                MenuItem::Toggle {
+                    label: name.clone(),
+                    action: Action::SetSyntax(name),
+                    checked,
+                    is_radio: true,
+                }
+            })
+            .collect();
 
         let language_items = zee_core::i18n::I18n::all_available_languages().into_iter().map(|lang| {
             let is_current = if lang.id == "auto" {
@@ -5350,13 +5354,13 @@ impl App {
                 }
             }
             Action::SetSyntax(syntax_name) => {
-                if let Some(syntax_def) = self.syntax_defs.iter().find(|s| s.meta.name == syntax_name) {
+                if let Some(syntax_def) = self.syntax_defs.iter().find(|s| s.meta.name.eq_ignore_ascii_case(&syntax_name)) {
                     if let Ok(highlighter) = zee_core::syntax::SyntaxHighlighter::new(syntax_def.clone()) {
                         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                             buffer.update_syntax(Some(highlighter));
                         }
                     }
-                } else if syntax_name == "Plain Text" {
+                } else if syntax_name.eq_ignore_ascii_case("Plain Text") {
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                         buffer.update_syntax(None);
                     }
@@ -10736,6 +10740,102 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_tui_syntax_menu_lists_all_builtins_and_switches_highlighter() {
+        let mut app = App::new(vec![]).expect("App::new should succeed");
+        let syntax_label = app.i18n.get("menu.view.syntax").to_string();
+        let view_label = app.i18n.get("menu.view").to_string();
+
+        let get_syntax_items = |app: &App| -> Vec<(String, bool)> {
+            let view_menu = app
+                .menus
+                .iter()
+                .find(|m| m.label == view_label)
+                .expect("View menu must exist");
+            let syntax_menu = view_menu
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu { label, menu } if *label == syntax_label => Some(menu),
+                    _ => None,
+                })
+                .expect("View -> Syntax submenu must exist");
+            syntax_menu
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Toggle { label, checked, .. } => Some((label.clone(), *checked)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. All 33 built-in syntaxes must be present with Plain Text pinned first
+        let items = get_syntax_items(&app);
+        assert_eq!(items.first().map(|(l, _)| l.as_str()), Some("Plain Text"));
+        assert!(items[0].1, "Plain Text should initially be checked");
+        for def in zee_core::syntax::SyntaxDefinition::builtins_cached() {
+            assert!(
+                items.iter().any(|(l, _)| l == &def.meta.name),
+                "TUI View -> Syntax menu is missing built-in syntax '{}'",
+                def.meta.name
+            );
+        }
+
+        // 2. Selecting C# switches active buffer's highlighter and updates radio checkmark
+        app.buffers[0].insert(0, "public class Demo {}\n");
+        app.perform_action(Action::SetSyntax("C#".to_string()));
+        assert_eq!(
+            app.buffers[0]
+                .syntax_highlighter
+                .as_ref()
+                .map(|h| h.def.meta.name.as_str()),
+            Some("C#")
+        );
+        let tokens = app.buffers[0].highlight_line(0);
+        assert!(
+            tokens.iter().any(|t| t.token == zee_core::syntax::TokenType::Keyword),
+            "C# highlighter must highlight keywords after Action::SetSyntax"
+        );
+
+        let updated_items = get_syntax_items(&app);
+        assert!(
+            updated_items.iter().any(|(l, checked)| l == "C#" && *checked),
+            "C# must be checked in TUI View -> Syntax menu after switching"
+        );
+        assert!(
+            !updated_items[0].1,
+            "Plain Text must be unchecked after switching to C#"
+        );
+
+        // 3. Round-trip every single built-in menu item to verify all 33 compile, attach,
+        //    and move the radio checkmark cleanly.
+        for (label, _) in &items {
+            app.perform_action(Action::SetSyntax(label.clone()));
+            assert_eq!(
+                app.buffers[0]
+                    .syntax_highlighter
+                    .as_ref()
+                    .map(|h| h.def.meta.name.as_str()),
+                Some(label.as_str()),
+                "TUI Action::SetSyntax('{}') must activate that highlighter",
+                label
+            );
+            let current_items = get_syntax_items(&app);
+            assert!(
+                current_items.iter().any(|(l, checked)| l == label && *checked),
+                "TUI View -> Syntax menu must check '{}' after selecting it",
+                label
+            );
+            assert_eq!(
+                current_items.iter().filter(|(_, checked)| *checked).count(),
+                1,
+                "Exactly one TUI syntax menu item must be checked for '{}'",
+                label
+            );
+        }
     }
 }
 

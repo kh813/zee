@@ -141,6 +141,108 @@ impl SyntaxDefinition {
 
         syntaxes
     }
+
+    /// Returns all available syntax names (built-in + custom `~/.config/zee/syntax/*.toml`)
+    /// in deterministic menu display order: `"Plain Text"` first, followed by all remaining
+    /// languages sorted alphabetically (case-insensitive).
+    ///
+    /// # Design & Performance Note
+    /// Built-in names are read directly from [`Self::builtins_cached`] without cloning rule
+    /// vectors, and custom TOML files parse only their `[meta]` table via a lightweight header
+    /// struct. This keeps repeated GUI menu rebuilds (e.g. macOS `update_native_menus` on tab
+    /// switches or edits) fast while always staying in sync with all built-in and user-installed
+    /// syntax definitions.
+    pub fn menu_names() -> Vec<String> {
+        let dir = crate::config::Config::syntax_dir();
+        Self::menu_names_with_dir(dir.as_deref())
+    }
+
+    /// Testable core of [`Self::menu_names`] accepting an explicit optional custom syntax
+    /// directory instead of reading process-global config state.
+    pub fn menu_names_with_dir(syntax_dir: Option<&std::path::Path>) -> Vec<String> {
+        #[derive(Deserialize)]
+        struct SyntaxHeaderOnly {
+            meta: SyntaxMeta,
+        }
+
+        let mut names: Vec<String> = Self::builtins_cached()
+            .iter()
+            .map(|s| s.meta.name.clone())
+            .collect();
+
+        if let Some(dir) = syntax_dir {
+            if dir.exists() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                            if let Ok(content) = std::fs::read_to_string(&path) {
+                                if let Ok(mut header) = toml::from_str::<SyntaxHeaderOnly>(&content) {
+                                    if header.meta.name.is_empty() {
+                                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                            header.meta.name = stem.to_string();
+                                        }
+                                    }
+                                    if !header.meta.name.is_empty() {
+                                        if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(&header.meta.name)) {
+                                            names[pos] = header.meta.name;
+                                        } else {
+                                            names.push(header.meta.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self::sort_menu_names(&mut names);
+        names
+    }
+
+    /// Returns syntax names extracted from an existing slice of [`SyntaxDefinition`]s in the
+    /// canonical menu display order (`"Plain Text"` first, then alphabetical case-insensitive).
+    pub fn menu_names_from_defs(defs: &[Self]) -> Vec<String> {
+        let mut names: Vec<String> = Vec::with_capacity(defs.len());
+        for def in defs {
+            if def.meta.name.is_empty() {
+                continue;
+            }
+            if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(&def.meta.name)) {
+                names[pos] = def.meta.name.clone();
+            } else {
+                names.push(def.meta.name.clone());
+            }
+        }
+        Self::sort_menu_names(&mut names);
+        names
+    }
+
+    /// Sorts menu syntax names with `"Plain Text"` pinned first and all other languages sorted
+    /// alphabetically (case-insensitive, with exact-case tie-breaking for determinism).
+    fn sort_menu_names(names: &mut [String]) {
+        names.sort_by(|a, b| {
+            let a_plain = a.eq_ignore_ascii_case("Plain Text");
+            let b_plain = b.eq_ignore_ascii_case("Plain Text");
+            match (a_plain, b_plain) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a
+                    .to_ascii_lowercase()
+                    .cmp(&b.to_ascii_lowercase())
+                    .then_with(|| a.cmp(b)),
+            }
+        });
+    }
+
+    /// Finds a built-in or user-overridden syntax definition by display name (case-insensitive).
+    pub fn find_by_name(name: &str) -> Option<Self> {
+        Self::load_all()
+            .into_iter()
+            .find(|s| s.meta.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -906,6 +1008,127 @@ mod tests {
                 "MANUAL.md must document built-in syntax '{}' (expected '{}')",
                 def.meta.name,
                 marker
+            );
+        }
+    }
+
+    #[test]
+    fn test_menu_names_includes_all_builtins_ordered_and_custom_overrides() {
+        // 1. Built-ins only: Plain Text must be pinned first, all 33 built-ins included,
+        //    and all remaining languages sorted alphabetically (case-insensitive).
+        let builtin_names = SyntaxDefinition::menu_names_with_dir(None);
+        let builtins = SyntaxDefinition::builtins_cached();
+        assert_eq!(builtin_names.len(), builtins.len());
+        assert_eq!(builtin_names.first().map(|s| s.as_str()), Some("Plain Text"));
+
+        for def in builtins {
+            assert!(
+                builtin_names.iter().any(|n| n == &def.meta.name),
+                "menu_names must include built-in syntax '{}'",
+                def.meta.name
+            );
+        }
+        assert!(builtin_names.contains(&"C#".to_string()));
+        assert!(builtin_names.contains(&"PowerShell".to_string()));
+        assert!(builtin_names.contains(&"Elixir".to_string()));
+
+        // Verify A-Z ordering after Plain Text
+        let rest = &builtin_names[1..];
+        for pair in rest.windows(2) {
+            assert!(
+                pair[0].to_ascii_lowercase() <= pair[1].to_ascii_lowercase(),
+                "Expected alphabetical order after Plain Text, got '{}' before '{}'",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // 2. menu_names_from_defs matches menu_names_with_dir(None)
+        assert_eq!(SyntaxDefinition::menu_names_from_defs(builtins), builtin_names);
+
+        // 3. Custom syntax directory adds new syntaxes in sorted position and overrides case-insensitively
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zee_test_syntax_menu_names_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(
+            tmp_dir.join("zig.toml"),
+            "[meta]\nname = \"Zig\"\nextensions = [\"zig\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("override_rust.toml"),
+            "[meta]\nname = \"Rust\"\nextensions = [\"rs\"]\n",
+        )
+        .unwrap();
+        // Empty name falls back to filename stem
+        std::fs::write(
+            tmp_dir.join("Astro.toml"),
+            "[meta]\nname = \"\"\nextensions = [\"astro\"]\n",
+        )
+        .unwrap();
+
+        let with_custom = SyntaxDefinition::menu_names_with_dir(Some(&tmp_dir));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(with_custom.first().map(|s| s.as_str()), Some("Plain Text"));
+        assert_eq!(with_custom.len(), builtins.len() + 2, "Should add Zig and Astro without duplicating Rust");
+        assert!(with_custom.contains(&"Zig".to_string()));
+        assert!(with_custom.contains(&"Astro".to_string()));
+        assert_eq!(with_custom.iter().filter(|n| n.eq_ignore_ascii_case("Rust")).count(), 1);
+        let astro_pos = with_custom.iter().position(|n| n == "Astro").unwrap();
+        let batch_pos = with_custom.iter().position(|n| n == "Batch").unwrap();
+        assert!(astro_pos < batch_pos, "Custom 'Astro' should sort alphabetically before 'Batch'");
+    }
+
+    #[test]
+    fn test_find_by_name_resolves_builtins_case_insensitively() {
+        let cs = SyntaxDefinition::find_by_name("C#").expect("C# should resolve");
+        assert_eq!(cs.meta.name, "C#");
+
+        let cs_lower = SyntaxDefinition::find_by_name("c#").expect("c# should resolve case-insensitively");
+        assert_eq!(cs_lower.meta.name, "C#");
+
+        let plain = SyntaxDefinition::find_by_name("Plain Text").expect("Plain Text should resolve");
+        assert_eq!(plain.meta.name, "Plain Text");
+        assert!(plain.rules.is_empty());
+
+        assert!(SyntaxDefinition::find_by_name("NonExistentSyntaxXYZ").is_none());
+    }
+
+    #[test]
+    fn test_all_asset_syntax_files_are_embedded_in_builtins() {
+        // Guards against adding a new `assets/syntax/*.toml` file and forgetting to register
+        // `include_str!(...)` in `SyntaxDefinition::builtins()`.
+        let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/syntax");
+        let entries: Vec<_> = std::fs::read_dir(&assets_dir)
+            .expect("assets/syntax directory must exist")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+
+        let builtins = SyntaxDefinition::builtins_cached();
+        assert_eq!(
+            entries.len(),
+            builtins.len(),
+            "Every assets/syntax/*.toml file ({}) must be registered in SyntaxDefinition::builtins() ({})",
+            entries.len(),
+            builtins.len()
+        );
+
+        for path in entries {
+            let content = std::fs::read_to_string(&path).expect("failed to read asset syntax file");
+            let def: SyntaxDefinition = toml::from_str(&content)
+                .unwrap_or_else(|e| panic!("failed to parse {:?}: {}", path, e));
+            assert!(
+                builtins.iter().any(|b| b.meta.name == def.meta.name),
+                "Asset syntax {:?} ('{}') is missing from SyntaxDefinition::builtins()",
+                path,
+                def.meta.name
             );
         }
     }

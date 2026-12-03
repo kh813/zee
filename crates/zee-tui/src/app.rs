@@ -3235,14 +3235,8 @@ impl App {
                             "list" => {
                                 let mut names = Vec::new();
                                 for m in self.sidebar.plugin_manager.all_manifests() {
-                                    match m.plugin_type {
-                                        zee_core::plugin::PluginType::Wasm => {
-                                            names.push(format!("{} (wasm)", m.name));
-                                        }
-                                        zee_core::plugin::PluginType::Lua => {
-                                            names.push(format!("{} (lua)", m.name));
-                                        }
-                                        _ => {}
+                                    if m.plugin_type == zee_core::plugin::PluginType::Lua {
+                                        names.push(format!("{} (lua)", m.name));
                                     }
                                 }
                                 if names.is_empty() {

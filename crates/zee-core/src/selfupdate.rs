@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io;
-#[cfg(feature = "network")]
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -74,7 +72,6 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
-#[cfg(feature = "network")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GithubReleaseResponse {
     tag_name: String,
@@ -107,7 +104,6 @@ pub fn check_latest(app_type: AppType) -> Result<ReleaseInfo> {
 }
 
 /// Query GitHub Releases for the latest published release, optionally including pre-releases.
-#[cfg(feature = "network")]
 pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) -> Result<ReleaseInfo> {
     let user_agent = format!("zee-updater/{}", CURRENT_VERSION);
 
@@ -163,12 +159,6 @@ pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) ->
         body: release.body,
         is_prerelease: release.prerelease,
     })
-}
-
-/// Lightweight (`--no-default-features`) fallback when online networking (`network`) is disabled.
-#[cfg(not(feature = "network"))]
-pub fn check_latest_with_options(_app_type: AppType, _include_prerelease: bool) -> Result<ReleaseInfo> {
-    Err(anyhow!("Online update checks are disabled in this lightweight build"))
 }
 
 /// Find matching release asset for the current OS, CPU architecture, and application type.
@@ -318,7 +308,6 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Download a file from URL to memory.
-#[cfg(feature = "network")]
 pub fn download_file(url: &str) -> Result<Vec<u8>> {
     let resp = ureq::get(url)
         .set("User-Agent", &format!("zee-updater/{}", CURRENT_VERSION))
@@ -334,12 +323,6 @@ pub fn download_file(url: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).context("Failed to read update data")?;
     Ok(bytes)
-}
-
-/// Lightweight (`--no-default-features`) fallback when online networking (`network`) is disabled.
-#[cfg(not(feature = "network"))]
-pub fn download_file(_url: &str) -> Result<Vec<u8>> {
-    Err(anyhow!("Online update downloads are disabled in this lightweight build"))
 }
 
 /// Strips verbatim UNC prefix (`\\?\` or `\\?\UNC\`) added by Windows canonicalize(),

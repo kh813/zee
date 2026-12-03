@@ -1,24 +1,38 @@
+//! Plugin management and embedded Lua 5.4 runtime.
+//!
+//! # Architecture Design
+//! - Executable plugins are unified on embedded Lua 5.4 (`mlua`),
+//!   while declarative static extensions (`Theme`, `Syntax`, `Locale`) are TOML files.
+//! - WebAssembly runtimes (`wasmtime` / `wasmi`) were intentionally removed to keep release
+//!   binaries compact and eliminate dual-engine maintenance overhead.
+//! - External plugin registries (e.g. older `index.json` snapshots) may still contain legacy
+//!   `"type": "wasm"` entries. [`PluginType::Unsupported`] (`#[serde(other)]`) ensures JSON
+//!   deserialization never fails, while [`PluginManager::filter_supported_registry_plugins`]
+//!   filters unsupported entries out before displaying or installing them.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "plugins-wasm")]
-use wasmi::{Caller, Engine, Func, Linker, Memory, Module, Store, TypedFunc};
 use crate::outline::OutlineNode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginType {
-    Wasm,
     Lua,
     Theme,
     Syntax,
     Locale,
+    /// Legacy or unrecognized plugin type (e.g. deprecated `"wasm"` entries in external
+    /// registries). Deserializes safely without breaking `index.json` parsing and is
+    /// filtered out from supported registry results.
+    #[serde(other)]
+    Unsupported,
 }
 
 impl Default for PluginType {
     fn default() -> Self {
-        PluginType::Wasm
+        PluginType::Lua
     }
 }
 
@@ -61,202 +75,16 @@ pub struct PluginCapabilities {
     pub commands: Vec<String>,
 }
 
-#[cfg(feature = "plugins-wasm")]
-pub struct WasmPlugin {
-    pub manifest: PluginManifest,
-    #[allow(dead_code)]
-    engine: Engine,
-    store: Store<()>,
-    memory: Memory,
-    alloc_fn: Option<TypedFunc<i32, i32>>,
-    dealloc_fn: Option<TypedFunc<(i32, i32), ()>>,
-    parse_outline_fn: Option<TypedFunc<(i32, i32), i64>>,
-    exec_command_fn: Option<TypedFunc<(i32, i32, i32, i32), i64>>,
-    transform_text_fn: Option<TypedFunc<(i32, i32, i32, i32), i64>>,
-}
-
-#[cfg(feature = "plugins-wasm")]
-impl WasmPlugin {
-    pub fn load_from_bytes(manifest: PluginManifest, wasm_bytes: &[u8]) -> Result<Self> {
-        let engine = Engine::default();
-        let module = Module::new(&engine, wasm_bytes).context("Failed to parse WASM module")?;
-        let mut store = Store::new(&engine, ());
-        let mut linker = Linker::new(&engine);
-
-        // Define host functions imported by WASM
-        linker.define(
-            "env",
-            "host_log",
-            Func::wrap(&mut store, |_caller: Caller<()>, level: i32, _ptr: i32, _len: i32| {
-                if level <= 1 {
-                    eprintln!("[WASM Plugin Log level={}]", level);
-                }
-            }),
-        )?;
-
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .context("Failed to instantiate WASM plugin")?
-            .start(&mut store)
-            .context("Failed to start WASM plugin instance")?;
-
-        let memory = instance
-            .get_memory(&store, "memory")
-            .ok_or_else(|| anyhow::anyhow!("Plugin missing 'memory' export"))?;
-
-        // Look up functions with zee_* prefix first, falling back to led_*
-        let alloc_fn = instance
-            .get_typed_func::<i32, i32>(&store, "zee_alloc")
-            .ok()
-            .or_else(|| instance.get_typed_func::<i32, i32>(&store, "led_alloc").ok());
-
-        let dealloc_fn = instance
-            .get_typed_func::<(i32, i32), ()>(&store, "zee_dealloc")
-            .ok()
-            .or_else(|| instance.get_typed_func::<(i32, i32), ()>(&store, "led_dealloc").ok());
-
-        let parse_outline_fn = instance
-            .get_typed_func::<(i32, i32), i64>(&store, "zee_parse_outline")
-            .ok()
-            .or_else(|| instance.get_typed_func::<(i32, i32), i64>(&store, "led_parse_outline").ok());
-
-        let exec_command_fn = instance
-            .get_typed_func::<(i32, i32, i32, i32), i64>(&store, "zee_execute_command")
-            .ok()
-            .or_else(|| instance.get_typed_func::<(i32, i32, i32, i32), i64>(&store, "led_execute_command").ok());
-
-        let transform_text_fn = instance
-            .get_typed_func::<(i32, i32, i32, i32), i64>(&store, "zee_transform_text")
-            .ok()
-            .or_else(|| instance.get_typed_func::<(i32, i32, i32, i32), i64>(&store, "led_transform_text").ok());
-
-        // Optional init hook
-        if let Ok(init_fn) = instance
-            .get_typed_func::<(), i32>(&store, "zee_init")
-            .or_else(|_| instance.get_typed_func::<(), i32>(&store, "led_init"))
-        {
-            let _ = init_fn.call(&mut store, ());
-        }
-
-        Ok(Self {
-            manifest,
-            engine,
-            store,
-            memory,
-            alloc_fn,
-            dealloc_fn,
-            parse_outline_fn,
-            exec_command_fn,
-            transform_text_fn,
-        })
-    }
-
-    pub fn parse_outline(&mut self, content: &str) -> Result<Vec<OutlineNode>> {
-        let parse_fn = self
-            .parse_outline_fn
-            .ok_or_else(|| anyhow::anyhow!("Plugin does not export zee_parse_outline"))?;
-
-        let input = self.write_bytes(content.as_bytes())?;
-        let packed = parse_fn.call(&mut self.store, input);
-        self.dealloc(input);
-
-        match self.take_output(packed?)? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .context("Failed to deserialize OutlineNode list from WASM plugin"),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    pub fn execute_command(&mut self, command: &str, args: &str) -> Result<String> {
-        let f = self
-            .exec_command_fn
-            .ok_or_else(|| anyhow::anyhow!("Plugin does not export zee_execute_command"))?;
-        self.call_string_fn(f, command, args)
-    }
-
-    pub fn transform_text(&mut self, command: &str, text: &str) -> Result<String> {
-        let f = self
-            .transform_text_fn
-            .or(self.exec_command_fn)
-            .ok_or_else(|| anyhow::anyhow!("Plugin does not export zee_transform_text or zee_execute_command"))?;
-        self.call_string_fn(f, command, text)
-    }
-
-    /// Calls a `(cmd_ptr, cmd_len, arg_ptr, arg_len) -> packed` export and decodes the UTF-8 result.
-    fn call_string_fn(
-        &mut self,
-        f: TypedFunc<(i32, i32, i32, i32), i64>,
-        command: &str,
-        arg: &str,
-    ) -> Result<String> {
-        let cmd = self.write_bytes(command.as_bytes())?;
-        let arg = match self.write_bytes(arg.as_bytes()) {
-            Ok(a) => a,
-            Err(e) => {
-                self.dealloc(cmd);
-                return Err(e);
-            }
-        };
-        let packed = f.call(&mut self.store, (cmd.0, cmd.1, arg.0, arg.1));
-        self.dealloc(cmd);
-        self.dealloc(arg);
-
-        Ok(self
-            .take_output(packed?)?
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default())
-    }
-
-    /// Allocates guest memory and copies `bytes` into it. Returns `(ptr, len)`.
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(i32, i32)> {
-        let alloc_fn = self
-            .alloc_fn
-            .ok_or_else(|| anyhow::anyhow!("Plugin does not export zee_alloc"))?;
-        let len = i32::try_from(bytes.len()).context("Input too large for WASM plugin")?;
-        let ptr = alloc_fn.call(&mut self.store, len)?;
-        if let Err(e) = self.memory.write(&mut self.store, ptr as usize, bytes) {
-            self.dealloc((ptr, len));
-            return Err(e.into());
-        }
-        Ok((ptr, len))
-    }
-
-    /// Decodes a packed `(ptr << 32) | len` result, copies it out and frees the guest buffer.
-    fn take_output(&mut self, packed: i64) -> Result<Option<Vec<u8>>> {
-        let packed = packed as u64;
-        let ptr = (packed >> 32) as i32;
-        let len = (packed & 0xFFFF_FFFF) as i32;
-        if len <= 0 || ptr == 0 {
-            return Ok(None);
-        }
-        let mut out = vec![0u8; len as usize];
-        let read = self.memory.read(&self.store, ptr as usize, &mut out);
-        self.dealloc((ptr, len));
-        read?;
-        Ok(Some(out))
-    }
-
-    fn dealloc(&mut self, (ptr, len): (i32, i32)) {
-        if let Some(dealloc) = self.dealloc_fn {
-            if ptr != 0 && len > 0 {
-                let _ = dealloc.call(&mut self.store, (ptr, len));
-            }
-        }
-    }
-}
-
-#[cfg(feature = "plugins-lua")]
 pub struct LuaPlugin {
     pub manifest: PluginManifest,
     lua: mlua::Lua,
 }
 
-#[cfg(feature = "plugins-lua")]
 impl LuaPlugin {
     pub fn load_from_str(manifest: PluginManifest, script: &str) -> Result<Self> {
         let lua = mlua::Lua::new();
 
-        // Host environment exposed to Lua
+        // Host environment exposed to Lua (`zee.version`, `zee.log`, `zee.format_json`, `zee.minify_json`)
         let zee_table = lua.create_table()?;
         zee_table.set("version", env!("CARGO_PKG_VERSION"))?;
         let log_fn = lua.create_function(|_, msg: String| {
@@ -264,6 +92,22 @@ impl LuaPlugin {
             Ok(())
         })?;
         zee_table.set("log", log_fn)?;
+        let format_json_fn = lua.create_function(|_, input: String| {
+            let formatted = match serde_json::from_str::<serde_json::Value>(&input) {
+                Ok(val) => serde_json::to_string_pretty(&val).unwrap_or(input),
+                Err(_) => input,
+            };
+            Ok(formatted)
+        })?;
+        zee_table.set("format_json", format_json_fn)?;
+        let minify_json_fn = lua.create_function(|_, input: String| {
+            let minified = match serde_json::from_str::<serde_json::Value>(&input) {
+                Ok(val) => serde_json::to_string(&val).unwrap_or(input),
+                Err(_) => input,
+            };
+            Ok(minified)
+        })?;
+        zee_table.set("minify_json", minify_json_fn)?;
         lua.globals().set("zee", zee_table)?;
 
         // Execute plugin script
@@ -418,14 +262,7 @@ pub struct PluginRegistryIndex {
 }
 
 pub struct PluginManager {
-    #[cfg(feature = "plugins-wasm")]
-    pub plugins: Vec<WasmPlugin>,
-    #[cfg(feature = "plugins-wasm")]
-    pub component_plugins: Vec<(PluginManifest, crate::component_plugin::ComponentPluginInstance)>,
-    #[cfg(feature = "plugins-lua")]
     pub lua_plugins: Vec<LuaPlugin>,
-    #[cfg(feature = "plugins-wasm")]
-    component_engine: Option<crate::component_plugin::ComponentEngine>,
 }
 
 impl Default for PluginManager {
@@ -437,14 +274,7 @@ impl Default for PluginManager {
 impl PluginManager {
     pub fn empty() -> Self {
         Self {
-            #[cfg(feature = "plugins-wasm")]
-            plugins: Vec::new(),
-            #[cfg(feature = "plugins-wasm")]
-            component_plugins: Vec::new(),
-            #[cfg(feature = "plugins-lua")]
             lua_plugins: Vec::new(),
-            #[cfg(feature = "plugins-wasm")]
-            component_engine: None,
         }
     }
 
@@ -458,32 +288,12 @@ impl PluginManager {
         crate::config::Config::config_dir().map(|d| d.join("plugins"))
     }
 
-    #[cfg(feature = "plugins-wasm")]
-    fn get_or_init_engine(&mut self) -> Result<crate::component_plugin::ComponentEngine> {
-        if let Some(engine) = &self.component_engine {
-            Ok(engine.clone())
-        } else {
-            let engine = crate::component_plugin::ComponentEngine::new()?;
-            self.component_engine = Some(engine.clone());
-            Ok(engine)
-        }
-    }
-
     pub fn all_manifests(&self) -> Vec<PluginManifest> {
-        let mut list: Vec<PluginManifest> = Vec::new();
-        #[cfg(feature = "plugins-wasm")]
-        {
-            list.extend(self.plugins.iter().map(|p| p.manifest.clone()));
-            for (m, _) in &self.component_plugins {
-                list.push(m.clone());
-            }
-        }
-        #[cfg(feature = "plugins-lua")]
-        {
-            for p in &self.lua_plugins {
-                list.push(p.manifest.clone());
-            }
-        }
+        let mut list: Vec<PluginManifest> = self
+            .lua_plugins
+            .iter()
+            .map(|p| p.manifest.clone())
+            .collect();
 
         // Custom Themes
         if let Some(themes_dir) = crate::config::Config::themes_dir() {
@@ -650,15 +460,7 @@ impl PluginManager {
     }
 
     pub fn is_empty(&self) -> bool {
-        #[cfg(feature = "plugins-wasm")]
-        if !self.plugins.is_empty() || !self.component_plugins.is_empty() {
-            return false;
-        }
-        #[cfg(feature = "plugins-lua")]
-        if !self.lua_plugins.is_empty() {
-            return false;
-        }
-        true
+        self.lua_plugins.is_empty()
     }
 
     pub fn load_installed_plugins(&mut self) {
@@ -669,8 +471,6 @@ impl PluginManager {
                         let path = entry.path();
                         if path.is_dir() {
                             let _ = self.load_plugin_dir(&path);
-                        } else if path.extension().and_then(|e| e.to_str()) == Some("wasm") {
-                            let _ = self.load_standalone_wasm(&path);
                         } else if path.extension().and_then(|e| e.to_str()) == Some("lua") {
                             let _ = self.load_standalone_lua(&path);
                         }
@@ -682,12 +482,6 @@ impl PluginManager {
 
     pub fn load_plugin_dir(&mut self, dir: &Path) -> Result<()> {
         let manifest_path = dir.join("plugin.toml");
-        let wasm_path = dir.join("plugin.wasm");
-        let lua_path = dir.join("init.lua");
-
-        if !wasm_path.exists() && !lua_path.exists() {
-            return Ok(());
-        }
 
         let manifest: PluginManifest = if manifest_path.exists() {
             let manifest_str = fs::read_to_string(&manifest_path)?;
@@ -697,13 +491,12 @@ impl PluginManager {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "unnamed_plugin".to_string());
-            let ptype = if lua_path.exists() { PluginType::Lua } else { PluginType::Wasm };
             PluginManifest {
                 id: id.clone(),
                 name: id,
                 version: "0.1.0".to_string(),
                 description: None,
-                plugin_type: ptype,
+                plugin_type: PluginType::Lua,
                 entry: None,
                 author: None,
                 homepage: None,
@@ -716,91 +509,24 @@ impl PluginManager {
             }
         };
 
-        if manifest.plugin_type == PluginType::Lua || lua_path.exists() {
-            #[cfg(feature = "plugins-lua")]
-            {
-                let entry_file = manifest.entry.as_deref().unwrap_or("init.lua");
-                let target_lua = dir.join(entry_file);
-                if target_lua.exists() {
-                    let script = fs::read_to_string(&target_lua)?;
-                    let plugin = LuaPlugin::load_from_str(manifest, &script)?;
-                    self.lua_plugins.push(plugin);
-                    return Ok(());
-                }
-            }
-            #[cfg(not(feature = "plugins-lua"))]
-            {
-                return Ok(());
-            }
+        // Ignore legacy/unsupported plugin directories (e.g. leftover `.wasm`-only folders)
+        if manifest.plugin_type != PluginType::Lua {
+            return Ok(());
         }
 
-        if wasm_path.exists() {
-            #[cfg(feature = "plugins-wasm")]
-            {
-                let wasm_bytes = fs::read(&wasm_path)?;
-                if let Ok(engine) = self.get_or_init_engine() {
-                    if let Ok(comp) = crate::component_plugin::ComponentPluginInstance::from_bytes(engine, &wasm_bytes, None) {
-                        self.component_plugins.push((manifest, comp));
-                        return Ok(());
-                    }
-                }
-
-                let plugin = WasmPlugin::load_from_bytes(manifest, &wasm_bytes)?;
-                self.plugins.push(plugin);
-                return Ok(());
-            }
-            #[cfg(not(feature = "plugins-wasm"))]
-            {
-                return Ok(());
-            }
+        let entry_file = manifest.entry.as_deref().unwrap_or("init.lua");
+        let target_lua = dir.join(entry_file);
+        if !target_lua.exists() {
+            return Ok(());
         }
+
+        let script = fs::read_to_string(&target_lua)?;
+        let plugin = LuaPlugin::load_from_str(manifest, &script)?;
+        self.lua_plugins.push(plugin);
 
         Ok(())
     }
 
-    #[cfg(feature = "plugins-wasm")]
-    pub fn load_standalone_wasm(&mut self, path: &Path) -> Result<()> {
-        let id = path
-            .file_stem()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unnamed".to_string());
-
-        let manifest = PluginManifest {
-            id: id.clone(),
-            name: id,
-            version: "0.1.0".to_string(),
-            description: None,
-            plugin_type: PluginType::Wasm,
-            entry: None,
-            author: None,
-            homepage: None,
-            languages: Vec::new(),
-            capabilities: PluginCapabilities {
-                outline_provider: true,
-                commands: Vec::new(),
-            },
-            ..Default::default()
-        };
-
-        let wasm_bytes = fs::read(path)?;
-        if let Ok(engine) = self.get_or_init_engine() {
-            if let Ok(comp) = crate::component_plugin::ComponentPluginInstance::from_bytes(engine, &wasm_bytes, None) {
-                self.component_plugins.push((manifest, comp));
-                return Ok(());
-            }
-        }
-
-        let plugin = WasmPlugin::load_from_bytes(manifest, &wasm_bytes)?;
-        self.plugins.push(plugin);
-        Ok(())
-    }
-
-    #[cfg(not(feature = "plugins-wasm"))]
-    pub fn load_standalone_wasm(&mut self, _path: &Path) -> Result<()> {
-        anyhow::bail!("WebAssembly plugins are disabled in this lightweight build")
-    }
-
-    #[cfg(feature = "plugins-lua")]
     pub fn load_standalone_lua(&mut self, path: &Path) -> Result<()> {
         let id = path
             .file_stem()
@@ -830,51 +556,8 @@ impl PluginManager {
         Ok(())
     }
 
-    #[cfg(not(feature = "plugins-lua"))]
-    pub fn load_standalone_lua(&mut self, _path: &Path) -> Result<()> {
-        anyhow::bail!("Lua plugins are disabled in this lightweight build")
-    }
-
-    #[allow(unused_variables)]
     pub fn parse_outline(&mut self, lang_or_ext: &str, content: &str) -> Option<Vec<OutlineNode>> {
         let lang = lang_or_ext.to_lowercase();
-        #[cfg(feature = "plugins-wasm")]
-        {
-            for (manifest, comp) in &self.component_plugins {
-                if manifest.capabilities.outline_provider
-                    && (manifest.languages.is_empty()
-                        || manifest
-                            .languages
-                            .iter()
-                            .any(|l| l.to_lowercase() == lang))
-                {
-                    if let Ok(nodes) = comp.get_outline(content.to_string(), None) {
-                        if !nodes.is_empty() {
-                            return Some(nodes);
-                        }
-                    }
-                }
-            }
-
-            for plugin in &mut self.plugins {
-                if plugin.manifest.capabilities.outline_provider
-                    && (plugin.manifest.languages.is_empty()
-                        || plugin
-                            .manifest
-                            .languages
-                            .iter()
-                            .any(|l| l.to_lowercase() == lang))
-                {
-                    if let Ok(nodes) = plugin.parse_outline(content) {
-                        if !nodes.is_empty() {
-                            return Some(nodes);
-                        }
-                    }
-                }
-            }
-        }
-
-        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.outline_provider
                 && (plugin.manifest.languages.is_empty()
@@ -895,9 +578,7 @@ impl PluginManager {
         None
     }
 
-    #[allow(unused_variables)]
     pub fn execute_command(&mut self, command: &str, args: &str) -> Option<String> {
-        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.commands.is_empty()
                 || plugin.manifest.capabilities.commands.iter().any(|c| c == command)
@@ -908,54 +589,16 @@ impl PluginManager {
             }
         }
 
-        #[cfg(feature = "plugins-wasm")]
-        {
-            for (manifest, comp) in &self.component_plugins {
-                if manifest.capabilities.commands.iter().any(|c| c == command) {
-                    if let Ok((res, _edits)) = comp.execute_command(command, args.to_string(), None) {
-                        return Some(res);
-                    }
-                }
-            }
-
-            for plugin in &mut self.plugins {
-                if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
-                    if let Ok(res) = plugin.execute_command(command, args) {
-                        return Some(res);
-                    }
-                }
-            }
-        }
         None
     }
 
     pub fn transform_text(&mut self, command: &str, text: &str) -> Option<String> {
-        #[cfg(feature = "plugins-lua")]
         for plugin in &mut self.lua_plugins {
             if plugin.manifest.capabilities.commands.is_empty()
                 || plugin.manifest.capabilities.commands.iter().any(|c| c == command)
             {
                 if let Ok(res) = plugin.transform_text(command, text) {
                     return Some(res);
-                }
-            }
-        }
-
-        #[cfg(feature = "plugins-wasm")]
-        {
-            for (manifest, comp) in &self.component_plugins {
-                if manifest.capabilities.commands.iter().any(|c| c == command) {
-                    if let Ok((res, _edits)) = comp.execute_command(command, text.to_string(), None) {
-                        return Some(res);
-                    }
-                }
-            }
-
-            for plugin in &mut self.plugins {
-                if plugin.manifest.capabilities.commands.iter().any(|c| c == command) {
-                    if let Ok(res) = plugin.transform_text(command, text) {
-                        return Some(res);
-                    }
                 }
             }
         }
@@ -991,6 +634,15 @@ impl PluginManager {
         let filename_str = filename.to_string_lossy().to_string();
 
         if src.is_file() {
+            if src
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+            {
+                anyhow::bail!(
+                    "WebAssembly (.wasm) plugins are no longer supported; please use Lua (.lua) plugins."
+                );
+            }
             if src.extension().and_then(|e| e.to_str()) == Some("toml") {
                 if let Ok(content) = fs::read_to_string(src) {
                     let is_syntax = toml::from_str::<crate::syntax::SyntaxDefinition>(&content).is_ok()
@@ -1124,8 +776,16 @@ impl PluginManager {
         }
     }
 
+    /// Filters out deprecated or unrecognized plugin types (e.g. legacy `"wasm"` entries in
+    /// external `index.json` catalogs) so they do not appear as broken items in the UI.
+    pub fn filter_supported_registry_plugins(plugins: Vec<RegistryPlugin>) -> Vec<RegistryPlugin> {
+        plugins
+            .into_iter()
+            .filter(|p| p.plugin_type != PluginType::Unsupported)
+            .collect()
+    }
+
     /// Fetch the plugin catalog from a single registry URL
-    #[cfg(feature = "network")]
     pub fn fetch_registry(registry_url: Option<&str>) -> Result<PluginRegistryIndex> {
         let raw_url = registry_url.unwrap_or(DEFAULT_REGISTRY_URL);
         let normalized = Self::normalize_registry_index_url(raw_url);
@@ -1135,14 +795,10 @@ impl PluginManager {
             .call()
             .context(format!("Failed to fetch plugin registry from {}", normalized))?;
 
-        let index: PluginRegistryIndex = resp.into_json()
+        let mut index: PluginRegistryIndex = resp.into_json()
             .context("Failed to parse registry index JSON")?;
+        index.plugins = Self::filter_supported_registry_plugins(index.plugins);
         Ok(index)
-    }
-
-    #[cfg(not(feature = "network"))]
-    pub fn fetch_registry(_registry_url: Option<&str>) -> Result<PluginRegistryIndex> {
-        anyhow::bail!("Online plugin registry is disabled in this lightweight build")
     }
 
     /// Fetch registry indices from multiple URLs and combine the results.
@@ -1221,7 +877,6 @@ impl PluginManager {
     }
 
     /// Install a plugin by ID from online registries
-    #[cfg(feature = "network")]
     pub fn install_from_registry(
         plugin_id: &str,
         registry_url: Option<&str>,
@@ -1329,7 +984,7 @@ impl PluginManager {
                 std::io::copy(&mut reader, &mut file)?;
                 Ok(())
             }
-            PluginType::Wasm | PluginType::Lua => {
+            PluginType::Lua => {
                 let plugins_dir = Self::plugins_dir().context("Could not determine plugins directory")?;
                 let target_dir = plugins_dir.join(&target_plugin.id);
                 fs::create_dir_all(&target_dir)?;
@@ -1345,11 +1000,11 @@ impl PluginManager {
                     std::io::copy(&mut reader, &mut file)?;
                 }
 
-                // 2. Download entry file based on type
-                let entry_filename = target_plugin.entry.clone().unwrap_or_else(|| match target_plugin.plugin_type {
-                    PluginType::Lua => "init.lua".to_string(),
-                    _ => "plugin.wasm".to_string(),
-                });
+                // 2. Download Lua entry script
+                let entry_filename = target_plugin
+                    .entry
+                    .clone()
+                    .unwrap_or_else(|| "init.lua".to_string());
 
                 let entry_url = format!("{}/{}", base_download_url.trim_end_matches('/'), entry_filename);
                 let resp = ureq::get(&entry_url)
@@ -1363,16 +1018,13 @@ impl PluginManager {
 
                 Ok(())
             }
+            PluginType::Unsupported => {
+                anyhow::bail!(
+                    "Plugin '{}' uses an unsupported legacy plugin type (only Lua, Theme, Syntax, and Locale plugins are supported)",
+                    target_plugin.id
+                )
+            }
         }
-    }
-
-    #[cfg(not(feature = "network"))]
-    pub fn install_from_registry(
-        _plugin_id: &str,
-        _registry_url: Option<&str>,
-        _configured_sources: Option<&[String]>,
-    ) -> Result<()> {
-        anyhow::bail!("Online plugin installation is disabled in this lightweight build")
     }
 
     pub fn uninstall_plugin_by_id(id: &str) -> Result<bool> {
@@ -1519,26 +1171,25 @@ commands = ["outline.refresh"]
     }
 
     #[test]
-    #[cfg(feature = "plugins-wasm")]
-    fn test_load_and_run_wasm_plugin() {
+    fn test_load_and_run_text_tools_lua_plugin() {
         let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
             .join("plugins/zee-plugin-text");
-        
-        let wasm_file = plugin_dir.join("plugin.wasm");
-        if !wasm_file.exists() {
-            return;
-        }
+
+        assert!(
+            plugin_dir.join("init.lua").exists(),
+            "plugins/zee-plugin-text/init.lua must exist"
+        );
 
         let mut manager = PluginManager::default();
         manager.load_plugin_dir(&plugin_dir).unwrap();
-        assert_eq!(manager.plugins.len(), 1);
+        assert_eq!(manager.lua_plugins.len(), 1);
 
-        // Test outline extraction via WASM
-        let md_content = "# Chapter 1\nContent 1\n## Sub 1.1\nContent 1.1\n# Chapter 2\n";
+        // Test outline extraction via Lua (including code fence skipping and nesting)
+        let md_content = "# Chapter 1\nContent 1\n```\n# Ignored Inside Fence\n```\n## Sub 1.1\nContent 1.1\n# Chapter 2\n";
         let outline = manager.parse_outline("markdown", md_content).unwrap();
         assert_eq!(outline.len(), 2);
         assert_eq!(outline[0].title, "Chapter 1");
@@ -1547,26 +1198,105 @@ commands = ["outline.refresh"]
         assert_eq!(outline[1].title, "Chapter 2");
 
         // Test text transformations
-        // 1. JSON formatting
+        // 1. JSON formatting & minifying
         let unformatted_json = r#"{"name":"zee","fast":true,"version":"0.1.1"}"#;
         let formatted = manager.transform_text("format_json", unformatted_json).unwrap();
         assert!(formatted.contains("\n  \"name\": \"zee\""));
+        let minified = manager.transform_text("minify_json", "{ \"a\" : 1 }").unwrap();
+        assert_eq!(minified, "{\"a\":1}");
+        assert_eq!(manager.transform_text("format_json", "not json").unwrap(), "not json");
 
-        // 2. Line sorting
+        // 2. Line sorting & reversing
         let unsorted = "zebra\napple\ncat\nbanana";
         let sorted = manager.transform_text("sort_lines", unsorted).unwrap();
         assert_eq!(sorted, "apple\nbanana\ncat\nzebra");
+        let reversed = manager.transform_text("reverse_lines", "1\n2\n3").unwrap();
+        assert_eq!(reversed, "3\n2\n1");
 
         // 3. Case conversion
-        let camel = manager.transform_text("to_camel_case", "hello_world_text").unwrap();
-        assert_eq!(camel, "helloWorldText");
-
-        let snake = manager.transform_text("to_snake_case", "HelloWorldText").unwrap();
-        assert_eq!(snake, "hello_world_text");
+        assert_eq!(manager.transform_text("to_uppercase", "hello").unwrap(), "HELLO");
+        assert_eq!(manager.transform_text("to_lowercase", "HELLO").unwrap(), "hello");
+        assert_eq!(manager.transform_text("to_camel_case", "hello_world_text").unwrap(), "helloWorldText");
+        assert_eq!(manager.transform_text("to_snake_case", "HelloWorldText").unwrap(), "hello_world_text");
     }
 
     #[test]
-    #[cfg(feature = "plugins-lua")]
+    fn test_legacy_wasm_registry_entries_are_filtered_and_wasm_install_rejected() {
+        // 1. External registry JSON containing legacy "type": "wasm" must parse without error
+        //    and be filtered out by filter_supported_registry_plugins().
+        let legacy_index_json = r#"{
+            "version": 1,
+            "plugins": [
+                {
+                    "id": "git-easy",
+                    "name": "Git Easy",
+                    "version": "1.0.0",
+                    "type": "lua"
+                },
+                {
+                    "id": "legacy-wasm-plugin",
+                    "name": "Legacy WASM",
+                    "version": "0.1.9",
+                    "type": "wasm"
+                },
+                {
+                    "id": "nord-theme",
+                    "name": "Nord",
+                    "version": "1.0.0",
+                    "type": "theme"
+                }
+            ]
+        }"#;
+
+        let index: PluginRegistryIndex = serde_json::from_str(legacy_index_json)
+            .expect("Registry JSON with legacy wasm entry must deserialize cleanly");
+        assert_eq!(index.plugins.len(), 3);
+        assert_eq!(index.plugins[1].plugin_type, PluginType::Unsupported);
+
+        let supported = PluginManager::filter_supported_registry_plugins(index.plugins);
+        assert_eq!(supported.len(), 2);
+        assert!(supported.iter().all(|p| p.id != "legacy-wasm-plugin"));
+
+        // 2. Legacy plugin directory containing only plugin.wasm is safely ignored on load
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_legacy_wasm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let legacy_wasm_file = temp_dir.join("plugin.wasm");
+        fs::write(&legacy_wasm_file, b"\0asm\x01\x00\x00\x00").unwrap();
+        fs::write(
+            temp_dir.join("plugin.toml"),
+            "id = \"legacy\"\nname = \"Legacy\"\nversion = \"0.1.0\"\ntype = \"wasm\"\n",
+        )
+        .unwrap();
+
+        let mut manager = PluginManager::empty();
+        assert!(manager.load_plugin_dir(&temp_dir).is_ok());
+        assert!(manager.is_empty());
+
+        // 3. Attempting to install a standalone .wasm file returns a clear error
+        let install_err = PluginManager::install_plugin_from_path(&legacy_wasm_file);
+        assert!(install_err.is_err(), "Installing a .wasm file must be rejected");
+        assert!(
+            install_err.unwrap_err().to_string().contains("no longer supported"),
+            "Error message must explain that .wasm plugins are no longer supported"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        // 4. Structural guard: workspace and zee-core Cargo.toml must not reintroduce wasmtime/wasmi
+        let workspace_toml = include_str!("../../../Cargo.toml");
+        let core_toml = include_str!("../Cargo.toml");
+        assert!(
+            !workspace_toml.contains("wasmtime") && !workspace_toml.contains("wasmi"),
+            "Workspace Cargo.toml must not depend on wasmtime/wasmi"
+        );
+        assert!(
+            !core_toml.contains("dep:wasmtime") && !core_toml.contains("dep:wasmi"),
+            "zee-core Cargo.toml must not depend on wasmtime/wasmi"
+        );
+    }
+
+    #[test]
     fn test_load_and_run_lua_plugin() {
         let manifest = PluginManifest {
             id: "test-lua".to_string(),
@@ -1607,7 +1337,6 @@ commands = ["outline.refresh"]
     }
 
     #[test]
-    #[cfg(feature = "plugins-lua")]
     fn test_lua_plugin_directory_workflow() {
         let _lock = crate::config::TEST_MUTEX.lock().unwrap();
         let temp_dir = std::env::temp_dir().join(format!("zee_test_lua_dir_{}", std::process::id()));
@@ -1872,7 +1601,6 @@ new = "Nova"
     }
 
     #[test]
-    #[cfg(feature = "plugins-lua")]
     fn test_git_easy_plugin_real_load() {
         let mut pm = PluginManager::new();
         let plugin_dir = PathBuf::from("/Users/hiroshi/dev/zee-plugins/plugins/git-easy");

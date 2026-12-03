@@ -1125,11 +1125,11 @@ impl Dialog for PluginManagerDialog {
                     }
 
                     let type_str = match item.plugin_type {
-                        zee_core::plugin::PluginType::Wasm => "WASM",
                         zee_core::plugin::PluginType::Lua => "Lua",
                         zee_core::plugin::PluginType::Theme => "Theme",
                         zee_core::plugin::PluginType::Syntax => "Syntax",
                         zee_core::plugin::PluginType::Locale => "Locale",
+                        zee_core::plugin::PluginType::Unsupported => "Unsupported",
                     };
                     let exp_str = if item.is_experimental() { " [Exp]" } else { "" };
                     let name_str = format!("{}{exp_str} [{}] v{}", item.name, type_str, item.version);
@@ -1194,11 +1194,11 @@ impl Dialog for PluginManagerDialog {
                     }
 
                     let type_str = match item.plugin_type {
-                        zee_core::plugin::PluginType::Wasm => "WASM",
                         zee_core::plugin::PluginType::Lua => "Lua",
                         zee_core::plugin::PluginType::Theme => "Theme",
                         zee_core::plugin::PluginType::Syntax => "Syntax",
                         zee_core::plugin::PluginType::Locale => "Locale",
+                        zee_core::plugin::PluginType::Unsupported => "Unsupported",
                     };
                     let exp_str = if item.is_experimental() { " [Exp]" } else { "" };
                     let name_str = if has_update {

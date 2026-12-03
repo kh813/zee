@@ -7,8 +7,6 @@ pub mod theme;
 pub mod file_tree;
 pub mod outline;
 pub mod plugin;
-#[cfg(feature = "plugins-wasm")]
-pub mod component_plugin;
 pub mod selfupdate;
 pub mod session;
 pub mod cli;
@@ -19,19 +17,6 @@ pub mod single_instance;
 pub mod fuzzy;
 pub mod git;
 pub mod window_state;
-
-/// True when WebAssembly plugin engines (`wasmtime` + `wasmi`) are compiled into this binary.
-pub const HAS_WASM_PLUGINS: bool = cfg!(feature = "plugins-wasm");
-/// True when the embedded Lua 5.4 plugin runtime (`mlua`) is compiled into this binary.
-pub const HAS_LUA_PLUGINS: bool = cfg!(feature = "plugins-lua");
-/// True when HTTP/TLS networking (`ureq`: Google Drive, plugin registry, self-update) is compiled in.
-pub const HAS_NETWORK: bool = cfg!(feature = "network");
-
-/// Returns `true` when compiled in lightweight (`zee-lite`) mode without Wasm/Lua runtimes
-/// or online networking dependencies.
-pub const fn is_lite_build() -> bool {
-    !HAS_WASM_PLUGINS && !HAS_LUA_PLUGINS && !HAS_NETWORK
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {

@@ -3518,7 +3518,7 @@ impl Dialog {
                                                     let cx = cx.clone();
                                                     async move {
                                                         let file = rfd::AsyncFileDialog::new()
-                                                            .add_filter("Plugins (*.wasm, *.lua, *.zip)", &["wasm", "lua", "zip"])
+                                                            .add_filter("Plugins (*.lua, *.toml, *.zip)", &["lua", "toml", "zip"])
                                                             .pick_file()
                                                             .await;
 
@@ -3638,10 +3638,10 @@ impl Dialog {
                                                 let has_outline = manifest.capabilities.outline_provider;
                                                 let type_label = match manifest.plugin_type {
                                                     zee_core::plugin::PluginType::Lua => "Lua",
-                                                    zee_core::plugin::PluginType::Wasm => "WASM",
                                                     zee_core::plugin::PluginType::Theme => "Theme",
                                                     zee_core::plugin::PluginType::Syntax => "Syntax",
                                                     zee_core::plugin::PluginType::Locale => "Locale",
+                                                    zee_core::plugin::PluginType::Unsupported => "Unsupported",
                                                 };
                                                 let u_label = uninstall_label.clone();
                                                 
@@ -4125,10 +4125,10 @@ impl Dialog {
                                                     let is_installed = installed_ids.contains(&p_id);
                                                     let type_label = match reg_p.plugin_type {
                                                         zee_core::plugin::PluginType::Lua => "Lua",
-                                                        zee_core::plugin::PluginType::Wasm => "WASM",
                                                         zee_core::plugin::PluginType::Theme => "Theme",
                                                         zee_core::plugin::PluginType::Syntax => "Syntax",
                                                         zee_core::plugin::PluginType::Locale => "Locale",
+                                                        zee_core::plugin::PluginType::Unsupported => "Unsupported",
                                                     };
                                                     let inst_label = install_online_label.clone();
                                                     

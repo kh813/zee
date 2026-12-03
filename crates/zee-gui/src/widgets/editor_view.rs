@@ -432,9 +432,6 @@ impl EditorView {
                     match subcmd.as_str() {
                         "list" => {
                             let mut names = Vec::new();
-                            for p in &w.plugin_manager.plugins {
-                                names.push(format!("{} (wasm)", p.manifest.name));
-                            }
                             for p in &w.plugin_manager.lua_plugins {
                                 names.push(format!("{} (lua)", p.manifest.name));
                             }

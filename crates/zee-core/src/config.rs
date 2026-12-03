@@ -563,7 +563,7 @@ mod tests {
         fs::create_dir_all(src_config_dir.join("plugins")).unwrap();
         fs::write(src_config_dir.join("config.toml"), "theme = \"nord\"\n").unwrap();
         fs::write(src_config_dir.join("themes").join("my_theme.toml"), "# theme\n").unwrap();
-        fs::write(src_config_dir.join("plugins").join("my_plugin.wasm"), b"\0asm").unwrap();
+        fs::write(src_config_dir.join("plugins").join("my_plugin.lua"), b"return {}").unwrap();
 
         // Export with plugins
         let export_rep = export_backup_from_dir(&src_config_dir, &zip_file, true).unwrap();
@@ -583,7 +583,7 @@ mod tests {
         assert!(dst_config_dir.join("config.toml").exists());
         assert_eq!(fs::read_to_string(dst_config_dir.join("config.toml")).unwrap(), "theme = \"nord\"\n");
         assert!(dst_config_dir.join("themes").join("my_theme.toml").exists());
-        assert!(dst_config_dir.join("plugins").join("my_plugin.wasm").exists());
+        assert!(dst_config_dir.join("plugins").join("my_plugin.lua").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

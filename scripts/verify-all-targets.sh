@@ -42,9 +42,7 @@ echo "Running workspace unit & regression tests..."
 cargo test --workspace --quiet
 echo "Checking GUI release build..."
 cargo check --release -p zee-gui --bin zeeg --quiet
-echo "Verifying zee-lite (--no-default-features) build & tests..."
-cargo test -p zee-core -p zee-tui --no-default-features --lib --bins --quiet
-echo -e "${GREEN}✓ macOS (GUI arm64 + zee-lite) passed!${NC}\n"
+echo -e "${GREEN}✓ macOS (GUI arm64) passed!${NC}\n"
 
 # ------------------------------------------------------------------------------
 # 2. Windows: GUI (x64) & Cross-Platform Non-macOS Test Code Check
@@ -68,7 +66,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         -w /workspace \
         -e CARGO_TARGET_DIR=/workspace/target_docker \
         rust:slim \
-        sh -c 'RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1) cargo test -p zee-core --lib --quiet && RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1) cargo test -p zee-tui --lib --quiet && RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1) cargo test -p zee-core -p zee-tui --no-default-features --lib --bins --quiet'
+        sh -c 'RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1) cargo test -p zee-core --lib --quiet && RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1) cargo test -p zee-tui --lib --quiet'
     echo -e "${GREEN}✓ Linux container tests passed!${NC}\n"
 else
     echo -e "${YELLOW}⚠ Docker is not running. Skipped Linux x64 container tests.${NC}"

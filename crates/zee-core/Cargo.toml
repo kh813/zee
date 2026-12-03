@@ -1,21 +1,11 @@
 [package]
 name = "zee-core"
-version = "0.3.19"
+version = "0.4.0"
 edition = "2021"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-
-[features]
-# Default full feature set used by GUI (`zee-gui`) and standard CLI (`zee`).
-default = ["plugins-wasm", "plugins-lua", "network"]
-# WebAssembly plugin runtimes (`wasmtime` Component Model + `wasmi`; ~14-18 MB in release).
-plugins-wasm = ["dep:wasmtime", "dep:wasmi"]
-# Embedded Lua 5.4 plugin runtime (`mlua`; ~0.5-1 MB in release).
-plugins-lua = ["dep:mlua"]
-# Online HTTP/TLS networking (`ureq`: Google Drive, online plugin registry, GitHub self-update; ~2-3 MB).
-network = ["dep:ureq"]
 
 [dependencies]
 anyhow        = { workspace = true }
@@ -30,18 +20,13 @@ encoding_rs   = { workspace = true }
 ropey         = { workspace = true }
 rayon         = { workspace = true }
 serde_json    = { workspace = true }
-wasmi         = { workspace = true, optional = true }
-wasmtime      = { workspace = true, optional = true }
-ureq          = { version = "2.10", features = ["json"], optional = true }
+ureq          = { version = "2.10", features = ["json"] }
 flate2        = "1.0"
 walkdir       = { workspace = true }
 tar           = "0.4"
 zip           = { version = "2.2", default-features = false, features = ["deflate"] }
-mlua          = { version = "0.9", features = ["lua54", "vendored"], optional = true }
+mlua          = { version = "0.9", features = ["lua54", "vendored"] }
 chrono        = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc          = "0.2"
-
-[dev-dependencies]
-wat = "1.261"

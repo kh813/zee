@@ -111,8 +111,6 @@ pub fn flatten_outline(nodes: &[OutlineNode], depth: usize, out: &mut Vec<FlatOu
     }
 }
 
-/// Extracts outline for a given language / extension, utilizing installed WASM plugins
-/// first, with built-in fallbacks.
 /// Builds a hierarchical OutlineNode tree from a flat list of (level, title, line) items.
 pub fn build_tree_from_levels(items: Vec<(usize, String, usize)>) -> Vec<OutlineNode> {
     let mut root_nodes: Vec<OutlineNode> = Vec::new();
@@ -454,7 +452,7 @@ pub fn parse_yaml_outline(content: &str) -> Vec<OutlineNode> {
     build_tree_from_levels(items)
 }
 
-/// Extracts outline for a given language / extension, utilizing installed WASM plugins
+/// Extracts outline for a given language / extension, utilizing installed Lua plugins
 /// first, with built-in fallbacks for Markdown, Rust, Python, Go, JSON, HTML, CSS, Shell, and YAML.
 pub fn extract_outline(
     plugin_manager: Option<&mut crate::plugin::PluginManager>,

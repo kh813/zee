@@ -87,9 +87,9 @@ pub struct OutlineNode {
 
 ---
 
-## 6. WASM プラグインおよび LSP との連携
+## 6. Lua プラグインおよび LSP との連携
 
-1. **WASM プラグイン (`zee:plugin/outline`)**:
-   - プラグインが独自言語や DSL のアウトラインを提供する場合、組み込み Tree-sitter よりプラグインの `get-outline` を優先可能。
+1. **Lua プラグイン (`parse_outline`)**:
+   - プラグインが独自言語や DSL のアウトラインを提供する場合、組み込みアウトライン解析よりプラグインの `parse_outline` を優先可能。
 2. **LSP (Language Server Protocol) との将来統合**:
    - ユーザーが LSP を有効化している場合、`textDocument/documentSymbol` の結果で Tree-sitter のアウトラインを高精度に補正可能（型推論に基づく階層化など）。

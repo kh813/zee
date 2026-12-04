@@ -1,4 +1,7 @@
-# Zee 次世代 WASM プラグインシステム 設計書 & 進捗記録
+# Zee 次世代 WASM プラグインシステム 設計書 & 進捗記録（v0.4.0 で廃止 / Archived）
+
+> [!NOTE]
+> **アーカイブ注記**: WebAssembly (`wasmtime` / `wasmi`) プラグイン実行系は、バイナリサイズ大幅削減および保守性向上のため **v0.4.0 で廃止され、Lua 5.4 に統一**されました。本ドキュメントは過去の設計・実装履歴として残しています。現行のプラグイン開発仕様は [docs/plugin_development_guide.md](plugin_development_guide.md) を参照してください。
 
 本ドキュメントは、Zee エディタにおける WebAssembly プラグインシステムを **Wasmtime Component Model / WIT (WebAssembly Interface Types)** ベースへ刷新するための詳細設計書および進捗記録です。
 

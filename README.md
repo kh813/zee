@@ -73,11 +73,14 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
 - **Mouse Rectangular / Column Selection / 矩形選択 & 列編集**:
   - Hold `Alt` (`Option` on macOS) + drag to select rectangular code blocks for simultaneous column editing.
   - *Alt/Optionキーを押しながらドラッグで矩形選択・一括編集が可能。*
+- **Safe Binary File Guard / バイナリファイル保護**:
+  - Automatically refuses to open binary files (`.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, images, archives, PDFs, Office binaries, and extensionless ELF/Mach-O executables) and displays an alert instead of garbled bytes, while preserving UTF-16 text files.
+  - *`.exe`・`.dll`・`.so`・`.dylib` などの既知バイナリや拡張子なしの実行ファイル（ELF/Mach-O等）は読み込まずにアラートを表示します（UTF-16 テキストは正常に開けます）。*
 - **Direct CLI Line Jumps / コマンドラインからの行指定起動**:
   - Open files directly at specific line numbers: `zee file.rs:42` or `zee +42 file.rs`.
   - *ファイル名に行番号を添えて即座に対象行を開く。*
 - **Extensible Plugins & Built-in Syntax Highlighting (34 Languages) / プラグイン・内蔵シンタックスハイライト（34言語対応）**:
-  - Built-in syntax highlighting for **34 languages**: Batch (`.bat`/`.cmd`), C, C++, C#, CSS/SCSS/Less, Diff/Patch, Dockerfile, Elixir, Go, HTML, INI/Config (`.ini`/`.cfg`/`.conf`/`.env`), Java, JavaScript, JSON, LaTeX, Log (`.log`), Lua, Makefile, Markdown, Perl, PHP, Plain Text, PostScript, PowerShell, Python, Ruby, Rust, Shell, SQL, Swift, TOML, TypeScript, XML, YAML. (See [MANUAL.md](MANUAL.md#built-in-syntax-highlighting--内蔵シンタックスハイライト対応言語一覧) for full extension list.)
+  - Built-in syntax highlighting for **34 languages**: Batch (`.bat`/`.cmd`), C, C++, C#, CSS/SCSS/Less, Diff/Patch, Dockerfile, Elixir, Go, HTML, INI/Config (`.ini`/`.cfg`/`.conf`/`.env`), Java, JavaScript, JSON, LaTeX, Log (`.log` — timestamps including `YYYYMMDD` & severity levels `ERROR`/`WARN`/`INFO`/`DEBUG`), Lua, Makefile, Markdown, Perl, PHP, Plain Text, PostScript, PowerShell, Python, Ruby, Rust, Shell, SQL, Swift, TOML, TypeScript, XML, YAML. (See [MANUAL.md](MANUAL.md#built-in-syntax-highlighting--内蔵シンタックスハイライト対応言語一覧) for full extension list.)
   - Embedded Lua 5.4 runtime for custom text transformers and outlines with an in-app Plugin Manager.
   - Fully customizable color schemes (themes), syntax highlighting (regex-based), and translations (locales) via simple TOML files.
   - Built-in syntax highlighting (e.g. Python, Rust) can be automatically overridden simply by dropping a custom `python.toml` into `~/.config/zee/syntax/`.

@@ -101,6 +101,10 @@ zee-cli myfile.txt
   Built-in templates include Rust (bin/lib), Python, Go, HTML5, Markdown, and Shell.  
   Custom templates can be placed in `~/.config/zee/templates/`.  
   *標準テンプレート（Rust, Python, Go, HTML5, Markdown, Shell）から雛形ファイルを即座に作成できます。*
+- **Binary File Guard / バイナリファイル保護**:
+  Because Zee is a text editor, attempting to open binary files—whether via `File > Open`, drag-and-drop, Sidebar, Fuzzy Finder, CLI arguments, or Vi `:e`—is blocked and displays an alert dialog instead of loading garbled bytes.  
+  Known binary extensions (`.exe`, `.dll`, `.so`, `.so.*`, `.dylib`, `.wasm`, images, audio/video, archives, PDF/Office binaries, databases, fonts, `.DS_Store`) are rejected immediately before reading from disk, and extensionless binaries (ELF, Mach-O, NUL-byte files) are detected by inspecting the leading 8 KiB. UTF-16 LE/BE BOM text files remain supported.  
+  *`.exe`・`.dll`・`.so`・`.dylib`・画像・アーカイブ・PDF 等のバイナリ拡張子はディスク読み込み前に即拒否し、拡張子なしの実行ファイル（ELF / Mach-O や NUL バイトを含むファイル）も先頭 8 KiB のヘッダ判定でブロックしてアラートを表示します（UTF-16 BOM 付きテキストファイルはそのまま開けます）。*
 
 ### Sidebar: File Tree & Multi-Language Outline / サイドバー
 
@@ -313,6 +317,13 @@ Zee includes built-in syntax highlighting for **34 languages / file formats** ou
 | **TypeScript** | `.ts`, `.tsx`, `.mts`, `.cts` | `//`, `/* ... */` |
 | **XML** | `.xml`, `.svg`, `.plist`, `.xhtml`, `.xsd`, `.xsl`, `.csproj` | `<!-- ... -->` |
 | **YAML** | `.yaml`, `.yml` | `#` |
+
+- **Manual Switching (`View > Syntax`) / 手動でのシンタックス切替**:
+  You can switch the active tab's syntax highlighting at any time from `View > Syntax` (`Plain Text` is pinned at the top, followed by all 34 built-in and custom user-installed syntaxes in alphabetical order). Explicitly selecting `Plain Text` is preserved across saves.  
+  *`表示 > シンタックス`（`View > Syntax`）メニューから、全 34 言語およびユーザー追加シンタックスへいつでも手動切替できます（`Plain Text` を明示選択した場合は保存時も上書きされません）。*
+- **Log Highlighting (`Log` / `.log`) / ログファイルのハイライト**:
+  Highlights diverse timestamp formats (ISO 8601 / RFC 3339, slash dates, compact `YYYYMMDD` / `YYYYMMDD HH:MM:SS`, Apache/Nginx CLF, Syslog, standalone times), case-insensitive severity levels (`FATAL`/`CRITICAL`/`ERROR` in red, `WARN`/`WARNING` in amber, `INFO`/`NOTICE`/`OK` in blue/teal, `DEBUG`/`TRACE` in muted gray), exception names, URLs, IPv4:port, UUIDs, HTTP methods, and durations—both in plain-text logs and JSON-formatted log lines.  
+  *ISO 8601・スラッシュ表記・`YYYYMMDD` 形式・Syslog などの各種日時と、`ERROR`/`WARN`/`INFO`/`DEBUG` などの深刻度、例外名・URL・IPv4・UUID・HTTP メソッド・経過時間（`ms` 等）をプレーンログ・JSON ログの両方で色分け表示します。*
 
 ---
 

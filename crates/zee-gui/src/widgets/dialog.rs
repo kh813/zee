@@ -49,6 +49,8 @@ pub enum SettingsDropdown {
     Theme,
     Font,
     Language,
+    StartupWindow,
+    StartupFolder,
 }
 
 pub struct Dialog {
@@ -320,16 +322,17 @@ impl Dialog {
                     match res {
                         Ok(()) => {
                             this.update_status = Some(UpdateStatus::Success);
+                            crate::app::set_pending_restart(crate::app::PendingRestartKind::AfterUpdate, cx);
                             cx.notify();
                             cx.spawn(|_, cx: &mut AsyncApp| {
                                 let cx = cx.clone();
                                 async move {
                                     smol::Timer::after(std::time::Duration::from_millis(500)).await;
+                                    // Dispatch graceful Quit ONLY — never call std::process::exit(0)
+                                    // so Unsaved Changes / Save As dialogs can finish before exit.
                                     cx.update(|cx| {
                                         cx.dispatch_action(&Quit {});
                                     });
-                                    smol::Timer::after(std::time::Duration::from_millis(500)).await;
-                                    std::process::exit(0);
                                 }
                             }).detach();
                         }
@@ -436,10 +439,10 @@ impl Dialog {
         let session = crate::app::capture_all_windows_session(current_ws_ref, cx);
         let _ = session.save();
 
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("zee"));
-        let _ = zee_core::selfupdate::relaunch_gui(&exe);
+        // Mark plugin restart as pending and trigger graceful Quit so any Unsaved Changes
+        // dialogs complete before relaunch_gui is spawned and the process exits.
+        crate::app::set_pending_restart(crate::app::PendingRestartKind::PluginRelaunch, cx);
         cx.dispatch_action(&crate::app::Quit {});
-        std::process::exit(0);
     }
 
     fn render_plugin_scrollbar(
@@ -2015,6 +2018,8 @@ impl Dialog {
                 let is_theme_open = self.settings_dropdown == Some(SettingsDropdown::Theme);
                 let is_font_open = self.settings_dropdown == Some(SettingsDropdown::Font);
                 let is_language_open = self.settings_dropdown == Some(SettingsDropdown::Language);
+                let is_startup_window_open = self.settings_dropdown == Some(SettingsDropdown::StartupWindow);
+                let is_startup_folder_open = self.settings_dropdown == Some(SettingsDropdown::StartupFolder);
 
                 let current_lang_id = if workspace.config.language.is_empty() {
                     "auto"
@@ -2068,6 +2073,26 @@ impl Dialog {
                 let trim_trailing_whitespace = workspace.config.trim_trailing_whitespace;
                 let ensure_final_newline = workspace.config.ensure_final_newline;
                 let sidebar_position = workspace.config.sidebar_position.clone();
+                let startup_window = zee_core::config::normalize_startup_window(&workspace.config.startup_window);
+                let startup_folder = zee_core::config::normalize_startup_folder(&workspace.config.startup_folder);
+                let current_startup_window_label = if startup_window == "new" {
+                    self.i18n.get("dialog.settings.startup_window_new").to_string()
+                } else {
+                    self.i18n.get("dialog.settings.startup_window_previous").to_string()
+                };
+                let current_startup_folder_label = if startup_folder == "home" {
+                    self.i18n.get("dialog.settings.startup_folder_home").to_string()
+                } else {
+                    self.i18n.get("dialog.settings.startup_folder_previous").to_string()
+                };
+                let startup_window_options: Vec<(&'static str, String)> = vec![
+                    ("new", self.i18n.get("dialog.settings.startup_window_new").to_string()),
+                    ("previous", self.i18n.get("dialog.settings.startup_window_previous").to_string()),
+                ];
+                let startup_folder_options: Vec<(&'static str, String)> = vec![
+                    ("previous", self.i18n.get("dialog.settings.startup_folder_previous").to_string()),
+                    ("home", self.i18n.get("dialog.settings.startup_folder_home").to_string()),
+                ];
                 let include_prerelease = workspace.config.include_prerelease;
 
                 let chip_bg = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.08);
@@ -2106,413 +2131,455 @@ impl Dialog {
                                     .child("✕")
                             )
                     )
-                    // Theme dropdown section
+                    // Theme, Language, and Font Family grouped in a single 3-column row
+                    // matching the 3-column Steppers row directly below to save vertical space.
                     .child(
                         div()
-                            .relative()
-                            
+                            .id("settings-top-dropdowns-row")
                             .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(with_alpha(fg, 0.75))
-                                    .child(self.i18n.get("dialog.settings.theme").to_string())
-                            )
-                            // Anchor container for trigger and floating popup
+                            .gap_3()
+                            // Theme dropdown column
                             .child(
                                 div()
                                     .relative()
-                                    .w_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
                                     .child(
-                                        // Dropdown trigger button
                                         div()
-                                            .h(px(32.0))
-                                            .w_full()
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if is_theme_open { accent } else { chip_border })
-                                            .bg(input_bg)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.9))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Theme) {
-                                                    None
-                                                } else {
-                                                    Some(SettingsDropdown::Theme)
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(current_theme_name.clone())
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(with_alpha(fg, 0.6))
-                                                    .child(if is_theme_open { "▲" } else { "▼" })
-                                            )
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(with_alpha(fg, 0.75))
+                                            .child(self.i18n.get("dialog.settings.theme").to_string())
                                     )
-                                    // Floating dropdown popup
-                                    .children(if is_theme_open {
-                                        Some(
-                                            deferred(
+                                    // Anchor container for trigger and floating popup
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                // Dropdown trigger button
                                                 div()
-                                                    .id("settings-theme-dropdown-list")
-                                                    .occlude()
-                                                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                                                    .absolute()
-                                                    .top(px(36.0))
-                                                    .left_0()
-                                                    .right_0()
+                                                    .h(px(32.0))
                                                     .w_full()
-                                                    .max_h(px(200.0))
-                                                    .overflow_y_scroll()
+                                                    .px_2p5()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1p5()
                                                     .rounded_md()
                                                     .border_1()
-                                                    .border_color(accent)
-                                                    .bg(dropdown_bg)
-                                                    .shadow_2xl()
-                                                    .p_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .children(themes.into_iter().map(|t| {
-                                                        let display_label = if zee_core::theme::is_default_theme(&t.meta.name) {
-                                                            "OS Default".to_string()
+                                                    .border_color(if is_theme_open { accent } else { chip_border })
+                                                    .bg(input_bg)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Theme) {
+                                                            None
                                                         } else {
-                                                            t.meta.name.clone()
+                                                            Some(SettingsDropdown::Theme)
                                                         };
-                                                        let is_active = zee_core::theme::is_same_theme(&display_label, &current_theme_name);
-                                                        let t_name = display_label;
-                                                        let is_default_choice = zee_core::theme::is_default_theme(&t_name);
-                                                        let t_slug = if is_default_choice {
-                                                            "os-default".to_string()
-                                                        } else {
-                                                            t_name.to_lowercase().replace(' ', "-")
-                                                        };
-                                                        
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
                                                         div()
-                                                            .h(px(28.0))
-                                                            .px_2p5()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(current_theme_name.clone())
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.0))
+                                                            .text_color(with_alpha(fg, 0.6))
+                                                            .child(if is_theme_open { "▲" } else { "▼" })
+                                                    )
+                                            )
+                                            // Floating dropdown popup
+                                            .children(if is_theme_open {
+                                                Some(
+                                                    deferred(
+                                                        div()
+                                                            .id("settings-theme-dropdown-list")
+                                                            .occlude()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                            .absolute()
+                                                            .top(px(36.0))
+                                                            .left_0()
+                                                            .right_0()
+                                                            .w_full()
+                                                            .max_h(px(200.0))
+                                                            .overflow_y_scroll()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(accent)
+                                                            .bg(dropdown_bg)
+                                                            .shadow_2xl()
+                                                            .p_1()
                                                             .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .rounded_sm()
-                                                            .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(with_alpha(fg, 0.12)))
-                                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                let theme_to_apply = if is_default_choice {
-                                                                    crate::app::resolve_theme(
-                                                                        &zee_core::config::Config { theme: "os-default".to_string(), ..Default::default() },
-                                                                        window.appearance(),
-                                                                    )
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .children(themes.into_iter().map(|t| {
+                                                                let display_label = if zee_core::theme::is_default_theme(&t.meta.name) {
+                                                                    "OS Default".to_string()
                                                                 } else {
-                                                                    zee_core::theme::Theme::find_by_name(&t_slug).unwrap_or_default()
+                                                                    t.meta.name.clone()
                                                                 };
-                                                                this.workspace.update(cx, |w, cx| {
-                                                                    w.theme = theme_to_apply;
-                                                                    w.config.theme = t_slug.clone();
-                                                                    let _ = zee_core::config::Config::write_key("theme", &t_slug);
-                                                                    cx.notify();
-                                                                });
-                                                                this.settings_dropdown = None;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                                    .child(t_name)
-                                                                )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(accent)
-                                                                    .child(if is_active { "✓" } else { "" })
-                                                            )
-                                                    }))
-                                            ).priority(100)
-                                        )
-                                    } else {
-                                        None
-                                    })
-                            )
-                    )
-                    // Language dropdown section
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(with_alpha(fg, 0.75))
-                                    .child(self.i18n.get("dialog.settings.language").to_string())
-                            )
-                            // Anchor container for trigger and floating popup
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .child(
-                                        // Dropdown trigger button
-                                        div()
-                                            .h(px(32.0))
-                                            .w_full()
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if is_language_open { accent } else { chip_border })
-                                            .bg(input_bg)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.9))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Language) {
-                                                    None
-                                                } else {
-                                                    Some(SettingsDropdown::Language)
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(current_lang_name.clone())
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(with_alpha(fg, 0.6))
-                                                    .child(if is_language_open { "▲" } else { "▼" })
-                                            )
-                                    )
-                                    // Floating dropdown popup
-                                    .children(if is_language_open {
-                                        Some(
-                                            deferred(
-                                                div()
-                                                    .id("settings-language-dropdown-list")
-                                                    .occlude()
-                                                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                                                    .absolute()
-                                                    .top(px(36.0))
-                                                    .left_0()
-                                                    .right_0()
-                                                    .w_full()
-                                                    .max_h(px(200.0))
-                                                    .overflow_y_scroll()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(accent)
-                                                    .bg(dropdown_bg)
-                                                    .shadow_2xl()
-                                                    .p_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .children(zee_core::i18n::I18n::all_available_languages().into_iter().map(|lang| {
-                                                        let is_active = if lang.id == "auto" {
-                                                            current_lang_id == "auto"
-                                                        } else {
-                                                            current_lang_id == lang.id
-                                                        };
-                                                        let label = if lang.id == "auto" {
-                                                            self.i18n.get("dialog.settings.language_auto").to_string()
-                                                        } else {
-                                                            lang.name
-                                                        };
-                                                        let l_id = lang.id;
+                                                                let is_active = zee_core::theme::is_same_theme(&display_label, &current_theme_name);
+                                                                let t_name = display_label;
+                                                                let is_default_choice = zee_core::theme::is_default_theme(&t_name);
+                                                                let t_slug = if is_default_choice {
+                                                                    "os-default".to_string()
+                                                                } else {
+                                                                    t_name.to_lowercase().replace(' ', "-")
+                                                                };
 
-                                                        div()
-                                                            .h(px(28.0))
-                                                            .px_2p5()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .rounded_sm()
-                                                            .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(with_alpha(fg, 0.12)))
-                                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                let l_id_clone = l_id.clone();
-                                                                this.workspace.update(cx, |w, cx| {
-                                                                    w.config.language = l_id_clone.clone();
-                                                                    let _ = zee_core::config::Config::write_key("language", &l_id_clone);
-                                                                    cx.notify();
-                                                                });
-                                                                this.i18n = zee_core::i18n::I18n::load(&l_id);
-                                                                this.settings_dropdown = None;
-                                                                cx.notify();
+                                                                div()
+                                                                    .h(px(28.0))
+                                                                    .px_2p5()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_1p5()
+                                                                    .rounded_sm()
+                                                                    .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let theme_to_apply = if is_default_choice {
+                                                                            crate::app::resolve_theme(
+                                                                                &zee_core::config::Config { theme: "os-default".to_string(), ..Default::default() },
+                                                                                window.appearance(),
+                                                                            )
+                                                                        } else {
+                                                                            zee_core::theme::Theme::find_by_name(&t_slug).unwrap_or_default()
+                                                                        };
+                                                                        this.workspace.update(cx, |w, cx| {
+                                                                            w.theme = theme_to_apply;
+                                                                            w.config.theme = t_slug.clone();
+                                                                            let _ = zee_core::config::Config::write_key("theme", &t_slug);
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.settings_dropdown = None;
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .text_size(px(12.0))
+                                                                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                            .child(t_name)
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(accent)
+                                                                            .child(if is_active { "✓" } else { "" })
+                                                                    )
                                                             }))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                                    .child(label)
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(accent)
-                                                                    .child(if is_active { "✓" } else { "" })
-                                                            )
-                                                    }))
-                                            ).priority(100)
-                                        )
-                                    } else {
-                                        None
-                                    })
+                                                    ).priority(100)
+                                                )
+                                            } else {
+                                                None
+                                            })
+                                    )
                             )
-                    )
-                    // Font Family dropdown section
-                    .child(
-                        div()
-                            .relative()
-                            
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(with_alpha(fg, 0.75))
-                                    .child(self.i18n.get("dialog.settings.font_family").to_string())
-                            )
-                            // Anchor container for trigger and floating popup
+                            // Language dropdown column
                             .child(
                                 div()
                                     .relative()
-                                    .w_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
                                     .child(
-                                        // Dropdown trigger button
                                         div()
-                                            .h(px(32.0))
-                                            .w_full()
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if is_font_open { accent } else { chip_border })
-                                            .bg(input_bg)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.9))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Font) {
-                                                    None
-                                                } else {
-                                                    Some(SettingsDropdown::Font)
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(current_font_label)
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(with_alpha(fg, 0.6))
-                                                    .child(if is_font_open { "▲" } else { "▼" })
-                                            )
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(with_alpha(fg, 0.75))
+                                            .child(self.i18n.get("dialog.settings.language").to_string())
                                     )
-                                    // Floating dropdown popup
-                                    .children(if is_font_open {
-                                        Some(
-                                            deferred(
+                                    // Anchor container for trigger and floating popup
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                // Dropdown trigger button
                                                 div()
-                                                    .id("settings-font-dropdown-list")
-                                                    .occlude()
-                                                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                                                    .absolute()
-                                                    .top(px(36.0))
-                                                    .left_0()
-                                                    .right_0()
+                                                    .h(px(32.0))
                                                     .w_full()
-                                                    .max_h(px(200.0))
-                                                    .overflow_y_scroll()
+                                                    .px_2p5()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1p5()
                                                     .rounded_md()
                                                     .border_1()
-                                                    .border_color(accent)
-                                                    .bg(dropdown_bg)
-                                                    .shadow_2xl()
-                                                    .p_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .children(font_options.into_iter().map(|(font_opt, label)| {
-                                                        let is_active = match (&font_opt, &workspace.config.font_family) {
-                                                            (None, None) => true,
-                                                            (Some(a), Some(b)) => a == b,
-                                                            _ => false,
+                                                    .border_color(if is_language_open { accent } else { chip_border })
+                                                    .bg(input_bg)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Language) {
+                                                            None
+                                                        } else {
+                                                            Some(SettingsDropdown::Language)
                                                         };
-                                                        let font_val = font_opt.clone();
-                                                        
-                                                        div()
-                                                            .h(px(28.0))
-                                                            .px_2p5()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .rounded_sm()
-                                                            .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(with_alpha(fg, 0.12)))
-                                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.workspace.update(cx, |w, cx| {
-                                                                    w.config.font_family = font_val.clone();
-                                                                    let _ = zee_core::config::Config::write_key("font_family", font_val.as_deref().unwrap_or(""));
-                                                                    cx.notify();
-                                                                });
-                                                                this.settings_dropdown = None;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                                    .child(label)
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(accent)
-                                                                    .child(if is_active { "✓" } else { "" })
-                                                            )
+                                                        cx.notify();
                                                     }))
-                                            ).priority(100)
-                                        )
-                                    } else {
-                                        None
-                                    })
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(current_lang_name.clone())
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.0))
+                                                            .text_color(with_alpha(fg, 0.6))
+                                                            .child(if is_language_open { "▲" } else { "▼" })
+                                                    )
+                                            )
+                                            // Floating dropdown popup
+                                            .children(if is_language_open {
+                                                Some(
+                                                    deferred(
+                                                        div()
+                                                            .id("settings-language-dropdown-list")
+                                                            .occlude()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                            .absolute()
+                                                            .top(px(36.0))
+                                                            .left_0()
+                                                            .right_0()
+                                                            .w_full()
+                                                            .max_h(px(200.0))
+                                                            .overflow_y_scroll()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(accent)
+                                                            .bg(dropdown_bg)
+                                                            .shadow_2xl()
+                                                            .p_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .children(zee_core::i18n::I18n::all_available_languages().into_iter().map(|lang| {
+                                                                let is_active = if lang.id == "auto" {
+                                                                    current_lang_id == "auto"
+                                                                } else {
+                                                                    current_lang_id == lang.id
+                                                                };
+                                                                let label = if lang.id == "auto" {
+                                                                    self.i18n.get("dialog.settings.language_auto").to_string()
+                                                                } else {
+                                                                    lang.name
+                                                                };
+                                                                let l_id = lang.id;
+
+                                                                div()
+                                                                    .h(px(28.0))
+                                                                    .px_2p5()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_1p5()
+                                                                    .rounded_sm()
+                                                                    .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let l_id_clone = l_id.clone();
+                                                                        this.workspace.update(cx, |w, cx| {
+                                                                            w.config.language = l_id_clone.clone();
+                                                                            let _ = zee_core::config::Config::write_key("language", &l_id_clone);
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.i18n = zee_core::i18n::I18n::load(&l_id);
+                                                                        this.settings_dropdown = None;
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .text_size(px(12.0))
+                                                                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                            .child(label)
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(accent)
+                                                                            .child(if is_active { "✓" } else { "" })
+                                                                    )
+                                                            }))
+                                                    ).priority(100)
+                                                )
+                                            } else {
+                                                None
+                                            })
+                                    )
+                            )
+                            // Font Family dropdown column
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(with_alpha(fg, 0.75))
+                                            .child(self.i18n.get("dialog.settings.font_family").to_string())
+                                    )
+                                    // Anchor container for trigger and floating popup
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                // Dropdown trigger button
+                                                div()
+                                                    .h(px(32.0))
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1p5()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(if is_font_open { accent } else { chip_border })
+                                                    .bg(input_bg)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::Font) {
+                                                            None
+                                                        } else {
+                                                            Some(SettingsDropdown::Font)
+                                                        };
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(current_font_label)
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.0))
+                                                            .text_color(with_alpha(fg, 0.6))
+                                                            .child(if is_font_open { "▲" } else { "▼" })
+                                                    )
+                                            )
+                                            // Floating dropdown popup
+                                            .children(if is_font_open {
+                                                Some(
+                                                    deferred(
+                                                        div()
+                                                            .id("settings-font-dropdown-list")
+                                                            .occlude()
+                                                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                            .absolute()
+                                                            .top(px(36.0))
+                                                            .left_0()
+                                                            .right_0()
+                                                            .w_full()
+                                                            .max_h(px(200.0))
+                                                            .overflow_y_scroll()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(accent)
+                                                            .bg(dropdown_bg)
+                                                            .shadow_2xl()
+                                                            .p_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .children(font_options.into_iter().map(|(font_opt, label)| {
+                                                                let is_active = match (&font_opt, &workspace.config.font_family) {
+                                                                    (None, None) => true,
+                                                                    (Some(a), Some(b)) => a == b,
+                                                                    _ => false,
+                                                                };
+                                                                let font_val = font_opt.clone();
+
+                                                                div()
+                                                                    .h(px(28.0))
+                                                                    .px_2p5()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_1p5()
+                                                                    .rounded_sm()
+                                                                    .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0.,0.,0.,0.).into() })
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.workspace.update(cx, |w, cx| {
+                                                                            w.config.font_family = font_val.clone();
+                                                                            let _ = zee_core::config::Config::write_key("font_family", font_val.as_deref().unwrap_or(""));
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.settings_dropdown = None;
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .text_size(px(12.0))
+                                                                            .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                            .child(label)
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(accent)
+                                                                            .child(if is_active { "✓" } else { "" })
+                                                                    )
+                                                            }))
+                                                    ).priority(100)
+                                                )
+                                            } else {
+                                                None
+                                            })
+                                    )
                             )
                     )
                     // Steppers (Font Size, Line Height, UI Size)
@@ -2956,6 +3023,271 @@ impl Dialog {
                                      })
                              )
                      )
+                     // Startup Window & Startup Folder grouped in one compact 2-column dropdown row
+                     .child(
+                         div()
+                             .id("settings-startup-dropdowns-row")
+                             .flex()
+                             .gap_3()
+                             // Startup Window dropdown column
+                             .child(
+                                 div()
+                                     .relative()
+                                     .flex_1()
+                                     .min_w_0()
+                                     .flex()
+                                     .flex_col()
+                                     .gap_1()
+                                     .child(
+                                         div()
+                                             .text_size(px(11.5))
+                                             .font_weight(FontWeight::MEDIUM)
+                                             .text_color(with_alpha(fg, 0.75))
+                                             .child(self.i18n.get("dialog.settings.startup_window").to_string())
+                                     )
+                                     .child(
+                                         div()
+                                             .relative()
+                                             .w_full()
+                                             .child(
+                                                 div()
+                                                     .h(px(30.0))
+                                                     .w_full()
+                                                     .px_2p5()
+                                                     .flex()
+                                                     .items_center()
+                                                     .justify_between()
+                                                     .gap_1p5()
+                                                     .rounded_md()
+                                                     .border_1()
+                                                     .border_color(if is_startup_window_open { accent } else { chip_border })
+                                                     .bg(input_bg)
+                                                     .cursor_pointer()
+                                                     .hover(|s| s.opacity(0.9))
+                                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                         cx.stop_propagation();
+                                                         this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::StartupWindow) {
+                                                             None
+                                                         } else {
+                                                             Some(SettingsDropdown::StartupWindow)
+                                                         };
+                                                         cx.notify();
+                                                     }))
+                                                     .child(
+                                                         div()
+                                                             .min_w_0()
+                                                             .overflow_hidden()
+                                                             .whitespace_nowrap()
+                                                             .text_size(px(12.0))
+                                                             .font_weight(FontWeight::MEDIUM)
+                                                             .child(current_startup_window_label)
+                                                     )
+                                                     .child(
+                                                         div()
+                                                             .flex_shrink_0()
+                                                             .text_size(px(11.0))
+                                                             .text_color(with_alpha(fg, 0.6))
+                                                             .child(if is_startup_window_open { "▲" } else { "▼" })
+                                                     )
+                                             )
+                                             .children(if is_startup_window_open {
+                                                 Some(
+                                                     deferred(
+                                                         div()
+                                                             .id("settings-startup-window-dropdown-list")
+                                                             .occlude()
+                                                             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                             .absolute()
+                                                             .top(px(34.0))
+                                                             .left_0()
+                                                             .right_0()
+                                                             .w_full()
+                                                             .rounded_md()
+                                                             .border_1()
+                                                             .border_color(accent)
+                                                             .bg(dropdown_bg)
+                                                             .shadow_2xl()
+                                                             .p_1()
+                                                             .flex()
+                                                             .flex_col()
+                                                             .gap_0p5()
+                                                             .children(startup_window_options.into_iter().map(|(opt_val, label)| {
+                                                                 let is_active = startup_window == opt_val;
+                                                                 div()
+                                                                     .h(px(28.0))
+                                                                     .px_2p5()
+                                                                     .flex()
+                                                                     .items_center()
+                                                                     .justify_between()
+                                                                     .gap_1p5()
+                                                                     .rounded_sm()
+                                                                     .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0., 0., 0., 0.).into() })
+                                                                     .cursor_pointer()
+                                                                     .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                         cx.stop_propagation();
+                                                                         this.workspace.update(cx, |w, cx| {
+                                                                             w.config.startup_window = opt_val.to_string();
+                                                                             let _ = zee_core::config::Config::write_key("startup_window", opt_val);
+                                                                             cx.notify();
+                                                                         });
+                                                                         this.settings_dropdown = None;
+                                                                         cx.notify();
+                                                                     }))
+                                                                     .child(
+                                                                         div()
+                                                                             .min_w_0()
+                                                                             .overflow_hidden()
+                                                                             .whitespace_nowrap()
+                                                                             .text_size(px(12.0))
+                                                                             .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                             .child(label)
+                                                                     )
+                                                                     .child(
+                                                                         div()
+                                                                             .flex_shrink_0()
+                                                                             .text_size(px(11.0))
+                                                                             .text_color(accent)
+                                                                             .child(if is_active { "✓" } else { "" })
+                                                                     )
+                                                             }))
+                                                     ).priority(100)
+                                                 )
+                                             } else {
+                                                 None
+                                             })
+                                     )
+                             )
+                             // Startup Folder dropdown column
+                             .child(
+                                 div()
+                                     .relative()
+                                     .flex_1()
+                                     .min_w_0()
+                                     .flex()
+                                     .flex_col()
+                                     .gap_1()
+                                     .child(
+                                         div()
+                                             .text_size(px(11.5))
+                                             .font_weight(FontWeight::MEDIUM)
+                                             .text_color(with_alpha(fg, 0.75))
+                                             .child(self.i18n.get("dialog.settings.startup_folder").to_string())
+                                     )
+                                     .child(
+                                         div()
+                                             .relative()
+                                             .w_full()
+                                             .child(
+                                                 div()
+                                                     .h(px(30.0))
+                                                     .w_full()
+                                                     .px_2p5()
+                                                     .flex()
+                                                     .items_center()
+                                                     .justify_between()
+                                                     .gap_1p5()
+                                                     .rounded_md()
+                                                     .border_1()
+                                                     .border_color(if is_startup_folder_open { accent } else { chip_border })
+                                                     .bg(input_bg)
+                                                     .cursor_pointer()
+                                                     .hover(|s| s.opacity(0.9))
+                                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                         cx.stop_propagation();
+                                                         this.settings_dropdown = if this.settings_dropdown == Some(SettingsDropdown::StartupFolder) {
+                                                             None
+                                                         } else {
+                                                             Some(SettingsDropdown::StartupFolder)
+                                                         };
+                                                         cx.notify();
+                                                     }))
+                                                     .child(
+                                                         div()
+                                                             .min_w_0()
+                                                             .overflow_hidden()
+                                                             .whitespace_nowrap()
+                                                             .text_size(px(12.0))
+                                                             .font_weight(FontWeight::MEDIUM)
+                                                             .child(current_startup_folder_label)
+                                                     )
+                                                     .child(
+                                                         div()
+                                                             .flex_shrink_0()
+                                                             .text_size(px(11.0))
+                                                             .text_color(with_alpha(fg, 0.6))
+                                                             .child(if is_startup_folder_open { "▲" } else { "▼" })
+                                                     )
+                                             )
+                                             .children(if is_startup_folder_open {
+                                                 Some(
+                                                     deferred(
+                                                         div()
+                                                             .id("settings-startup-folder-dropdown-list")
+                                                             .occlude()
+                                                             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                             .absolute()
+                                                             .top(px(34.0))
+                                                             .left_0()
+                                                             .right_0()
+                                                             .w_full()
+                                                             .rounded_md()
+                                                             .border_1()
+                                                             .border_color(accent)
+                                                             .bg(dropdown_bg)
+                                                             .shadow_2xl()
+                                                             .p_1()
+                                                             .flex()
+                                                             .flex_col()
+                                                             .gap_0p5()
+                                                             .children(startup_folder_options.into_iter().map(|(opt_val, label)| {
+                                                                 let is_active = startup_folder == opt_val;
+                                                                 div()
+                                                                     .h(px(28.0))
+                                                                     .px_2p5()
+                                                                     .flex()
+                                                                     .items_center()
+                                                                     .justify_between()
+                                                                     .gap_1p5()
+                                                                     .rounded_sm()
+                                                                     .bg(if is_active { with_alpha(accent, 0.22) } else { hsla(0., 0., 0., 0.).into() })
+                                                                     .cursor_pointer()
+                                                                     .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                         cx.stop_propagation();
+                                                                         this.workspace.update(cx, |w, cx| {
+                                                                             w.config.startup_folder = opt_val.to_string();
+                                                                             let _ = zee_core::config::Config::write_key("startup_folder", opt_val);
+                                                                             cx.notify();
+                                                                         });
+                                                                         this.settings_dropdown = None;
+                                                                         cx.notify();
+                                                                     }))
+                                                                     .child(
+                                                                         div()
+                                                                             .min_w_0()
+                                                                             .overflow_hidden()
+                                                                             .whitespace_nowrap()
+                                                                             .text_size(px(12.0))
+                                                                             .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                             .child(label)
+                                                                     )
+                                                                     .child(
+                                                                         div()
+                                                                             .flex_shrink_0()
+                                                                             .text_size(px(11.0))
+                                                                             .text_color(accent)
+                                                                             .child(if is_active { "✓" } else { "" })
+                                                                     )
+                                                             }))
+                                                     ).priority(100)
+                                                 )
+                                             } else {
+                                                 None
+                                             })
+                                     )
+                             )
+                     )
                     // Save Formatting Toggles (opt-in; Markdown always skipped)
                     .child(
                         div()
@@ -3204,6 +3536,8 @@ impl Dialog {
                                             w.config.trim_trailing_whitespace = false;
                                             w.config.ensure_final_newline = false;
                                             w.config.sidebar_position = "right".to_string();
+                                            w.config.startup_window = zee_core::config::default_startup_window();
+                                            w.config.startup_folder = zee_core::config::default_startup_folder();
                                             w.config.language = "auto".to_string();
                                             let _ = zee_core::config::Config::write_key("language", "auto");
                                             let _ = zee_core::config::Config::write_key("font_family", "");
@@ -3215,6 +3549,8 @@ impl Dialog {
                                             let _ = zee_core::config::Config::write_key("trim_trailing_whitespace", "false");
                                             let _ = zee_core::config::Config::write_key("ensure_final_newline", "false");
                                             let _ = zee_core::config::Config::write_key("sidebar_position", "right");
+                                            let _ = zee_core::config::Config::write_key("startup_window", "new");
+                                            let _ = zee_core::config::Config::write_key("startup_folder", "previous");
                                             cx.notify();
                                         });
                                         cx.notify();

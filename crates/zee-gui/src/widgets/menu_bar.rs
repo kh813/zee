@@ -7,6 +7,7 @@ use crate::widgets::{ui_font_family, with_alpha};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmenuId {
     NewFromTemplate,
+    OpenRecent,
     Syntax,
     Language,
 }

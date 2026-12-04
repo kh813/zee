@@ -357,64 +357,16 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     });
 
     app.on_action(|_: &Quit, cx| {
-        for hw in cx.windows() {
-            let modified = cx.update_window(hw, |any_view, _window, cx| {
-                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                    view_handle.read(cx).has_modified_buffers(cx)
-                } else {
-                    false
-                }
-            }).unwrap_or(false);
-
-            if modified {
-                let _ = cx.update_window(hw, |any_view, window, cx| {
-                    window.activate_window();
-                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                        view_handle.update(cx, |view, cx| {
-                            view.handle_quit(&Quit {}, window, cx);
-                        });
-                    }
-                });
-                return;
-            }
-        }
-        let session = capture_all_windows_session(None, cx);
-        let _ = session.save_gui_session();
-        save_first_window_state(cx);
-        cx.quit();
+        handle_app_quit_action(cx);
     });
 
     app.on_action(|_: &Exit, cx| {
-        for hw in cx.windows() {
-            let modified = cx.update_window(hw, |any_view, _window, cx| {
-                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                    view_handle.read(cx).has_modified_buffers(cx)
-                } else {
-                    false
-                }
-            }).unwrap_or(false);
-
-            if modified {
-                let _ = cx.update_window(hw, |any_view, window, cx| {
-                    window.activate_window();
-                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                        view_handle.update(cx, |view, cx| {
-                            view.handle_quit(&Quit {}, window, cx);
-                        });
-                    }
-                });
-                return;
-            }
-        }
-        let session = capture_all_windows_session(None, cx);
-        let _ = session.save_gui_session();
-        save_first_window_state(cx);
-        cx.quit();
+        handle_app_quit_action(cx);
     });
 
     #[cfg(not(target_os = "macos"))]
     app.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() && !zee_core::session::UpdateSession::exists() {
+        if cx.windows().is_empty() {
             cx.quit();
         }
     })
@@ -423,7 +375,7 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     // Activate the application on launch so its window is brought to the foreground
     app.activate(true);
 
-    // Initial window or CLI argument paths
+    // Initial window or CLI argument paths (priority: CLI args > auto-update restart > user startup prefs)
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli_targets = zee_core::cli::parse_file_targets(&raw_args);
     if !cli_targets.is_empty() {
@@ -431,22 +383,10 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         open_file_targets(cli_targets, config.clone(), i18n.clone(), app);
     } else if let Some(session) = zee_core::session::UpdateSession::load_and_clear() {
         restore_session_windows(session, config.clone(), i18n.clone(), app);
-    } else if let Some(session) = zee_core::session::UpdateSession::load_gui_session() {
-        let has_restorable = session.all_windows().iter().any(|w| {
-            w.root_folder.is_some()
-                || w.files.iter().any(|f| {
-                    f.path.is_some()
-                        || f.unsaved_content
-                            .as_deref()
-                            .map(|s| !s.is_empty())
-                            .unwrap_or(false)
-                })
-        });
-        if has_restorable {
-            restore_session_windows(session, config.clone(), i18n.clone(), app);
-        } else if app.windows().is_empty() {
-            new_window(config.clone(), i18n.clone(), app);
-        }
+    } else if let Some(session) = zee_core::session::UpdateSession::load_gui_session()
+        .and_then(|s| prepare_startup_session(s, &config))
+    {
+        restore_session_windows(session, config.clone(), i18n.clone(), app);
     } else if app.windows().is_empty() {
         new_window(config.clone(), i18n.clone(), app);
     }
@@ -796,6 +736,243 @@ pub fn capture_all_windows_session(
     }
 
     zee_core::session::UpdateSession::from_windows(windows)
+}
+
+/// Tracks whether the current quit flow was initiated by an auto-update or plugin restart
+/// so session snapshots and relaunch happen ONLY after every Unsaved Changes dialog completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PendingRestartKind {
+    #[default]
+    None,
+    AfterUpdate,
+    PluginRelaunch,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PendingRestartState {
+    pub kind: PendingRestartKind,
+}
+
+impl Global for PendingRestartState {}
+
+pub fn set_pending_restart(kind: PendingRestartKind, cx: &mut App) {
+    cx.set_global(PendingRestartState { kind });
+}
+
+pub fn pending_restart_kind(cx: &App) -> PendingRestartKind {
+    cx.try_global::<PendingRestartState>()
+        .map(|s| s.kind)
+        .unwrap_or(PendingRestartKind::None)
+}
+
+/// Cancels a pending plugin relaunch if the user dismisses/cancels an Unsaved Changes dialog.
+pub fn cancel_plugin_pending_restart(cx: &mut App) {
+    if pending_restart_kind(cx) == PendingRestartKind::PluginRelaunch {
+        set_pending_restart(PendingRestartKind::None, cx);
+    }
+}
+
+fn has_restorable_file(file: &zee_core::session::SessionEditorState) -> bool {
+    file.path.as_ref().map(|p| p.is_file()).unwrap_or(false)
+        || file
+            .unsaved_content
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+}
+
+/// Filters a previously saved GUI session according to the user's `startup_window`
+/// (`"previous"` / `"new"`) and `startup_folder` (`"previous"` / `"home"`) preferences,
+/// falling back gracefully if previously opened folders or files no longer exist.
+pub fn prepare_startup_session(
+    session: zee_core::session::UpdateSession,
+    config: &Config,
+) -> Option<zee_core::session::UpdateSession> {
+    let startup_window = zee_core::config::normalize_startup_window(&config.startup_window);
+    let startup_folder = zee_core::config::normalize_startup_folder(&config.startup_folder);
+
+    if startup_window == "new" {
+        if startup_folder == "home" {
+            return None;
+        }
+        // Start with a single empty new-file tab while preserving the previous sidebar folder
+        // (if that directory still exists on disk).
+        let windows = session.all_windows();
+        let chosen = windows
+            .into_iter()
+            .find(|w| w.root_folder.as_ref().map(|p| p.is_dir()).unwrap_or(false))?;
+        let valid_root = chosen.root_folder.filter(|p| p.is_dir())?;
+        let filtered_expanded: Vec<std::path::PathBuf> = chosen
+            .expanded_folders
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .collect();
+        return Some(zee_core::session::UpdateSession::from_windows(vec![
+            zee_core::session::WindowSession {
+                files: vec![],
+                active_index: 0,
+                root_folder: Some(valid_root),
+                expanded_folders: filtered_expanded,
+                sidebar_visible: chosen.sidebar_visible,
+                sidebar_tab: chosen.sidebar_tab,
+                window_state: chosen.window_state,
+            },
+        ]));
+    }
+
+    // startup_window == "previous": keep restorable files across windows and apply startup_folder.
+    let windows: Vec<zee_core::session::WindowSession> = session
+        .all_windows()
+        .into_iter()
+        .map(|mut w| {
+            if startup_folder == "home" {
+                w.root_folder = None;
+                w.expanded_folders.clear();
+            } else {
+                w.root_folder = w.root_folder.filter(|p| p.is_dir());
+                if w.root_folder.is_none() {
+                    w.expanded_folders.clear();
+                } else {
+                    w.expanded_folders.retain(|p| p.is_dir());
+                }
+            }
+            w
+        })
+        .collect();
+
+    let has_restorable = windows.iter().any(|w| {
+        w.root_folder.is_some() || w.files.iter().any(has_restorable_file)
+    });
+
+    if has_restorable {
+        Some(zee_core::session::UpdateSession::from_windows(windows))
+    } else {
+        None
+    }
+}
+
+/// Strips fields that the user opted not to restore before writing `gui_session.json` on exit
+/// so stale file paths are not persisted when `startup_window = "new"` / `startup_folder = "home"`.
+pub fn filter_session_for_persistence(
+    session: zee_core::session::UpdateSession,
+    config: &Config,
+) -> Option<zee_core::session::UpdateSession> {
+    let startup_window = zee_core::config::normalize_startup_window(&config.startup_window);
+    let startup_folder = zee_core::config::normalize_startup_folder(&config.startup_folder);
+
+    if startup_window == "new" && startup_folder == "home" {
+        return None;
+    }
+
+    if startup_window == "new" {
+        let windows = session.all_windows();
+        let chosen = windows
+            .into_iter()
+            .find(|w| w.root_folder.is_some())?;
+        return Some(zee_core::session::UpdateSession::from_windows(vec![
+            zee_core::session::WindowSession {
+                files: vec![],
+                active_index: 0,
+                root_folder: chosen.root_folder,
+                expanded_folders: chosen.expanded_folders,
+                sidebar_visible: chosen.sidebar_visible,
+                sidebar_tab: chosen.sidebar_tab,
+                window_state: chosen.window_state,
+            },
+        ]));
+    }
+
+    if startup_folder == "home" {
+        let windows: Vec<zee_core::session::WindowSession> = session
+            .all_windows()
+            .into_iter()
+            .map(|mut w| {
+                w.root_folder = None;
+                w.expanded_folders.clear();
+                w
+            })
+            .collect();
+        return Some(zee_core::session::UpdateSession::from_windows(windows));
+    }
+
+    Some(session)
+}
+
+/// Saves window bounds and GUI session state respecting current startup preferences.
+/// Also refreshes `update_session.json` if an update/plugin restart is pending so buffers
+/// that were just saved via Unsaved Changes dialogs restore in their clean saved state.
+///
+/// Pass `current_window` when called from inside an active window callback (e.g.
+/// `on_window_should_close`) so window bounds and workspace state are captured without
+/// re-entering `cx.update_window`.
+pub fn persist_session_on_exit_or_last_close(
+    current_window: Option<(
+        AnyWindowHandle,
+        &Entity<Workspace>,
+        Option<zee_core::window_state::WindowState>,
+    )>,
+    cx: &mut App,
+) {
+    if cx.windows().is_empty() && current_window.is_none() {
+        return;
+    }
+
+    if let Some((_, _, Some(ref state))) = current_window {
+        let _ = state.save();
+    } else {
+        save_first_window_state(cx);
+    }
+
+    let full_session = capture_all_windows_session(current_window, cx);
+
+    let restart_kind = pending_restart_kind(cx);
+    if restart_kind != PendingRestartKind::None || zee_core::session::UpdateSession::exists() {
+        let _ = full_session.save();
+    }
+
+    let live_config = Config::load();
+    match filter_session_for_persistence(full_session, &live_config) {
+        Some(filtered) => {
+            let _ = filtered.save_gui_session();
+        }
+        None => {
+            zee_core::session::UpdateSession::clear_gui_session();
+        }
+    }
+}
+
+fn handle_app_quit_action(cx: &mut App) {
+    for hw in cx.windows() {
+        let modified = cx.update_window(hw, |any_view, _window, cx| {
+            if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                view_handle.read(cx).has_modified_buffers(cx)
+            } else {
+                false
+            }
+        }).unwrap_or(false);
+
+        if modified {
+            let _ = cx.update_window(hw, |any_view, window, cx| {
+                window.activate_window();
+                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                    view_handle.update(cx, |view, cx| {
+                        view.handle_quit(&Quit {}, window, cx);
+                    });
+                }
+            });
+            return;
+        }
+    }
+
+    persist_session_on_exit_or_last_close(None, cx);
+
+    if pending_restart_kind(cx) == PendingRestartKind::PluginRelaunch {
+        set_pending_restart(PendingRestartKind::None, cx);
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("zee"));
+        let _ = zee_core::selfupdate::relaunch_gui(&exe);
+    }
+
+    cx.quit();
 }
 
 pub fn restore_session_window(session: zee_core::session::UpdateSession, config: Config, i18n: I18n, cx: &mut App) {
@@ -1216,18 +1393,6 @@ pub fn build_native_menus(
                     MenuItem::separator(),
                     MenuItem::action(i18n.get("menu.file.save"), Save {}).disabled(!ctx.has_active_editor),
                     MenuItem::action(i18n.get("menu.file.save_as"), SaveAs {}).disabled(!ctx.has_active_editor),
-                    MenuItem::separator(),
-                    MenuItem::action(
-                        format!("{} {}", if config.trim_trailing_whitespace { "✓" } else { " " }, i18n.get("menu.file.trim_trailing_whitespace")),
-                        ToggleTrimTrailingWhitespace {},
-                    ),
-                    MenuItem::action(
-                        format!("{} {}", if config.ensure_final_newline { "✓" } else { " " }, i18n.get("menu.file.ensure_final_newline")),
-                        ToggleEnsureFinalNewline {},
-                    ),
-                    MenuItem::separator(),
-                    MenuItem::action(i18n.get("menu.file.export_config"), ExportConfig {}),
-                    MenuItem::action(i18n.get("menu.file.import_config"), ImportConfig {}),
                     MenuItem::separator(),
                     MenuItem::action(i18n.get("menu.file.close"), CloseTab {}).disabled(!ctx.has_active_editor),
                     MenuItem::separator(),

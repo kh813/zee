@@ -371,6 +371,17 @@ impl WindowView {
                 window.activate_window();
                 false
             } else {
+                // Closing the last window via the OS close button (especially on Windows/Linux)
+                // bypasses the Quit/Exit action, so persist window bounds and GUI session here
+                // while passing the active window handle directly to avoid re-entering update_window.
+                if cx.windows().len() <= 1 {
+                    let ws_entity = view.read(cx).workspace.clone();
+                    let state = crate::app::window_bounds_to_state(window.window_bounds());
+                    crate::app::persist_session_on_exit_or_last_close(
+                        Some((window.window_handle(), &ws_entity, Some(state))),
+                        cx,
+                    );
+                }
                 true
             }
         });
@@ -553,6 +564,7 @@ impl WindowView {
             match event {
                 DialogEvent::Close => {
                     this.dismiss_dialog(cx);
+                    crate::app::cancel_plugin_pending_restart(cx);
                     if this.workspace.read(cx).pending_alert.is_some() {
                         if let Some((title, message)) = this.workspace.update(cx, |w, _| w.take_pending_alert()) {
                             this.show_dialog(DialogType::Message { title, message }, None, cx);
@@ -583,17 +595,57 @@ impl WindowView {
                 DialogEvent::Save(intent) => {
                     // Use the two-phase async save pipeline so saving from the Unsaved Changes
                     // dialog never blocks the UI main thread, while still waiting for disk I/O
-                    // to finish before closing the tab/window, reloading, or quitting.
+                    // (and a Save As sheet when saving an untitled buffer) to finish before
+                    // closing the tab/window, reloading, or quitting.
                     let intent = *intent;
                     let save_job = this.workspace.update(cx, |w, _| {
                         w.prepare_active_editor_save_payload(None)
                     });
+                    let untitled_prompt = if save_job.is_none() {
+                        let ws = this.workspace.read(cx);
+                        ws.active_editor().filter(|e| e.path.is_none()).map(|_| {
+                            let (dir, suggested) = resolve_save_prompt_defaults(
+                                None,
+                                &ws.file_tree.root_path,
+                                ws.has_custom_root,
+                            );
+                            cx.prompt_for_new_path(&dir, suggested.as_deref())
+                        })
+                    } else {
+                        None
+                    };
                     this.dismiss_dialog(cx);
 
                     let bg_executor = cx.background_executor().clone();
                     cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
                         let mut cx = cx.clone();
                         async move {
+                            let save_job = if let Some(job) = save_job {
+                                Some(job)
+                            } else if let Some(path_receiver) = untitled_prompt {
+                                let chosen_path = match path_receiver.await {
+                                    Ok(Ok(path)) => path,
+                                    _ => None,
+                                };
+                                let Some(path) = chosen_path else {
+                                    // User cancelled Save As — abort follow-up close/quit intent.
+                                    let _ = cx.update(|cx| {
+                                        crate::app::cancel_plugin_pending_restart(cx);
+                                    });
+                                    return;
+                                };
+                                this_weak
+                                    .update(&mut cx, |view, cx| {
+                                        view.workspace.update(cx, |w, _| {
+                                            w.prepare_active_editor_save_payload(Some(path))
+                                        })
+                                    })
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+
                             if let Some((editor_id, payload)) = save_job {
                                 let target_path = payload.target_path.clone();
                                 let snapshot_undo_len = payload.snapshot_undo_len;
@@ -1494,6 +1546,9 @@ impl WindowView {
         } else {
             let handle = self.window_handle;
             cx.defer(move |cx| {
+                if cx.windows().len() <= 1 {
+                    crate::app::persist_session_on_exit_or_last_close(None, cx);
+                }
                 let _ = cx.update_window(handle, |_, win, _| {
                     win.remove_window();
                 });
@@ -3474,6 +3529,7 @@ impl WindowView {
                 };
                 let sub_content = match sub_id {
                     SubmenuId::NewFromTemplate => self.render_templates_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
+                    SubmenuId::OpenRecent => self.render_recent_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Syntax => self.render_syntax_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Language => self.render_language_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 };
@@ -3645,22 +3701,60 @@ impl WindowView {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(14.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(12.0))
                             .child(if checked { "✓" } else { "" })
                     )
-                    .child(label)
+                    .child(div().overflow_hidden().whitespace_nowrap().child(label))
             )
             .child(if let Some(sc) = shortcut {
                 div().text_size(px(11.0)).text_color(muted_fg).child(sc)
             } else {
                 div()
             })
+    }
+
+    /// Renders a disabled row inside a nested submenu.
+    ///
+    /// Unlike `render_menu_item`, this intentionally does NOT register an `on_mouse_move`
+    /// `close_submenu` listener so hovering over a disabled placeholder (such as "No Recent Files")
+    /// does not dismiss the submenu itself.
+    fn render_disabled_submenu_item(&self, label: String, muted_fg: Rgba) -> impl IntoElement {
+        let item_fg = crate::widgets::with_alpha(muted_fg, 0.45);
+        div()
+            .h(px(26.0))
+            .px_2()
+            .mx_1()
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .cursor_default()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().w(px(14.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(item_fg)
+                            .child(label),
+                    ),
+            )
     }
 
     fn render_menu_sep(&self, border: Rgba) -> impl IntoElement {
@@ -3796,13 +3890,67 @@ impl WindowView {
         menu
     }
 
+    fn render_recent_submenu(
+        &self,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        border: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let recent = zee_core::recent::RecentFiles::load();
+        let mut menu = div()
+            .id("recent-submenu-scroll")
+            .flex()
+            .flex_col()
+            .max_h(px(360.0))
+            .overflow_y_scroll();
+
+        if recent.files.is_empty() {
+            menu = menu.child(self.render_disabled_submenu_item(
+                self.i18n.get("menu.file.no_recent").to_string(),
+                muted_fg,
+            ));
+        } else {
+            for p in &recent.files {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                menu = menu.child(self.render_submenu_item(
+                    name,
+                    None,
+                    false,
+                    OpenRecent { path: p.to_string_lossy().into_owned() },
+                    fg,
+                    hover_bg,
+                    muted_fg,
+                    cx,
+                ));
+            }
+            menu = menu
+                .child(self.render_menu_sep(border))
+                .child(self.render_submenu_item(
+                    self.i18n.get("menu.file.clear_recent").to_string(),
+                    None,
+                    false,
+                    ClearRecent {},
+                    fg,
+                    hover_bg,
+                    muted_fg,
+                    cx,
+                ));
+        }
+
+        menu
+    }
+
     fn render_file_menu(&self, fg: Rgba, hover_bg: Rgba, muted_fg: Rgba, border: Rgba, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let has_editor = ws.active_editor().is_some();
         let has_file = ws.active_editor().and_then(|e| e.path.as_ref()).is_some();
 
-        let recent = zee_core::recent::RecentFiles::load();
-        let mut menu = div()
+        div()
             .flex()
             .flex_col()
             .child(self.render_menu_item(self.i18n.get("menu.file.new_tab").to_string(), Some("Ctrl+T"), false, false, NewTab {}, fg, hover_bg, muted_fg, cx))
@@ -3812,38 +3960,12 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.file.open_folder").to_string(), Some("Ctrl+Shift+O"), false, false, OpenFolder {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.file.fuzzy_finder").to_string(), Some("Ctrl+P"), false, false, FuzzyFinder {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.file.open_gdrive").to_string(), None, false, false, OpenGoogleDrive {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::OpenRecent, 186.0, self.i18n.get("menu.file.open_recent").to_string(), fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.file.reload").to_string(), Some("Ctrl+Shift+R"), false, !has_file, ReloadFile {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_sep(border));
-
-        if !recent.files.is_empty() {
-            for p in recent.files.iter().take(5) {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
-                menu = menu.child(self.render_menu_item(
-                    format!("  {}", name),
-                    None,
-                    false,
-                    false,
-                    OpenRecent { path: p.to_string_lossy().into_owned() },
-                    fg,
-                    hover_bg,
-                    muted_fg,
-                    cx,
-                ));
-            }
-            menu = menu.child(self.render_menu_item(self.i18n.get("menu.file.clear_recent").to_string(), None, false, false, ClearRecent {}, fg, hover_bg, muted_fg, cx));
-            menu = menu.child(self.render_menu_sep(border));
-        }
-
-        menu
+            .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.file.save").to_string(), Some("Ctrl+S"), false, !has_editor, Save {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.file.save_as").to_string(), Some("Ctrl+Shift+S"), false, !has_editor, SaveAs {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_sep(border))
-            .child(self.render_menu_item(self.i18n.get("menu.file.trim_trailing_whitespace").to_string(), None, self.config.trim_trailing_whitespace, false, ToggleTrimTrailingWhitespace {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.file.ensure_final_newline").to_string(), None, self.config.ensure_final_newline, false, ToggleEnsureFinalNewline {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_sep(border))
-            .child(self.render_menu_item(self.i18n.get("menu.file.export_config").to_string(), None, false, false, ExportConfig {}, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.file.import_config").to_string(), None, false, false, ImportConfig {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.file.close").to_string(), Some("Ctrl+W"), false, !has_editor, CloseTab {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))

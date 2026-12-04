@@ -23,6 +23,11 @@ pub struct Config {
     pub expand_tab: bool,
     pub trim_trailing_whitespace: bool,
     pub ensure_final_newline: bool,
+    // Startup behavior (GUI)
+    #[serde(default = "default_startup_window")]
+    pub startup_window: String,
+    #[serde(default = "default_startup_folder")]
+    pub startup_folder: String,
     // GUI specific customization (CLI ignores font settings)
     pub font_family: Option<String>,
     pub font_size: f32,
@@ -52,6 +57,30 @@ pub fn default_true() -> bool {
     true
 }
 
+pub fn default_startup_window() -> String {
+    "new".to_string()
+}
+
+pub fn default_startup_folder() -> String {
+    "previous".to_string()
+}
+
+/// Normalize `startup_window` values from `config.toml` to one of `"new"` or `"previous"`.
+pub fn normalize_startup_window(value: &str) -> String {
+    match value.trim().to_lowercase().as_str() {
+        "previous" | "restore" | "last" => "previous".to_string(),
+        _ => "new".to_string(),
+    }
+}
+
+/// Normalize `startup_folder` values from `config.toml` to one of `"home"` or `"previous"`.
+pub fn normalize_startup_folder(value: &str) -> String {
+    match value.trim().to_lowercase().as_str() {
+        "home" | "home_dir" => "home".to_string(),
+        _ => "previous".to_string(),
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -67,6 +96,8 @@ impl Default for Config {
             expand_tab: false,
             trim_trailing_whitespace: false,
             ensure_final_newline: false,
+            startup_window: default_startup_window(),
+            startup_folder: default_startup_folder(),
             font_family: None,
             font_size: 12.0,
             line_height: 19.0,
@@ -126,6 +157,12 @@ impl Config {
                     "expand_tab" => if let Some(b) = v.as_bool() { config.expand_tab = b; },
                     "trim_trailing_whitespace" => if let Some(b) = v.as_bool() { config.trim_trailing_whitespace = b; },
                     "ensure_final_newline" => if let Some(b) = v.as_bool() { config.ensure_final_newline = b; },
+                    "startup_window" => if let Some(s) = v.as_str() {
+                        config.startup_window = normalize_startup_window(s);
+                    },
+                    "startup_folder" => if let Some(s) = v.as_str() {
+                        config.startup_folder = normalize_startup_folder(s);
+                    },
                     "font_family" => if let Some(s) = v.as_str() { config.font_family = Some(s.to_string()); },
                     "font_size" => {
                         if let Some(f) = v.as_float() {
@@ -251,7 +288,8 @@ impl Config {
 
         // Ensure string values are quoted for valid TOML
         let formatted_val = match key {
-            "language" | "theme" | "font_family" | "ui_font_family" | "sidebar_position" => {
+            "language" | "theme" | "font_family" | "ui_font_family" | "sidebar_position"
+            | "startup_window" | "startup_folder" => {
                 let trimmed = value.trim();
                 if trimmed.starts_with('"') && trimmed.ends_with('"') {
                     trimmed.to_string()
@@ -673,6 +711,8 @@ plugin_registries = [
         assert_eq!(default_cfg.expand_tab, false);
         assert_eq!(default_cfg.trim_trailing_whitespace, false);
         assert_eq!(default_cfg.ensure_final_newline, false);
+        assert_eq!(default_cfg.startup_window, "new");
+        assert_eq!(default_cfg.startup_folder, "previous");
         assert_eq!(default_cfg.font_size, 12.0);
         assert_eq!(default_cfg.line_height, 19.0);
         assert_eq!(default_cfg.ui_font_size, 13.0);
@@ -692,6 +732,8 @@ plugin_registries = [
         assert_eq!(parsed.expand_tab, default_cfg.expand_tab, "expand_tab mismatch");
         assert_eq!(parsed.trim_trailing_whitespace, default_cfg.trim_trailing_whitespace, "trim_trailing_whitespace mismatch");
         assert_eq!(parsed.ensure_final_newline, default_cfg.ensure_final_newline, "ensure_final_newline mismatch");
+        assert_eq!(parsed.startup_window, default_cfg.startup_window, "startup_window mismatch");
+        assert_eq!(parsed.startup_folder, default_cfg.startup_folder, "startup_folder mismatch");
         assert_eq!(parsed.font_size, default_cfg.font_size, "font_size mismatch");
         assert_eq!(parsed.line_height, default_cfg.line_height, "line_height mismatch");
         assert_eq!(parsed.ui_font_size, default_cfg.ui_font_size, "ui_font_size mismatch");
@@ -706,6 +748,8 @@ plugin_registries = [
         assert_eq!(parsed_assets.ui_font_size, default_cfg.ui_font_size);
         assert_eq!(parsed_assets.trim_trailing_whitespace, default_cfg.trim_trailing_whitespace);
         assert_eq!(parsed_assets.ensure_final_newline, default_cfg.ensure_final_newline);
+        assert_eq!(parsed_assets.startup_window, default_cfg.startup_window);
+        assert_eq!(parsed_assets.startup_folder, default_cfg.startup_folder);
     }
 
     #[test]
@@ -725,6 +769,51 @@ plugin_registries = [
         assert!(content.contains("language = \"ja\""));
 
         // Reset
+        Config::set_custom_config_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_startup_config_normalization_and_write_key_roundtrip() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        assert_eq!(normalize_startup_window("new"), "new");
+        assert_eq!(normalize_startup_window("NEW"), "new");
+        assert_eq!(normalize_startup_window("previous"), "previous");
+        assert_eq!(normalize_startup_window("PREVIOUS"), "previous");
+        assert_eq!(normalize_startup_window("unknown"), "new");
+
+        assert_eq!(normalize_startup_folder("home"), "home");
+        assert_eq!(normalize_startup_folder("HOME"), "home");
+        assert_eq!(normalize_startup_folder("previous"), "previous");
+        assert_eq!(normalize_startup_folder("unknown"), "previous");
+
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_startup_config_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        Config::set_custom_config_dir(Some(temp_dir.clone()));
+
+        // Fresh load without config.toml uses new-file default
+        let fresh = Config::load();
+        assert_eq!(fresh.startup_window, "new");
+        assert_eq!(fresh.startup_folder, "previous");
+
+        // Write non-default values and reload
+        Config::write_key("startup_window", "previous").unwrap();
+        Config::write_key("startup_folder", "home").unwrap();
+        let loaded = Config::load();
+        assert_eq!(loaded.startup_window, "previous");
+        assert_eq!(loaded.startup_folder, "home");
+
+        // Overwrite existing keys in-place (must not duplicate lines) and reload
+        Config::write_key("startup_window", "new").unwrap();
+        Config::write_key("startup_folder", "previous").unwrap();
+        let raw = fs::read_to_string(temp_dir.join("config.toml")).unwrap();
+        assert_eq!(raw.matches("startup_window =").count(), 1);
+        assert_eq!(raw.matches("startup_folder =").count(), 1);
+        let reloaded = Config::load();
+        assert_eq!(reloaded.startup_window, "new");
+        assert_eq!(reloaded.startup_folder, "previous");
+
         Config::set_custom_config_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
     }

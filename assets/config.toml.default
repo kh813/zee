@@ -169,6 +169,24 @@ line_height = 19.0
 ui_font_size = 13.0
 
 
+# Startup Window behavior (GUI only)
+# "new"      — start with a single empty new file tab (default).
+# "previous" — restore previously opened windows and tabs.
+#
+# Type    : string  ("new" / "previous")
+# Default : "new"
+startup_window = "new"
+
+
+# Startup Sidebar Folder behavior (GUI only)
+# "previous" — restore the folder previously open in the sidebar (default).
+# "home"     — always open the user's home directory in the sidebar.
+#
+# Type    : string  ("previous" / "home")
+# Default : "previous"
+startup_folder = "previous"
+
+
 # Custom Keybinding Overrides
 # You can customize or override shortcut keys for actions:
 # Action names: "fuzzy_finder", "project_search", "open", "save", "save_as",

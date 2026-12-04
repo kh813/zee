@@ -98,8 +98,10 @@ impl Workspace {
     }
 
     pub fn new_with_root(config: Config, root_path: Option<PathBuf>) -> Self {
-        let is_custom_root = root_path.is_some();
-        let root = root_path.unwrap_or_else(zee_core::file_tree::user_root_dir);
+        // Safely fall back to the user's home directory if a saved folder was deleted or unmounted.
+        let valid_root = root_path.filter(|p| p.is_dir());
+        let is_custom_root = valid_root.is_some();
+        let root = valid_root.unwrap_or_else(zee_core::file_tree::user_root_dir);
         let file_tree = FileTree::new(&root, config.show_hidden);
         let sidebar_visible = if is_custom_root { true } else { config.sidebar };
         let plugin_manager = zee_core::plugin::PluginManager::new();
@@ -4286,6 +4288,412 @@ mod tests {
         assert!(app_src.contains("open_file_or_alert("));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_windows_linux_file_menu_uses_open_recent_submenu() {
+        let window_view_src = include_str!("window_view.rs");
+
+        // 1. render_file_menu must trigger SubmenuId::OpenRecent instead of listing recent files inline
+        let file_menu_start = window_view_src
+            .find("fn render_file_menu(")
+            .expect("render_file_menu must exist");
+        let edit_menu_start = window_view_src
+            .find("fn render_edit_menu(")
+            .expect("render_edit_menu must exist");
+        let file_menu_section = &window_view_src[file_menu_start..edit_menu_start];
+        assert!(
+            file_menu_section.contains("render_submenu_trigger(SubmenuId::OpenRecent"),
+            "Windows/Linux render_file_menu must expose Open Recent as a nested submenu trigger"
+        );
+        assert!(
+            !file_menu_section.contains("OpenRecent {"),
+            "Windows/Linux render_file_menu must not inline recent files directly in the File menu"
+        );
+
+        // 2. Dropdown dispatcher must route SubmenuId::OpenRecent to render_recent_submenu
+        assert!(
+            window_view_src.contains("SubmenuId::OpenRecent => self.render_recent_submenu("),
+            "render_menu_dropdown must dispatch SubmenuId::OpenRecent to render_recent_submenu"
+        );
+
+        // 3. render_recent_submenu must handle both empty (menu.file.no_recent) and non-empty
+        //    (OpenRecent + menu.file.clear_recent) states, matching macOS native menus.
+        let recent_sub_start = window_view_src
+            .find("fn render_recent_submenu(")
+            .expect("render_recent_submenu must exist");
+        let recent_sub_section = &window_view_src[recent_sub_start..file_menu_start];
+        assert!(recent_sub_section.contains("menu.file.no_recent"));
+        assert!(recent_sub_section.contains("OpenRecent {"));
+        assert!(recent_sub_section.contains("menu.file.clear_recent"));
+        assert!(
+            !recent_sub_section.contains("render_menu_item("),
+            "render_recent_submenu must not call render_menu_item (whose hover handler closes the active submenu)"
+        );
+    }
+
+    #[test]
+    fn test_settings_dialog_groups_theme_language_font_in_single_row() {
+        let dialog_src = include_str!("widgets/dialog.rs");
+
+        let row_start = dialog_src
+            .find(".id(\"settings-top-dropdowns-row\")")
+            .expect("Settings dialog must group top dropdowns inside settings-top-dropdowns-row");
+        let steppers_start = dialog_src[row_start..]
+            .find("// Steppers (Font Size, Line Height, UI Size)")
+            .map(|offset| row_start + offset)
+            .expect("Steppers section must follow settings-top-dropdowns-row");
+        let row_section = &dialog_src[row_start..steppers_start];
+
+        // Row must be a horizontal flex container with 3 equal flex_1 columns
+        assert!(row_section.contains(".flex()\n                            .gap_3()"));
+        assert_eq!(
+            row_section.matches(".flex_1()").count(),
+            3,
+            "Theme, Language, and Font Family must be 3 equal-width flex_1 columns in one row"
+        );
+        assert!(row_section.contains("dialog.settings.theme"));
+        assert!(row_section.contains("dialog.settings.language"));
+        assert!(row_section.contains("dialog.settings.font_family"));
+        assert!(row_section.contains("settings-theme-dropdown-list"));
+        assert!(row_section.contains("settings-language-dropdown-list"));
+        assert!(row_section.contains("settings-font-dropdown-list"));
+    }
+
+    #[test]
+    fn test_gui_file_menus_omit_settings_only_items() {
+        // Export/Import and save-time cleanup toggles live in the Settings dialog, so the GUI
+        // File menus on macOS and Windows/Linux must not duplicate those entries.
+        let app_src = include_str!("app.rs");
+        for key in [
+            "menu.file.export_config",
+            "menu.file.import_config",
+            "menu.file.trim_trailing_whitespace",
+            "menu.file.ensure_final_newline",
+        ] {
+            assert!(
+                !app_src.contains(key),
+                "macOS native File menu must not duplicate settings-only item {}",
+                key
+            );
+        }
+
+        let window_view_src = include_str!("window_view.rs");
+        for key in [
+            "menu.file.export_config",
+            "menu.file.import_config",
+            "menu.file.trim_trailing_whitespace",
+            "menu.file.ensure_final_newline",
+        ] {
+            assert!(
+                !window_view_src.contains(key),
+                "Windows/Linux File menu must not duplicate settings-only item {}",
+                key
+            );
+        }
+
+        let dialog_src = include_str!("widgets/dialog.rs");
+        assert!(dialog_src.contains("dialog.settings.export_config_only"));
+        assert!(dialog_src.contains("dialog.settings.export_all"));
+        assert!(dialog_src.contains("dialog.settings.import_backup"));
+        assert!(dialog_src.contains("menu.file.trim_trailing_whitespace"));
+        assert!(dialog_src.contains("menu.file.ensure_final_newline"));
+    }
+
+    #[test]
+    fn test_startup_session_preferences_and_missing_path_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zee_test_startup_prefs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let subdir = tmp_dir.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let existing_file = tmp_dir.join("notes.txt");
+        std::fs::write(&existing_file, "hello").unwrap();
+
+        let make_session = |root: Option<std::path::PathBuf>, file_path: Option<std::path::PathBuf>| {
+            zee_core::session::UpdateSession::from_windows(vec![
+                zee_core::session::WindowSession {
+                    files: file_path
+                        .into_iter()
+                        .map(|p| zee_core::session::SessionEditorState {
+                            path: Some(p),
+                            cursor: 2,
+                            scroll_row: 0,
+                            is_modified: false,
+                            unsaved_content: None,
+                            pinned: false,
+                        })
+                        .collect(),
+                    active_index: 0,
+                    root_folder: root,
+                    expanded_folders: vec![subdir.clone()],
+                    sidebar_visible: true,
+                    sidebar_tab: "files".to_string(),
+                    window_state: None,
+                },
+            ])
+        };
+
+        // 1. previous + previous: restores both existing file and existing folder
+        let mut cfg = Config::default();
+        cfg.startup_window = "previous".to_string();
+        cfg.startup_folder = "previous".to_string();
+        let restored = crate::app::prepare_startup_session(
+            make_session(Some(tmp_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .expect("previous+previous should restore session");
+        assert_eq!(restored.files.len(), 1);
+        assert_eq!(restored.root_folder, Some(tmp_dir.clone()));
+
+        // 2. previous + home: keeps files, clears folder to fall back to home directory
+        cfg.startup_folder = "home".to_string();
+        let restored = crate::app::prepare_startup_session(
+            make_session(Some(tmp_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .expect("previous+home should keep files");
+        assert_eq!(restored.files.len(), 1);
+        assert_eq!(restored.root_folder, None);
+        assert!(restored.expanded_folders.is_empty());
+
+        // 3. new + previous: clears files, preserves existing sidebar folder
+        cfg.startup_window = "new".to_string();
+        cfg.startup_folder = "previous".to_string();
+        let restored = crate::app::prepare_startup_session(
+            make_session(Some(tmp_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .expect("new+previous should preserve folder with empty files");
+        assert!(restored.files.is_empty());
+        assert_eq!(restored.root_folder, Some(tmp_dir.clone()));
+
+        // 4. new + home: returns None so a clean new window opens; persistence also clears session
+        cfg.startup_folder = "home".to_string();
+        assert!(crate::app::prepare_startup_session(
+            make_session(Some(tmp_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .is_none());
+        assert!(crate::app::filter_session_for_persistence(
+            make_session(Some(tmp_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .is_none());
+
+        // 5. Missing/deleted folder falls back safely to home directory in both startup prep and Workspace::new_with_root
+        let missing_dir = tmp_dir.join("does_not_exist_dir");
+        let missing_file = tmp_dir.join("deleted_file.txt");
+        cfg.startup_window = "previous".to_string();
+        cfg.startup_folder = "previous".to_string();
+        let restored_with_file = crate::app::prepare_startup_session(
+            make_session(Some(missing_dir.clone()), Some(existing_file.clone())),
+            &cfg,
+        )
+        .expect("existing file should still restore even when saved folder was deleted");
+        assert_eq!(restored_with_file.root_folder, None);
+        assert!(restored_with_file.expanded_folders.is_empty());
+
+        assert!(
+            crate::app::prepare_startup_session(
+                make_session(Some(missing_dir.clone()), Some(missing_file)),
+                &cfg,
+            )
+            .is_none(),
+            "Session with only deleted files and deleted folder should fall back to fresh window"
+        );
+
+        let ws_fallback = Workspace::new_with_root(Config::default(), Some(missing_dir));
+        assert_eq!(ws_fallback.file_tree.root_path, zee_core::file_tree::user_root_dir());
+        assert!(!ws_fallback.has_custom_root);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_settings_dialog_has_compact_startup_dropdowns_row() {
+        let dialog_src = include_str!("widgets/dialog.rs");
+        let row_start = dialog_src
+            .find(".id(\"settings-startup-dropdowns-row\")")
+            .expect("Settings dialog must include settings-startup-dropdowns-row");
+        let footer_start = dialog_src[row_start..]
+            .find("// Footer Actions")
+            .map(|o| row_start + o)
+            .expect("Footer Actions must follow settings-startup-dropdowns-row");
+        let section = &dialog_src[row_start..footer_start];
+
+        assert!(section.contains("dialog.settings.startup_window"));
+        assert!(section.contains("dialog.settings.startup_folder"));
+        assert!(section.contains("settings-startup-window-dropdown-list"));
+        assert!(section.contains("settings-startup-folder-dropdown-list"));
+        assert_eq!(
+            section.matches(".flex_1()").count(),
+            2,
+            "Startup Window and Startup Folder must be 2 equal flex_1 columns in one row"
+        );
+
+        // Reset defaults must reset both startup keys to their Config::default() values
+        assert!(dialog_src.contains("write_key(\"startup_window\", \"new\")"));
+        assert!(dialog_src.contains("write_key(\"startup_folder\", \"previous\")"));
+    }
+
+    #[test]
+    fn test_startup_preferences_multi_window_persistence_and_restore_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zee_test_startup_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let proj_a = tmp_dir.join("project_a");
+        let sub_a = proj_a.join("src");
+        let proj_b = tmp_dir.join("project_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let file_a = sub_a.join("main.rs");
+        let file_b = proj_b.join("readme.md");
+        std::fs::write(&file_a, "fn main() {}\n").unwrap();
+        std::fs::write(&file_b, "# Project B\n").unwrap();
+
+        let mut w1 = Workspace::new_with_root(Config::default(), Some(proj_a.clone()));
+        w1.file_tree.restore_expanded_paths(&[sub_a.clone()]);
+        let mut ed_a = Editor::from_file(&file_a).unwrap();
+        ed_a.pinned = true;
+        ed_a.cursor = 5;
+        w1.add_editor(ed_a);
+
+        let mut w2 = Workspace::new_with_root(Config::default(), Some(proj_b.clone()));
+        let ed_b = Editor::from_file(&file_b).unwrap();
+        w2.add_editor(ed_b);
+
+        let raw_session = zee_core::session::UpdateSession::from_windows(vec![
+            w1.to_window_session(None),
+            w2.to_window_session(None),
+        ]);
+
+        // 1. Default config (startup_window="new", startup_folder="previous"):
+        //    persists primary folder only (no files, no extra windows); restores 1 new empty tab + project_a sidebar.
+        let cfg_default = Config::default();
+        assert_eq!(cfg_default.startup_window, "new");
+        assert_eq!(cfg_default.startup_folder, "previous");
+
+        let persisted = crate::app::filter_session_for_persistence(raw_session.clone(), &cfg_default)
+            .expect("new+previous should persist folder info");
+        let json = serde_json::to_string(&persisted).unwrap();
+        let reloaded: zee_core::session::UpdateSession = serde_json::from_str(&json).unwrap();
+        let startup = crate::app::prepare_startup_session(reloaded, &cfg_default)
+            .expect("new+previous should restore folder");
+        let windows = startup.all_windows();
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].files.is_empty());
+        assert_eq!(windows[0].root_folder, Some(proj_a.clone()));
+
+        let mut ws_new_prev = Workspace::new_with_root(cfg_default.clone(), windows[0].root_folder.clone());
+        ws_new_prev.restore_from_window_session(&windows[0]);
+        assert_eq!(ws_new_prev.editors.len(), 1);
+        assert!(ws_new_prev.editors[0].path.is_none());
+        assert_eq!(ws_new_prev.file_tree.root_path, proj_a);
+        assert!(ws_new_prev.has_custom_root);
+
+        // 2. startup_window="previous", startup_folder="home":
+        //    persists all 2 windows & files while stripping folders; restores all tabs with Home Directory sidebar.
+        let mut cfg_prev_home = Config::default();
+        cfg_prev_home.startup_window = "previous".to_string();
+        cfg_prev_home.startup_folder = "home".to_string();
+
+        let persisted = crate::app::filter_session_for_persistence(raw_session.clone(), &cfg_prev_home)
+            .expect("previous+home should persist files");
+        let json = serde_json::to_string(&persisted).unwrap();
+        let reloaded: zee_core::session::UpdateSession = serde_json::from_str(&json).unwrap();
+        let startup = crate::app::prepare_startup_session(reloaded, &cfg_prev_home)
+            .expect("previous+home should restore files");
+        let windows = startup.all_windows();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].root_folder, None);
+        assert_eq!(windows[1].root_folder, None);
+
+        let mut ws_prev_home = Workspace::new_with_root(cfg_prev_home.clone(), windows[0].root_folder.clone());
+        ws_prev_home.restore_from_window_session(&windows[0]);
+        assert_eq!(ws_prev_home.editors.len(), 1);
+        assert_eq!(ws_prev_home.editors[0].path.as_ref(), Some(&file_a));
+        assert!(ws_prev_home.editors[0].pinned);
+        assert_eq!(ws_prev_home.editors[0].cursor, 5);
+        assert_eq!(ws_prev_home.file_tree.root_path, zee_core::file_tree::user_root_dir());
+        assert!(!ws_prev_home.has_custom_root);
+
+        // 3. startup_window="previous", startup_folder="previous":
+        //    persists and restores both windows, files, pinned state, cursor, and project folders.
+        let mut cfg_prev_prev = Config::default();
+        cfg_prev_prev.startup_window = "previous".to_string();
+        cfg_prev_prev.startup_folder = "previous".to_string();
+
+        let persisted = crate::app::filter_session_for_persistence(raw_session.clone(), &cfg_prev_prev)
+            .expect("previous+previous should persist full session");
+        let json = serde_json::to_string(&persisted).unwrap();
+        let reloaded: zee_core::session::UpdateSession = serde_json::from_str(&json).unwrap();
+        let startup = crate::app::prepare_startup_session(reloaded, &cfg_prev_prev)
+            .expect("previous+previous should restore full session");
+        let windows = startup.all_windows();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].root_folder, Some(proj_a.clone()));
+        assert_eq!(windows[1].root_folder, Some(proj_b.clone()));
+
+        // 4. startup_window="new", startup_folder="home":
+        //    persistence clears gui_session.json (returns None), startup opens clean new window.
+        let mut cfg_new_home = Config::default();
+        cfg_new_home.startup_window = "new".to_string();
+        cfg_new_home.startup_folder = "home".to_string();
+        assert!(crate::app::filter_session_for_persistence(raw_session.clone(), &cfg_new_home).is_none());
+        assert!(crate::app::prepare_startup_session(raw_session, &cfg_new_home).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_update_restart_waits_for_unsaved_changes_dialogs() {
+        let dialog_src = include_str!("widgets/dialog.rs");
+        let dialog_has_exit_call = dialog_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .any(|l| l.contains("std::process::exit("));
+        assert!(
+            !dialog_has_exit_call,
+            "dialog.rs must never call std::process::exit after dispatching Quit, so Unsaved Changes dialogs can finish"
+        );
+        assert!(dialog_src.contains("PendingRestartKind::AfterUpdate"));
+        assert!(dialog_src.contains("PendingRestartKind::PluginRelaunch"));
+
+        let app_src = include_str!("app.rs");
+        // Auto-update session (UpdateSession::load_and_clear) must take precedence over normal GUI startup prefs
+        let update_pos = app_src
+            .find("UpdateSession::load_and_clear()")
+            .expect("app.rs must check UpdateSession::load_and_clear()");
+        let gui_session_pos = app_src
+            .find("UpdateSession::load_gui_session()")
+            .expect("app.rs must check UpdateSession::load_gui_session()");
+        assert!(
+            update_pos < gui_session_pos,
+            "Auto-update session restoration must take priority over startup_window/startup_folder preferences"
+        );
+        // Quit handler must refresh update_session.json after unsaved dialogs finish
+        assert!(app_src.contains("let _ = full_session.save();"));
+        assert!(app_src.contains("PendingRestartKind::PluginRelaunch"));
+
+        let window_view_src = include_str!("window_view.rs");
+        assert!(
+            window_view_src.contains("persist_session_on_exit_or_last_close"),
+            "Closing the last window via OS close button must persist window state and GUI session"
+        );
+        assert!(
+            window_view_src.contains("cancel_plugin_pending_restart"),
+            "Dismissing Unsaved Changes must cancel any pending plugin restart"
+        );
+        assert!(
+            window_view_src.contains("untitled_prompt"),
+            "Clicking Save on an untitled buffer in Unsaved Changes must open Save As before quitting/restarting"
+        );
     }
 }
 

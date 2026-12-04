@@ -593,19 +593,6 @@ impl App {
         file_items.push(MenuItem::Action { label: i18n.get("menu.file.save").to_string(), action: Action::Save, shortcut: Some("Ctrl+S".to_string()) });
         file_items.push(MenuItem::Action { label: i18n.get("menu.file.save_as").to_string(), action: Action::SaveAs, shortcut: Some("Ctrl+Shift+S".to_string()) });
         file_items.push(MenuItem::Separator);
-        file_items.push(MenuItem::Toggle {
-            label: i18n.get("menu.file.trim_trailing_whitespace").to_string(),
-            action: Action::ToggleTrimTrailingWhitespace,
-            checked: config.trim_trailing_whitespace,
-            is_radio: false,
-        });
-        file_items.push(MenuItem::Toggle {
-            label: i18n.get("menu.file.ensure_final_newline").to_string(),
-            action: Action::ToggleEnsureFinalNewline,
-            checked: config.ensure_final_newline,
-            is_radio: false,
-        });
-        file_items.push(MenuItem::Separator);
         file_items.push(MenuItem::Action {
             label: i18n.get("menu.file.export_config").to_string(),
             action: Action::ExportConfig,
@@ -10900,6 +10887,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tui_file_menu_omits_save_cleanup_toggles() {
+        let app = App::new(vec![]).expect("Failed to init App");
+        let file_menu = &app.menus[0];
+        let has_save_cleanup = file_menu.items.iter().any(|item| match item {
+            MenuItem::Toggle { action, .. } | MenuItem::Action { action, .. } => matches!(
+                action,
+                Action::ToggleTrimTrailingWhitespace | Action::ToggleEnsureFinalNewline
+            ),
+            _ => false,
+        });
+        assert!(
+            !has_save_cleanup,
+            "Save-time cleanup toggles belong in Settings dialog, not the File menu"
+        );
     }
 }
 

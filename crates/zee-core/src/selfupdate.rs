@@ -526,19 +526,11 @@ NEW_APP="$2"
 STAGING="$3"
 PID="$4"
 
-# Wait up to 6 seconds for the running app process to exit cleanly
-for i in $(seq 1 30); do
-    if ! kill -0 "$PID" 2>/dev/null; then
-        break
-    fi
+# Wait for the running app process to exit cleanly before swapping bundles.
+# Never force-kill ($PID) so the user can finish responding to Unsaved Changes / Save As dialogs.
+while kill -0 "$PID" 2>/dev/null; do
     sleep 0.2
 done
-
-# If still running, force terminate
-if kill -0 "$PID" 2>/dev/null; then
-    kill -9 "$PID" 2>/dev/null || true
-    sleep 0.2
-fi
 
 # Backup current application bundle in case replacement fails
 BACKUP="${APP}.old_backup"
@@ -699,17 +691,11 @@ NEW_EXE="$2"
 STAGING="$3"
 PID="$4"
 
-for i in $(seq 1 30); do
-    if ! kill -0 "$PID" 2>/dev/null; then
-        break
-    fi
+# Wait for the running app process to exit cleanly without force-killing so
+# the user can complete any Unsaved Changes / Save As dialogs first.
+while kill -0 "$PID" 2>/dev/null; do
     sleep 0.2
 done
-
-if kill -0 "$PID" 2>/dev/null; then
-    kill -9 "$PID" 2>/dev/null || true
-    sleep 0.2
-fi
 
 BACKUP="${{EXE}}.old_backup"
 rm -f "$BACKUP"
@@ -810,9 +796,14 @@ set \"NEWEXE={new_exe}\"\r\n\
 set \"OLDEXE={old_exe}\"\r\n\
 set \"PID={pid}\"\r\n\
 \r\n\
-:: Kill the running process to unlock the binary file\r\n\
-taskkill /F /PID %PID% >nul 2>&1\r\n\
-ping -n 2 127.0.0.1 >nul 2>&1\r\n\
+:: Wait for the running process to exit cleanly without force-killing so the\r\n\
+:: user can complete any Unsaved Changes / Save As dialogs before restart.\r\n\
+:wait_exit\r\n\
+tasklist /NH /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n\
+if not errorlevel 1 (\r\n\
+    ping -n 2 127.0.0.1 >nul 2>&1\r\n\
+    goto wait_exit\r\n\
+)\r\n\
 \r\n\
 :: Remove old backup if present\r\n\
 if exist \"%OLDEXE%\" del /f /q \"%OLDEXE%\" >nul 2>&1\r\n\
@@ -977,13 +968,13 @@ pub fn relaunch_gui(current_exe: &Path) -> Result<()> {
         // SingleInstanceLock and macOS LSMultipleInstancesProhibited do not abort the new process.
         let script = if let Some(app_path) = app_bundle {
             format!(
-                "for i in $(seq 1 60); do if ! kill -0 {pid} 2>/dev/null; then break; fi; sleep 0.05; done; sleep 0.1; open \"{app}\"",
+                "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; open \"{app}\"",
                 pid = pid,
                 app = app_path.display()
             )
         } else {
             format!(
-                "for i in $(seq 1 60); do if ! kill -0 {pid} 2>/dev/null; then break; fi; sleep 0.05; done; sleep 0.1; \"{exe}\" &",
+                "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"{exe}\" &",
                 pid = pid,
                 exe = current_exe.display()
             )
@@ -1002,10 +993,29 @@ pub fn relaunch_gui(current_exe: &Path) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let exe_str = current_exe.display().to_string();
-        let cmd = format!("timeout /t 1 /nobreak >nul & start \"\" \"{}\"", exe_str);
+        let pid = std::process::id();
+        let exe_str = strip_verbatim_prefix(current_exe).to_string_lossy().replace("/", "\\");
+        let script = format!(
+            "@echo off\r\n\
+setlocal\r\n\
+:wait_exit\r\n\
+tasklist /NH /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
+if not errorlevel 1 (\r\n\
+    ping -n 2 127.0.0.1 >nul 2>&1\r\n\
+    goto wait_exit\r\n\
+)\r\n\
+start \"\" \"{exe}\"\r\n\
+del /f /q \"%~f0\" >nul 2>&1\r\n",
+            pid = pid,
+            exe = exe_str
+        );
+        let script_path = std::env::temp_dir().join(format!("zee-relaunch-{}.bat", pid));
+        fs::write(&script_path, script)?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         Command::new("cmd")
-            .args(["/C", &cmd])
+            .args(["/C", &script_path.to_string_lossy().replace("/", "\\")])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1017,7 +1027,7 @@ pub fn relaunch_gui(current_exe: &Path) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let script = format!(
-            "for i in $(seq 1 60); do if ! kill -0 {pid} 2>/dev/null; then break; fi; sleep 0.05; done; sleep 0.1; \"{exe}\" &",
+            "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"{exe}\" &",
             pid = pid,
             exe = current_exe.display()
         );
@@ -1588,6 +1598,24 @@ mod tests {
 
         // 6. GUI relaunch must use start "" "%EXE%" after delay
         assert!(script.contains(r#"start "" "C:\Users\test\zee.exe""#));
+
+        // 7. Must wait cleanly for PID exit instead of force-killing with taskkill /F
+        //    so Unsaved Changes / Save As dialogs can complete before restart.
+        assert!(
+            !script.contains("taskkill /F"),
+            "Windows update script must not force-kill Zee while unsaved dialogs may be open"
+        );
+        assert!(script.contains(":wait_exit"));
+        assert!(script.contains(r#"tasklist /NH /FI "PID eq %PID%""#));
+
+        // 8. macOS & Unix update scripts must also wait cleanly without kill -9 "$PID"
+        let selfupdate_src = include_str!("selfupdate.rs");
+        let tests_start = selfupdate_src.find("#[cfg(test)]").expect("tests section must exist");
+        let prod_src = &selfupdate_src[..tests_start];
+        assert!(
+            !prod_src.contains("kill -9 \"$PID\""),
+            "Unix/macOS update helper scripts must not force-kill Zee while unsaved dialogs may be open"
+        );
     }
 
     #[test]

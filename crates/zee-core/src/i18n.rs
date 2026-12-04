@@ -404,6 +404,12 @@ impl I18n {
         m.insert("dialog.settings.sidebar_position".to_string(), "Sidebar Position".to_string());
         m.insert("dialog.settings.sidebar_left".to_string(), "Left".to_string());
         m.insert("dialog.settings.sidebar_right".to_string(), "Right".to_string());
+        m.insert("dialog.settings.startup_window".to_string(), "Startup Window".to_string());
+        m.insert("dialog.settings.startup_window_new".to_string(), "New File".to_string());
+        m.insert("dialog.settings.startup_window_previous".to_string(), "Previous Files".to_string());
+        m.insert("dialog.settings.startup_folder".to_string(), "Startup Folder".to_string());
+        m.insert("dialog.settings.startup_folder_home".to_string(), "Home Directory".to_string());
+        m.insert("dialog.settings.startup_folder_previous".to_string(), "Previous Folder".to_string());
         m.insert("dialog.settings.include_prerelease".to_string(), "Receive preview (test) updates".to_string());
         m.insert("dialog.settings.save_cleanup_markdown_note".to_string(), "Automatically skipped for Markdown files".to_string());
         m.insert("dialog.settings.reset_defaults".to_string(), "Reset Defaults".to_string());
@@ -722,6 +728,12 @@ impl I18n {
         m.insert("dialog.settings.sidebar_position".to_string(), "サイドバーの位置".to_string());
         m.insert("dialog.settings.sidebar_left".to_string(), "左側".to_string());
         m.insert("dialog.settings.sidebar_right".to_string(), "右側".to_string());
+        m.insert("dialog.settings.startup_window".to_string(), "起動時のウィンドウ".to_string());
+        m.insert("dialog.settings.startup_window_new".to_string(), "新規ファイル".to_string());
+        m.insert("dialog.settings.startup_window_previous".to_string(), "前回開いていたファイル".to_string());
+        m.insert("dialog.settings.startup_folder".to_string(), "起動時のフォルダ".to_string());
+        m.insert("dialog.settings.startup_folder_home".to_string(), "ホームディレクトリ".to_string());
+        m.insert("dialog.settings.startup_folder_previous".to_string(), "前回のフォルダ".to_string());
         m.insert("dialog.settings.include_prerelease".to_string(), "プレビュー版（テスト版）の更新を受け取る".to_string());
         m.insert("dialog.settings.save_cleanup_markdown_note".to_string(), "※ Markdownファイルでは自動的に無効になります".to_string());
         m.insert("dialog.settings.reset_defaults".to_string(), "初期値に戻す".to_string());
@@ -1493,6 +1505,12 @@ mod tests {
         assert_eq!(ja.get("dialog.settings.language_auto"), "自動（システム設定）");
         assert_eq!(ja.get("dialog.settings.theme"), "テーマ");
         assert_eq!(ja.get("dialog.settings.font_family"), "エディタフォント");
+        assert_eq!(ja.get("dialog.settings.startup_window"), "起動時のウィンドウ");
+        assert_eq!(ja.get("dialog.settings.startup_window_new"), "新規ファイル");
+        assert_eq!(ja.get("dialog.settings.startup_window_previous"), "前回開いていたファイル");
+        assert_eq!(ja.get("dialog.settings.startup_folder"), "起動時のフォルダ");
+        assert_eq!(ja.get("dialog.settings.startup_folder_home"), "ホームディレクトリ");
+        assert_eq!(ja.get("dialog.settings.startup_folder_previous"), "前回のフォルダ");
     }
 
     #[test]

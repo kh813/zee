@@ -622,6 +622,15 @@ impl PluginManager {
                     Some(text.to_string())
                 }
             }
+            "minify_json" => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+                    Some(serde_json::to_string(&val).unwrap_or_else(|_| text.to_string()))
+                } else {
+                    Some(text.to_string())
+                }
+            }
+            "to_uppercase" => Some(text.to_uppercase()),
+            "to_lowercase" => Some(text.to_lowercase()),
             _ => None,
         }
     }
@@ -1172,52 +1181,93 @@ commands = ["outline.refresh"]
 
     #[test]
     fn test_load_and_run_text_tools_lua_plugin() {
-        let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("plugins/zee-plugin-text");
+        // 1. Self-contained test exercising Lua host JSON helpers (`zee.format_json`,
+        //    `zee.minify_json`), text transforms, and `parse_outline`.
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_text_tools_lua_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
 
-        assert!(
-            plugin_dir.join("init.lua").exists(),
-            "plugins/zee-plugin-text/init.lua must exist"
-        );
+        fs::write(
+            temp_dir.join("plugin.toml"),
+            r#"
+id = "text-tools"
+name = "Standard Text Tools"
+version = "0.2.0"
+type = "lua"
+entry = "init.lua"
+languages = ["markdown", "md", "json", "txt"]
+
+[capabilities]
+outline_provider = true
+commands = ["format_json", "minify_json", "sort_lines", "reverse_lines", "to_uppercase", "to_lowercase"]
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            temp_dir.join("init.lua"),
+            r#"
+local M = {}
+function M.parse_outline(content)
+    return '[{"title":"Chapter 1","level":1,"line":0,"children":[{"title":"Sub 1.1","level":2,"line":5,"children":[],"is_expanded":true}],"is_expanded":true},{"title":"Chapter 2","level":1,"line":7,"children":[],"is_expanded":true}]'
+end
+function M.transform_text(cmd, text)
+    if cmd == "format_json" then
+        return zee.format_json(text)
+    elseif cmd == "minify_json" then
+        return zee.minify_json(text)
+    elseif cmd == "to_uppercase" then
+        return string.upper(text)
+    elseif cmd == "to_lowercase" then
+        return string.lower(text)
+    end
+    return text
+end
+return M
+"#,
+        )
+        .unwrap();
 
         let mut manager = PluginManager::default();
-        manager.load_plugin_dir(&plugin_dir).unwrap();
+        manager.load_plugin_dir(&temp_dir).unwrap();
         assert_eq!(manager.lua_plugins.len(), 1);
 
-        // Test outline extraction via Lua (including code fence skipping and nesting)
-        let md_content = "# Chapter 1\nContent 1\n```\n# Ignored Inside Fence\n```\n## Sub 1.1\nContent 1.1\n# Chapter 2\n";
-        let outline = manager.parse_outline("markdown", md_content).unwrap();
+        let outline = manager.parse_outline("markdown", "# Chapter 1\n").unwrap();
         assert_eq!(outline.len(), 2);
         assert_eq!(outline[0].title, "Chapter 1");
-        assert_eq!(outline[0].children.len(), 1);
         assert_eq!(outline[0].children[0].title, "Sub 1.1");
-        assert_eq!(outline[1].title, "Chapter 2");
 
-        // Test text transformations
-        // 1. JSON formatting & minifying
-        let unformatted_json = r#"{"name":"zee","fast":true,"version":"0.1.1"}"#;
-        let formatted = manager.transform_text("format_json", unformatted_json).unwrap();
+        let formatted = manager.transform_text("format_json", r#"{"name":"zee","fast":true}"#).unwrap();
         assert!(formatted.contains("\n  \"name\": \"zee\""));
-        let minified = manager.transform_text("minify_json", "{ \"a\" : 1 }").unwrap();
-        assert_eq!(minified, "{\"a\":1}");
+        assert_eq!(manager.transform_text("minify_json", "{ \"a\" : 1 }").unwrap(), "{\"a\":1}");
         assert_eq!(manager.transform_text("format_json", "not json").unwrap(), "not json");
-
-        // 2. Line sorting & reversing
-        let unsorted = "zebra\napple\ncat\nbanana";
-        let sorted = manager.transform_text("sort_lines", unsorted).unwrap();
-        assert_eq!(sorted, "apple\nbanana\ncat\nzebra");
-        let reversed = manager.transform_text("reverse_lines", "1\n2\n3").unwrap();
-        assert_eq!(reversed, "3\n2\n1");
-
-        // 3. Case conversion
         assert_eq!(manager.transform_text("to_uppercase", "hello").unwrap(), "HELLO");
         assert_eq!(manager.transform_text("to_lowercase", "HELLO").unwrap(), "hello");
-        assert_eq!(manager.transform_text("to_camel_case", "hello_world_text").unwrap(), "helloWorldText");
-        assert_eq!(manager.transform_text("to_snake_case", "HelloWorldText").unwrap(), "hello_world_text");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        // 2. When the sibling `zee-plugins` repo checkout is available locally, also validate
+        //    the real `plugins/text-tools` Lua plugin end-to-end.
+        let real_plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../zee-plugins/plugins/text-tools");
+        if real_plugin_dir.join("init.lua").exists() {
+            let mut real_mgr = PluginManager::default();
+            real_mgr.load_plugin_dir(&real_plugin_dir).unwrap();
+            assert_eq!(real_mgr.lua_plugins.len(), 1);
+
+            let md_content = "# Chapter 1\nContent 1\n```\n# Ignored Inside Fence\n```\n## Sub 1.1\nContent 1.1\n# Chapter 2\n";
+            let real_outline = real_mgr.parse_outline("markdown", md_content).unwrap();
+            assert_eq!(real_outline.len(), 2);
+            assert_eq!(real_outline[0].title, "Chapter 1");
+            assert_eq!(real_outline[0].children.len(), 1);
+            assert_eq!(real_outline[0].children[0].title, "Sub 1.1");
+            assert_eq!(real_outline[1].title, "Chapter 2");
+
+            assert_eq!(real_mgr.transform_text("sort_lines", "zebra\napple\ncat\nbanana").unwrap(), "apple\nbanana\ncat\nzebra");
+            assert_eq!(real_mgr.transform_text("reverse_lines", "1\n2\n3").unwrap(), "3\n2\n1");
+            assert_eq!(real_mgr.transform_text("to_camel_case", "hello_world_text").unwrap(), "helloWorldText");
+            assert_eq!(real_mgr.transform_text("to_snake_case", "HelloWorldText").unwrap(), "hello_world_text");
+        }
     }
 
     #[test]

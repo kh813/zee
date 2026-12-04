@@ -110,7 +110,7 @@ end
 return M
 ```
 
-実装リファレンスとして、リポジトリ同梱の `plugins/zee-plugin-text/init.lua` も参照できます。
+実装リファレンスとして、公式プラグインリポジトリの [`kh813/zee-plugins/plugins/text-tools`](https://github.com/kh813/zee-plugins/tree/main/plugins/text-tools) も参照できます。
 
 ---
 

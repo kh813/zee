@@ -72,10 +72,6 @@ impl Sidebar {
         let mut plugin_manager = zee_core::plugin::PluginManager::empty();
         if visible {
             plugin_manager.load_installed_plugins();
-            let dev_plugin_dir = PathBuf::from("plugins/zee-plugin-text");
-            if dev_plugin_dir.exists() {
-                let _ = plugin_manager.load_plugin_dir(&dev_plugin_dir);
-            }
         }
         Self {
             visible,
@@ -112,12 +108,7 @@ impl Sidebar {
     }
 
     pub fn reload_plugins(&mut self) {
-        let mut plugin_manager = zee_core::plugin::PluginManager::new();
-        let dev_plugin_dir = PathBuf::from("plugins/zee-plugin-text");
-        if dev_plugin_dir.exists() {
-            let _ = plugin_manager.load_plugin_dir(&dev_plugin_dir);
-        }
-        self.plugin_manager = plugin_manager;
+        self.plugin_manager = zee_core::plugin::PluginManager::new();
     }
 
     #[allow(dead_code)]

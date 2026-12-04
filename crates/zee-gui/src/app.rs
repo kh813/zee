@@ -1090,12 +1090,7 @@ pub fn build_native_menus(
     let manifests = if let Some(pm) = plugin_manager {
         pm.all_manifests()
     } else {
-        let mut pm = zee_core::plugin::PluginManager::new();
-        let dev_plugin_dir = std::path::PathBuf::from("plugins/zee-plugin-text");
-        if dev_plugin_dir.exists() {
-            let _ = pm.load_plugin_dir(&dev_plugin_dir);
-        }
-        pm.all_manifests()
+        zee_core::plugin::PluginManager::new().all_manifests()
     };
     if manifests.is_empty() {
         plugin_menu_items.push(MenuItem::action(i18n.get("menu.plugins.no_plugins"), NoOp {}));

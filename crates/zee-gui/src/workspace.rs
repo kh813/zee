@@ -4334,7 +4334,7 @@ mod tests {
 
     #[test]
     fn test_settings_dialog_groups_theme_language_font_in_single_row() {
-        let dialog_src = include_str!("widgets/dialog.rs");
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
 
         let row_start = dialog_src
             .find(".id(\"settings-top-dropdowns-row\")")

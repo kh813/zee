@@ -3532,6 +3532,7 @@ impl WindowView {
                     SubmenuId::OpenRecent => self.render_recent_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Syntax => self.render_syntax_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Language => self.render_language_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
+                    SubmenuId::Plugin(plugin_idx) => self.render_plugin_commands_submenu(plugin_idx, fg, hover_bg, muted_fg, cx).into_any_element(),
                 };
 
                 container = container.child(
@@ -4064,6 +4065,40 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.git.status").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_status".to_string() }, fg, hover_bg, muted_fg, cx))
     }
 
+    fn render_plugin_commands_submenu(
+        &self,
+        plugin_idx: usize,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let plugins = self.workspace.read(cx).plugin_manager.all_manifests();
+        let mut menu = div()
+            .id("plugin-submenu-scroll")
+            .flex()
+            .flex_col()
+            .max_h(px(360.0))
+            .overflow_y_scroll();
+
+        if let Some(manifest) = plugins.get(plugin_idx) {
+            for cmd in &manifest.capabilities.commands {
+                menu = menu.child(self.render_submenu_item(
+                    cmd.clone(),
+                    None,
+                    false,
+                    ExecutePluginCommand { command: cmd.clone() },
+                    fg,
+                    hover_bg,
+                    muted_fg,
+                    cx,
+                ));
+            }
+        }
+
+        menu
+    }
+
     fn render_plugins_menu(&self, fg: Rgba, hover_bg: Rgba, muted_fg: Rgba, border: Rgba, cx: &mut Context<Self>) -> impl IntoElement {
         let plugins = self.workspace.read(cx).plugin_manager.all_manifests();
         let mut menu = div()
@@ -4071,25 +4106,24 @@ impl WindowView {
             .flex_col();
 
         if plugins.is_empty() {
-            menu = menu.child(self.render_menu_item(self.i18n.get("menu.plugins.no_plugins").to_string(), None, false, false, NoOp {}, fg, hover_bg, muted_fg, cx));
+            menu = menu.child(self.render_menu_item(self.i18n.get("menu.plugins.no_plugins").to_string(), None, false, true, NoOp {}, fg, hover_bg, muted_fg, cx));
         } else {
-            for manifest in plugins {
+            // Group each plugin's commands under a nested submenu matching macOS native menus,
+            // rather than flattening every command inline under Plugins.
+            for (idx, manifest) in plugins.into_iter().enumerate() {
                 if manifest.capabilities.commands.is_empty() {
                     menu = menu.child(self.render_menu_item(format!("✓ {}", manifest.name), None, false, false, NoOp {}, fg, hover_bg, muted_fg, cx));
                 } else {
-                    for cmd in &manifest.capabilities.commands {
-                        menu = menu.child(self.render_menu_item(
-                            format!("{}: {}", manifest.name, cmd),
-                            None,
-                            false,
-                            false,
-                            ExecutePluginCommand { command: cmd.clone() },
-                            fg,
-                            hover_bg,
-                            muted_fg,
-                            cx,
-                        ));
-                    }
+                    let y_offset = 4.0 + (idx as f32) * 26.0;
+                    menu = menu.child(self.render_submenu_trigger(
+                        SubmenuId::Plugin(idx),
+                        y_offset,
+                        manifest.name.clone(),
+                        fg,
+                        hover_bg,
+                        muted_fg,
+                        cx,
+                    ));
                 }
             }
         }

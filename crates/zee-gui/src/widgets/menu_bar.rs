@@ -10,6 +10,7 @@ pub enum SubmenuId {
     OpenRecent,
     Syntax,
     Language,
+    Plugin(usize),
 }
 
 #[allow(dead_code)]

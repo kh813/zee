@@ -4695,6 +4695,72 @@ mod tests {
             "Clicking Save on an untitled buffer in Unsaved Changes must open Save As before quitting/restarting"
         );
     }
+
+    #[test]
+    fn test_windows_linux_plugins_menu_uses_nested_plugin_submenus() {
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        // 1. render_plugins_menu must nest plugin commands under SubmenuId::Plugin(idx)
+        //    rather than flattening commands inline under Plugins.
+        let plugins_menu_start = window_view_src
+            .find("fn render_plugins_menu(")
+            .expect("render_plugins_menu must exist");
+        let help_menu_start = window_view_src
+            .find("fn render_help_menu(")
+            .expect("render_help_menu must exist");
+        let plugins_menu_section = &window_view_src[plugins_menu_start..help_menu_start];
+        assert!(
+            plugins_menu_section.contains("SubmenuId::Plugin(idx)"),
+            "Windows/Linux render_plugins_menu must use SubmenuId::Plugin(idx) submenu triggers"
+        );
+        assert!(
+            !plugins_menu_section.contains("ExecutePluginCommand"),
+            "Windows/Linux render_plugins_menu must not flatten plugin commands inline"
+        );
+
+        // 2. Dropdown dispatcher must route SubmenuId::Plugin to render_plugin_commands_submenu
+        assert!(
+            window_view_src.contains("SubmenuId::Plugin(plugin_idx) => self.render_plugin_commands_submenu("),
+            "render_menu_dropdown must dispatch SubmenuId::Plugin to render_plugin_commands_submenu"
+        );
+
+        // 3. render_plugin_commands_submenu must render commands via render_submenu_item
+        let sub_start = window_view_src
+            .find("fn render_plugin_commands_submenu(")
+            .expect("render_plugin_commands_submenu must exist");
+        let sub_section = &window_view_src[sub_start..plugins_menu_start];
+        assert!(sub_section.contains("render_submenu_item("));
+        assert!(sub_section.contains("ExecutePluginCommand"));
+        assert!(
+            !sub_section.contains("render_menu_item("),
+            "render_plugin_commands_submenu must not call render_menu_item (hover would close submenu)"
+        );
+    }
+
+    #[test]
+    fn test_plugin_install_progress_feedback_and_animation_frame() {
+        use crate::widgets::dialog::Dialog;
+
+        // Pure animation frame invariants: valid spinner glyph + bounded ping-pong travel
+        let (s0, off0) = Dialog::plugin_install_progress_frame(0);
+        let (s16, off16) = Dialog::plugin_install_progress_frame(16);
+        let (s32, off32) = Dialog::plugin_install_progress_frame(32);
+        assert!(!s0.is_empty() && !s16.is_empty() && !s32.is_empty());
+        assert!((off0 - 0.0).abs() < f32::EPSILON);
+        assert!((off16 - 480.0).abs() < f32::EPSILON);
+        assert!((off32 - 0.0).abs() < f32::EPSILON);
+        for tick in 0..=64 {
+            let (glyph, offset) = Dialog::plugin_install_progress_frame(tick);
+            assert!(!glyph.is_empty());
+            assert!((0.0..=480.0).contains(&offset));
+        }
+
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(dialog_src.contains("plugin-install-progress-banner"));
+        assert!(dialog_src.contains("dialog.plugin.installing"));
+        assert!(dialog_src.contains("dialog.plugin.installing_banner"));
+        assert!(dialog_src.contains("if self.plugin_installing_id.is_some()"));
+    }
 }
 
 

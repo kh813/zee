@@ -7177,7 +7177,7 @@ dependencies = [
 
 [[package]]
 name = "zee-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7203,7 +7203,7 @@ dependencies = [
 
 [[package]]
 name = "zee-gui"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "futures",
@@ -7222,7 +7222,7 @@ dependencies = [
 
 [[package]]
 name = "zee-tui"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "arboard",

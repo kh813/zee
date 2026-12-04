@@ -80,6 +80,9 @@ pub struct Dialog {
     registry_error: Option<String>,
     plugin_show_add_repo: bool,
     plugin_new_repo_url: String,
+    plugin_installing_id: Option<String>,
+    plugin_installing_name: Option<String>,
+    plugin_install_anim_tick: usize,
     // Google Drive state
     gdrive_items: Vec<zee_core::gdrive::GDriveItem>,
     gdrive_selected_idx: usize,
@@ -178,6 +181,9 @@ impl Dialog {
             registry_error: None,
             plugin_show_add_repo: false,
             plugin_new_repo_url: String::new(),
+            plugin_installing_id: None,
+            plugin_installing_name: None,
+            plugin_install_anim_tick: 0,
             gdrive_items: Vec::new(),
             gdrive_selected_idx: 0,
             gdrive_loading: false,
@@ -384,10 +390,58 @@ impl Dialog {
         }).detach();
     }
 
-    fn start_install_from_registry(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+    /// Computes the spinner glyph and horizontal indicator offset (in px) for the
+    /// Plugin Manager's indeterminate installation progress bar.
+    pub fn plugin_install_progress_frame(tick: usize) -> (&'static str, f32) {
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        const HALF_CYCLE: usize = 16;
+        let phase = tick % (HALF_CYCLE * 2);
+        let step = if phase <= HALF_CYCLE {
+            phase
+        } else {
+            HALF_CYCLE * 2 - phase
+        };
+        let ratio = (step as f32) / (HALF_CYCLE as f32);
+        // Track is ~650px wide and indicator bar is 140px wide -> travel range 0..=480px.
+        (SPINNER[tick % SPINNER.len()], ratio * 480.0)
+    }
+
+    fn start_install_from_registry(&mut self, plugin_id: String, plugin_name: String, cx: &mut Context<Self>) {
+        // Prevent duplicate concurrent installs if the user clicks again while downloading.
+        if self.plugin_installing_id.is_some() {
+            return;
+        }
         self.registry_loading = true;
         self.registry_error = None;
+        self.plugin_restart_prompt = None;
+        self.plugin_installing_id = Some(plugin_id.clone());
+        self.plugin_installing_name = Some(plugin_name);
+        self.plugin_install_anim_tick = 0;
         cx.notify();
+
+        // Lightweight UI animation ticker that stops automatically once installation finishes.
+        cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                loop {
+                    smol::Timer::after(std::time::Duration::from_millis(100)).await;
+                    let Ok(keep_running) = this.update(&mut cx.clone(), |this, cx| {
+                        if this.plugin_installing_id.is_some() {
+                            this.plugin_install_anim_tick = this.plugin_install_anim_tick.wrapping_add(1);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }) else {
+                        break;
+                    };
+                    if !keep_running {
+                        break;
+                    }
+                }
+            }
+        }).detach();
 
         let workspace = self.workspace.clone();
         let sources = self.workspace.read(cx).config.plugin_registries.clone();
@@ -402,6 +456,8 @@ impl Dialog {
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.registry_loading = false;
+                    this.plugin_installing_id = None;
+                    this.plugin_installing_name = None;
                     if let Ok(()) = res {
                         this.plugin_restart_prompt = Some(id_clone);
                         workspace.update(cx, |w, cx| {
@@ -3657,6 +3713,63 @@ impl Dialog {
                                     .child(self.i18n.get("dialog.plugin.tab_registry").to_string())
                             )
                     )
+                    .children(self.plugin_installing_name.as_ref().map(|p_name| {
+                        let (spinner, offset_px) = Self::plugin_install_progress_frame(self.plugin_install_anim_tick);
+                        let banner_msg = self
+                            .i18n
+                            .get("dialog.plugin.installing_banner")
+                            .replace("{name}", p_name);
+                        div()
+                            .id("plugin-install-progress-banner")
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .px_3()
+                            .py_2()
+                            .bg(with_alpha(accent, 0.10))
+                            .border_1()
+                            .border_color(with_alpha(accent, 0.35))
+                            .rounded_md()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(accent)
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(spinner)
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(banner_msg)
+                                    )
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded_full()
+                                    .bg(with_alpha(fg, 0.12))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w(px(offset_px)).h_full().flex_shrink_0())
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(accent)
+                                    )
+                            )
+                    }))
                     .children(self.plugin_restart_prompt.as_ref().map(|_p_id| {
                         div()
                             .flex()
@@ -4446,6 +4559,9 @@ impl Dialog {
 
                                             let installed_ids: std::collections::HashSet<String> = plugins.iter().map(|p| p.id.clone()).collect();
                                             let install_online_label = self.i18n.get("dialog.plugin.install_online").to_string();
+                                            let installing_label = self.i18n.get("dialog.plugin.installing").to_string();
+                                            let installing_id = self.plugin_installing_id.clone();
+                                            let (spinner_glyph, _) = Self::plugin_install_progress_frame(self.plugin_install_anim_tick);
                                             div()
                                                 .flex()
                                                 .flex_col()
@@ -4453,7 +4569,10 @@ impl Dialog {
                                                 .w_full()
                                                 .children(reg_list.iter().map(|reg_p| {
                                                     let p_id = reg_p.id.clone();
+                                                    let p_name = reg_p.name.clone();
                                                     let is_installed = installed_ids.contains(&p_id);
+                                                    let is_this_installing = installing_id.as_deref() == Some(p_id.as_str());
+                                                    let any_installing = installing_id.is_some();
                                                     let type_label = match reg_p.plugin_type {
                                                         zee_core::plugin::PluginType::Lua => "Lua",
                                                         zee_core::plugin::PluginType::Theme => "Theme",
@@ -4462,6 +4581,7 @@ impl Dialog {
                                                         zee_core::plugin::PluginType::Unsupported => "Unsupported",
                                                     };
                                                     let inst_label = install_online_label.clone();
+                                                    let ing_label = format!("{} {}", spinner_glyph, installing_label);
                                                     
                                                     div()
                                                         .p_2p5()
@@ -4550,6 +4670,33 @@ impl Dialog {
                                                                         .font_weight(FontWeight::MEDIUM)
                                                                         .child("✓ Installed")
                                                                         .into_any_element()
+                                                                } else if is_this_installing {
+                                                                    div()
+                                                                        .px_2p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(with_alpha(accent, 0.2))
+                                                                        .border_1()
+                                                                        .border_color(with_alpha(accent, 0.45))
+                                                                        .text_color(accent)
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .cursor_default()
+                                                                        .child(ing_label)
+                                                                        .into_any_element()
+                                                                } else if any_installing {
+                                                                    div()
+                                                                        .px_2p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(accent)
+                                                                        .opacity(0.45)
+                                                                        .text_color(gpui::rgb(0xffffff))
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .cursor_default()
+                                                                        .child(inst_label)
+                                                                        .into_any_element()
                                                                 } else {
                                                                     div()
                                                                         .px_2p5()
@@ -4562,7 +4709,7 @@ impl Dialog {
                                                                         .cursor_pointer()
                                                                         .hover(|s| s.opacity(0.85))
                                                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                                            this.start_install_from_registry(p_id.clone(), cx);
+                                                                            this.start_install_from_registry(p_id.clone(), p_name.clone(), cx);
                                                                         }))
                                                                         .child(inst_label)
                                                                         .into_any_element()

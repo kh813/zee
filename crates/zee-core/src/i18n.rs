@@ -437,6 +437,8 @@ impl I18n {
         m.insert("dialog.plugin.install".to_string(), "Install Plugin…".to_string());
         m.insert("dialog.plugin.install_local".to_string(), "Install from File…".to_string());
         m.insert("dialog.plugin.install_online".to_string(), "Install".to_string());
+        m.insert("dialog.plugin.installing".to_string(), "Installing…".to_string());
+        m.insert("dialog.plugin.installing_banner".to_string(), "Installing {name}…".to_string());
         m.insert("dialog.plugin.loading".to_string(), "Loading plugins from registry…".to_string());
         m.insert("dialog.plugin.registry_empty".to_string(), "No plugins available in registry.".to_string());
         m.insert("dialog.plugin.open_dir".to_string(), "Open Plugins Folder".to_string());
@@ -761,6 +763,8 @@ impl I18n {
         m.insert("dialog.plugin.install".to_string(), "プラグインをインストール…".to_string());
         m.insert("dialog.plugin.install_local".to_string(), "ファイルからインストール…".to_string());
         m.insert("dialog.plugin.install_online".to_string(), "インストール".to_string());
+        m.insert("dialog.plugin.installing".to_string(), "インストール中…".to_string());
+        m.insert("dialog.plugin.installing_banner".to_string(), "{name} をインストール中…".to_string());
         m.insert("dialog.plugin.loading".to_string(), "zee-plugins からカタログを取得中…".to_string());
         m.insert("dialog.plugin.registry_empty".to_string(), "カタログにプラグインが見つかりません。".to_string());
         m.insert("dialog.plugin.open_dir".to_string(), "プラグインフォルダを開く".to_string());
@@ -1511,6 +1515,8 @@ mod tests {
         assert_eq!(ja.get("dialog.settings.startup_folder"), "起動時のフォルダ");
         assert_eq!(ja.get("dialog.settings.startup_folder_home"), "ホームディレクトリ");
         assert_eq!(ja.get("dialog.settings.startup_folder_previous"), "前回のフォルダ");
+        assert_eq!(ja.get("dialog.plugin.installing"), "インストール中…");
+        assert_eq!(ja.get("dialog.plugin.installing_banner"), "{name} をインストール中…");
     }
 
     #[test]

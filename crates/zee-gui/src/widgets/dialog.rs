@@ -877,11 +877,9 @@ impl Dialog {
                         this.gdrive_loading = false;
                         match res {
                             Ok(path) => {
+                                let i18n = this.i18n.clone();
                                 workspace.update(cx, |w, cx| {
-                                    if let Ok(editor) = zee_core::buffer::Editor::from_file(&path) {
-                                        w.add_editor(editor);
-                                        w.update_outline();
-                                    }
+                                    w.open_file_or_alert(&path, &i18n);
                                     cx.notify();
                                 });
                                 this.close(cx);
@@ -1176,24 +1174,21 @@ impl Dialog {
             }
             DialogType::FuzzyFinder => {
                 if let Some(path) = self.fuzzy_filtered_files.get(self.fuzzy_selected_idx).cloned() {
+                    let i18n = self.i18n.clone();
                     self.workspace.update(cx, |w, cx| {
-                        if let Ok(editor) = zee_core::buffer::Editor::from_file(&path) {
-                            w.add_editor(editor);
-                            w.update_outline();
-                            cx.notify();
-                        }
+                        w.open_file_or_alert(&path, &i18n);
+                        cx.notify();
                     });
                 }
             }
             DialogType::ProjectSearch => {
                 if let Some(m) = self.project_search_matches.get(self.project_search_selected_idx).cloned() {
+                    let i18n = self.i18n.clone();
                     self.workspace.update(cx, |w, cx| {
-                        if let Ok(editor) = zee_core::buffer::Editor::from_file(&m.path) {
-                            w.add_editor(editor);
+                        if w.open_file_or_alert(&m.path, &i18n) {
                             w.jump_to_line_col(m.line_number.saturating_sub(1), m.col);
-                            w.update_outline();
-                            cx.notify();
                         }
+                        cx.notify();
                     });
                 }
             }
@@ -1211,10 +1206,10 @@ impl Dialog {
                 }
                 let path = self.current_dir.join(&filename);
                 if matches!(self.dialog_type, DialogType::OpenFile) {
-                    self.workspace.update(cx, |w, _| {
-                        if let Ok(editor) = zee_core::buffer::Editor::from_file(&path) {
-                            w.add_editor(editor);
-                        }
+                    let i18n = self.i18n.clone();
+                    self.workspace.update(cx, |w, cx| {
+                        w.open_file_or_alert(&path, &i18n);
+                        cx.notify();
                     });
                 } else {
                     self.workspace.update(cx, |w, _| {

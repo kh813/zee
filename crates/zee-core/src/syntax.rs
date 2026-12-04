@@ -68,6 +68,7 @@ impl SyntaxDefinition {
             include_str!("../../../assets/syntax/javascript.toml"),
             include_str!("../../../assets/syntax/json.toml"),
             include_str!("../../../assets/syntax/latex.toml"),
+            include_str!("../../../assets/syntax/log.toml"),
             include_str!("../../../assets/syntax/lua.toml"),
             include_str!("../../../assets/syntax/makefile.toml"),
             include_str!("../../../assets/syntax/markdown.toml"),
@@ -860,7 +861,7 @@ mod tests {
         assert_eq!(first.len(), SyntaxDefinition::builtins().len());
         for expected in [
             "Batch", "C", "C++", "C#", "CSS", "Diff", "Dockerfile", "Elixir",
-            "Go", "HTML", "INI", "Java", "JavaScript", "JSON", "LaTeX", "Lua",
+            "Go", "HTML", "INI", "Java", "JavaScript", "JSON", "LaTeX", "Log", "Lua",
             "Makefile", "Markdown", "Perl", "PHP", "Plain Text", "PostScript",
             "PowerShell", "Python", "Ruby", "Rust", "Shell", "SQL", "Swift",
             "TOML", "TypeScript", "XML", "YAML",
@@ -996,6 +997,33 @@ mod tests {
         assert_eq!(diff.highlight_line("@@ -1,2 +1,3 @@\n", LineState::Normal)[0].token, TokenType::Attribute);
         assert_eq!(diff.highlight_line("+added line\n", LineState::Normal)[0].token, TokenType::String);
         assert_eq!(diff.highlight_line("-removed line\n", LineState::Normal)[0].token, TokenType::Error);
+
+        // Log (.log): diverse timestamp formats (ISO 8601, YYYYMMDD, slash, syslog, CLF) & severities
+        let log = get_hl("Log");
+        let iso_err = log.highlight_line("2026-12-04T19:18:22.123+09:00 [ERROR] NullPointerException at 192.168.1.10:8080\n", LineState::Normal);
+        assert_eq!(iso_err[0].token, TokenType::TypeName, "ISO 8601 timestamp must highlight as TypeName");
+        assert!(iso_err.iter().any(|s| s.token == TokenType::Error), "ERROR must highlight as Error");
+        assert!(iso_err.iter().any(|s| s.token == TokenType::Attribute), "IPv4:port must highlight as Attribute");
+
+        let yyyymmdd_warn = log.highlight_line("20261204 19:18:22.456 WARN retry in 250ms https://example.com/health\n", LineState::Normal);
+        assert_eq!(yyyymmdd_warn[0].token, TokenType::TypeName, "YYYYMMDD timestamp must highlight as TypeName");
+        assert!(yyyymmdd_warn.iter().any(|s| s.token == TokenType::Constant), "WARN must highlight as Constant");
+        assert!(yyyymmdd_warn.iter().any(|s| s.token == TokenType::Number), "Duration 250ms must highlight as Number");
+        assert!(yyyymmdd_warn.iter().any(|s| s.token == TokenType::Link), "URL must highlight as Link");
+
+        let compact_info = log.highlight_line("20261204 INFO POST /api/v1 status=200\n", LineState::Normal);
+        assert_eq!(compact_info[0].token, TokenType::TypeName, "Compact YYYYMMDD date must highlight as TypeName");
+        assert!(compact_info.iter().any(|s| s.token == TokenType::Function), "INFO must highlight as Function");
+        assert!(compact_info.iter().any(|s| s.token == TokenType::Keyword), "HTTP POST must highlight as Keyword");
+
+        let syslog_debug = log.highlight_line("Dec  4 19:18:22 app[42] debug: trace detail\n", LineState::Normal);
+        assert_eq!(syslog_debug[0].token, TokenType::TypeName, "Syslog timestamp must highlight as TypeName");
+        assert!(syslog_debug.iter().any(|s| s.token == TokenType::Comment), "DEBUG/TRACE must highlight as Comment");
+
+        let json_log = log.highlight_line(r#"{"ts":"2026-12-04T19:18:22Z","level":"FATAL","req":"550e8400-e29b-41d4-a716-446655440000"}"#, LineState::Normal);
+        assert!(json_log.iter().any(|s| s.token == TokenType::TypeName), "JSON log timestamp must highlight");
+        assert!(json_log.iter().any(|s| s.token == TokenType::Error), "JSON log FATAL must highlight as Error");
+        assert!(json_log.iter().any(|s| s.token == TokenType::Attribute), "JSON log UUID must highlight as Attribute");
     }
 
     #[test]

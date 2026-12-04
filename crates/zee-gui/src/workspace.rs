@@ -87,6 +87,9 @@ pub struct Workspace {
     pub viewport_metrics: EditorViewportMetrics,
     pub find_panel_visible: bool,
     pub find_panel_replace_mode: bool,
+    /// Queued `(title, message)` alert dialog to be presented by `WindowView` (e.g. when a user
+    /// attempts to open a binary file from the sidebar, file dialog, drag-and-drop, or CLI args).
+    pub pending_alert: Option<(String, String)>,
 }
 
 impl Workspace {
@@ -150,6 +153,35 @@ impl Workspace {
             viewport_metrics: EditorViewportMetrics::default(),
             find_panel_visible: false,
             find_panel_replace_mode: false,
+            pending_alert: None,
+        }
+    }
+
+    /// Queues a modal `(title, message)` alert for `WindowView` to present.
+    pub fn set_alert(&mut self, title: String, message: String) {
+        self.pending_alert = Some((title, message));
+    }
+
+    /// Takes the next queued alert, if any.
+    pub fn take_pending_alert(&mut self) -> Option<(String, String)> {
+        self.pending_alert.take()
+    }
+
+    /// Attempts to open `path` in a new/existing tab. If opening fails (e.g. a binary file
+    /// rejected by [`Editor::from_file`]), does not open a tab and queues a localized alert
+    /// via [`Self::set_alert`] so `WindowView` displays a modal alert dialog.
+    pub fn open_file_or_alert(&mut self, path: &std::path::Path, i18n: &zee_core::i18n::I18n) -> bool {
+        match Editor::from_file(path) {
+            Ok(editor) => {
+                self.add_editor(editor);
+                self.update_outline();
+                true
+            }
+            Err(err) => {
+                let (title, message) = zee_core::buffer::format_open_file_error(&err, path, i18n);
+                self.set_alert(title, message);
+                false
+            }
         }
     }
 
@@ -4229,6 +4261,69 @@ mod tests {
                 && window_view_src.contains("SyntaxDefinition::menu_names()"),
             "Windows/Linux dropdown must dispatch SubmenuId::Syntax to a dynamic scrollable render_syntax_submenu"
         );
+    }
+
+    #[test]
+    fn test_gui_open_file_or_alert_blocks_binary_and_opens_log() {
+        let tmp_dir = std::env::temp_dir().join(format!("zee_gui_binary_alert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let exe_path = tmp_dir.join("installer.exe");
+        std::fs::write(&exe_path, b"MZ\x90\x00").unwrap();
+        let dylib_path = tmp_dir.join("libcore.dylib");
+        std::fs::write(&dylib_path, &[0xCF, 0xFA, 0xED, 0xFE]).unwrap();
+        let elf_path = tmp_dir.join("my_binary");
+        std::fs::write(&elf_path, b"\x7FELF\x02\x01\x01\x00").unwrap();
+        let log_path = tmp_dir.join("runtime.log");
+        std::fs::write(&log_path, "20261204 19:18:22 ERROR failed to connect\n").unwrap();
+
+        let mut ws = Workspace::new(Config::default());
+        let i18n_ja = zee_core::i18n::I18n::load("ja");
+        let i18n_en = zee_core::i18n::I18n::load("en");
+
+        // 1. Opening .exe refuses and queues localized JA alert without opening any tab
+        assert!(!ws.open_file_or_alert(&exe_path, &i18n_ja));
+        assert_eq!(ws.editors.len(), 1);
+        assert!(ws.editors[0].path.is_none());
+        let (title, msg) = ws.take_pending_alert().expect("Alert must be queued for .exe");
+        assert_eq!(title, "バイナリファイルは開けません");
+        assert!(msg.contains("installer.exe"));
+        assert!(ws.take_pending_alert().is_none(), "Alert must be drained once taken");
+
+        // 2. Opening .dylib and extensionless ELF refuse with EN alert
+        assert!(!ws.open_file_or_alert(&dylib_path, &i18n_en));
+        let (title, msg) = ws.take_pending_alert().expect("Alert must be queued for .dylib");
+        assert_eq!(title, "Cannot Open Binary File");
+        assert!(msg.contains("libcore.dylib"));
+
+        assert!(!ws.open_file_or_alert(&elf_path, &i18n_en));
+        let (title, msg) = ws.take_pending_alert().expect("Alert must be queued for ELF");
+        assert_eq!(title, "Cannot Open Binary File");
+        assert!(msg.contains("my_binary"));
+
+        // 3. Opening .log succeeds with Log syntax active and no alert queued
+        assert!(ws.open_file_or_alert(&log_path, &i18n_en));
+        assert!(ws.take_pending_alert().is_none());
+        assert_eq!(
+            ws.active_editor()
+                .and_then(|e| e.syntax_highlighter.as_ref())
+                .map(|h| h.def.meta.name.as_str()),
+            Some("Log")
+        );
+
+        // 4. Structural guard: GUI file-open entry points wire alert display via open_file_or_alert / pending_alert
+        let window_view_src = include_str!("window_view.rs");
+        let sidebar_src = include_str!("widgets/sidebar_view.rs");
+        let dialog_src = include_str!("widgets/dialog.rs");
+        let app_src = include_str!("app.rs");
+        assert!(window_view_src.contains("take_pending_alert()"));
+        assert!(window_view_src.contains("open_file_or_alert("));
+        assert!(sidebar_src.contains("open_file_or_alert("));
+        assert!(dialog_src.contains("open_file_or_alert("));
+        assert!(app_src.contains("open_file_or_alert("));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

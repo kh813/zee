@@ -172,9 +172,8 @@ impl App {
                         buffers.push(editor);
                     }
                     Err(e) => {
-                        errors.push(i18n.get("error.failed_to_open")
-                            .replace("{path}", &target.path.display().to_string())
-                            .replace("{error}", &e.to_string()));
+                        let (_title, msg) = zee_core::buffer::format_open_file_error(&e, &target.path, &i18n);
+                        errors.push(msg);
                     }
                 }
             }
@@ -881,9 +880,10 @@ impl App {
                     self.add_buffer(editor);
                 }
                 Err(e) => {
+                    let (title, message) = zee_core::buffer::format_open_file_error(&e, &path, &self.i18n);
                     self.current_dialog = Some(Box::new(dialog::MessageDialog::new(
-                        self.i18n.get("error").to_string(),
-                        e.to_string(),
+                        title,
+                        message,
                         vec![(self.i18n.get("dialog.ok").to_string(), dialog::Action::Confirm)],
                     )));
                     self.focus = Focus::Dialog;
@@ -3118,15 +3118,27 @@ impl App {
                     zee_core::ExCommand::Edit { path, force } => {
                         if let Some(p) = path {
                             let path_buf = std::path::PathBuf::from(&p);
-                            if let Ok(mut editor) = zee_core::buffer::Editor::from_file(&path_buf) {
-                                let syntax = self.detect_syntax(&path_buf);
-                                editor.update_syntax(syntax);
-                                self.add_buffer(editor);
-                                self.recompute_layout();
-                                self.update_active_outline();
-                                self.vi_message = Some((format!("\"{}\" opened", p), false));
-                            } else {
-                                self.vi_message = Some((format!("E484: Can't open file: {}", p), true));
+                            match zee_core::buffer::Editor::from_file(&path_buf) {
+                                Ok(mut editor) => {
+                                    let syntax = self.detect_syntax(&path_buf);
+                                    editor.update_syntax(syntax);
+                                    self.add_buffer(editor);
+                                    self.recompute_layout();
+                                    self.update_active_outline();
+                                    self.vi_message = Some((format!("\"{}\" opened", p), false));
+                                }
+                                Err(e) => {
+                                    let (title, message) = zee_core::buffer::format_open_file_error(&e, &path_buf, &self.i18n);
+                                    if e.downcast_ref::<zee_core::buffer::BinaryFileError>().is_some() {
+                                        self.current_dialog = Some(Box::new(dialog::MessageDialog::new(
+                                            title,
+                                            message.clone(),
+                                            vec![(self.i18n.get("dialog.ok").to_string(), dialog::Action::Confirm)],
+                                        )));
+                                        self.focus = Focus::Dialog;
+                                    }
+                                    self.vi_message = Some((message, true));
+                                }
                             }
                         } else if force {
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
@@ -4898,10 +4910,11 @@ impl App {
                 true
             }
             Err(e) => {
+                let (title, message) = zee_core::buffer::format_open_file_error(&e, path, &self.i18n);
                 self.focus = Focus::Dialog;
                 self.current_dialog = Some(Box::new(dialog::MessageDialog::new(
-                    self.i18n.get("dialog.error").to_string(),
-                    format!("{}: {}", path.display(), e),
+                    title,
+                    message,
                     vec![(self.i18n.get("dialog.ok").to_string(), dialog::Action::Cancel)],
                 )));
                 false
@@ -10830,6 +10843,63 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn test_tui_binary_file_refused_with_alert_dialog_and_log_opens_with_syntax() {
+        let tmp_dir = std::env::temp_dir().join(format!("zee_tui_binary_alert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let dll_path = tmp_dir.join("plugin.dll");
+        std::fs::write(&dll_path, b"MZ\x90\x00").unwrap();
+        let so_path = tmp_dir.join("libz.so");
+        std::fs::write(&so_path, b"\x7FELF\x02\x01\x01\x00").unwrap();
+        let log_path = tmp_dir.join("server.log");
+        std::fs::write(&log_path, "2026-12-04 19:18:22 WARN slow query\n").unwrap();
+
+        // 1. open_path refuses .dll and presents MessageDialog
+        let mut app = App::new(vec![]).expect("App::new should succeed");
+        assert!(!app.open_path(&dll_path));
+        assert_eq!(app.buffers.len(), 1);
+        assert!(app.buffers[0].path.is_none());
+        assert_eq!(app.focus, Focus::Dialog);
+        assert!(app.current_dialog.is_some());
+
+        // 2. open_or_switch_to_file refuses .so and presents MessageDialog
+        app.focus = Focus::Editor;
+        app.current_dialog = None;
+        app.open_or_switch_to_file(so_path.clone());
+        assert_eq!(app.buffers.len(), 1);
+        assert!(app.buffers[0].path.is_none());
+        assert_eq!(app.focus, Focus::Dialog);
+        assert!(app.current_dialog.is_some());
+
+        // 3. Startup target with binary file refuses to open it and shows alert dialog
+        let startup_app = App::with_targets(vec![zee_core::cli::FileTarget {
+            path: dll_path.clone(),
+            line: None,
+            col: None,
+        }])
+        .expect("App::with_targets should succeed with alert dialog");
+        assert_eq!(startup_app.buffers.len(), 1);
+        assert!(startup_app.buffers[0].path.is_none());
+        assert_eq!(startup_app.focus, Focus::Dialog);
+        assert!(startup_app.current_dialog.is_some());
+
+        // 4. .log file opens cleanly with Log syntax highlighter
+        app.focus = Focus::Editor;
+        app.current_dialog = None;
+        assert!(app.open_path(&log_path));
+        assert_eq!(
+            app.buffers[app.active_buffer]
+                .syntax_highlighter
+                .as_ref()
+                .map(|h| h.def.meta.name.as_str()),
+            Some("Log")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

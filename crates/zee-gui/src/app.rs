@@ -293,9 +293,7 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
                                 let mut w = Workspace::new(config.clone());
                                 w.theme = theme_to_use;
                                 for path in paths {
-                                    if let Ok(editor) = zee_core::buffer::Editor::from_file(&path) {
-                                        w.add_editor(editor);
-                                    }
+                                    w.open_file_or_alert(&path, &i18n);
                                 }
                                 w
                             });
@@ -481,17 +479,16 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
                             let _ = cx.update_window(window, |any_view, window, cx| {
                                 if let Ok(view_handle) = any_view.downcast::<WindowView>() {
                                     view_handle.update(cx, |view, cx| {
-                                        view.workspace.update(cx, |w, _| {
+                                        view.workspace.update(cx, |w, cx| {
                                             for path in &paths {
                                                 if path.is_file() {
-                                                    if let Ok(editor) = zee_core::buffer::Editor::from_file(path) {
-                                                        w.add_editor(editor);
-                                                    }
+                                                    w.open_file_or_alert(path, &i18n);
                                                 } else if path.is_dir() {
                                                     w.set_root_path(path.clone());
                                                 }
                                             }
                                             w.update_outline();
+                                            cx.notify();
                                         });
                                         window.activate_window();
                                         cx.notify();
@@ -676,8 +673,7 @@ pub fn open_file_targets(targets: Vec<zee_core::cli::FileTarget>, config: Config
 
             let mut opened_any = false;
             for target in targets_to_open {
-                if let Ok(editor) = zee_core::buffer::Editor::from_file(&target.path) {
-                    w.add_editor(editor);
+                if w.open_file_or_alert(&target.path, &i18n) {
                     if let Some(line) = target.line {
                         let col = target.col.unwrap_or(1);
                         w.jump_to_line_col(line.saturating_sub(1), col.saturating_sub(1));

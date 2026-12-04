@@ -288,6 +288,14 @@ impl WindowView {
                 this.last_menu_state = current_state;
                 this.update_native_menus(cx);
             }
+            // Drain any queued Workspace alert (e.g. binary file open refusal) when no modal
+            // dialog is currently active; if a dialog is open (e.g. FuzzyFinder), it will be
+            // drained as soon as DialogEvent::Close dismisses the current dialog.
+            if this.dialog.is_none() && workspace.read(cx).pending_alert.is_some() {
+                if let Some((title, message)) = workspace.update(cx, |w, _| w.take_pending_alert()) {
+                    this.show_dialog(DialogType::Message { title, message }, None, cx);
+                }
+            }
             cx.notify();
         }).detach();
 
@@ -522,6 +530,12 @@ impl WindowView {
         // Prime Git menu cache asynchronously on startup so both macOS native menus and
         // Windows/Linux dropdown Git menus are ready without blocking the UI thread.
         view.schedule_git_menu_refresh(cx);
+        // Surface any alert queued before window creation (e.g. binary file passed via CLI/Finder)
+        if view.workspace.read(cx).pending_alert.is_some() {
+            if let Some((title, message)) = view.workspace.update(cx, |w, _| w.take_pending_alert()) {
+                view.show_dialog(DialogType::Message { title, message }, Some(window), cx);
+            }
+        }
         view
     }
 
@@ -539,6 +553,12 @@ impl WindowView {
             match event {
                 DialogEvent::Close => {
                     this.dismiss_dialog(cx);
+                    if this.workspace.read(cx).pending_alert.is_some() {
+                        if let Some((title, message)) = this.workspace.update(cx, |w, _| w.take_pending_alert()) {
+                            this.show_dialog(DialogType::Message { title, message }, None, cx);
+                            return;
+                        }
+                    }
                     
                     // Defer focus restoration to avoid re-entrancy
                     cx.spawn(|_, cx: &mut AsyncApp| {
@@ -854,6 +874,7 @@ impl WindowView {
 
     fn handle_open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
+        let i18n = self.i18n.clone();
         cx.spawn(|_, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
@@ -864,14 +885,23 @@ impl WindowView {
                 if let Some(files) = files {
                     for file in files {
                         let path = file.path().to_path_buf();
-                        if let Ok(editor) = Editor::from_file(&path) {
-                            cx.update(|cx| {
-                                workspace.update(cx, |w, cx| {
-                                    w.add_editor(editor);
-                                    cx.notify();
-                                });
+                        let res = Editor::from_file(&path);
+                        let i18n_ref = i18n.clone();
+                        cx.update(|cx| {
+                            workspace.update(cx, |w, cx| {
+                                match res {
+                                    Ok(editor) => {
+                                        w.add_editor(editor);
+                                        w.update_outline();
+                                    }
+                                    Err(err) => {
+                                        let (title, message) = zee_core::buffer::format_open_file_error(&err, &path, &i18n_ref);
+                                        w.set_alert(title, message);
+                                    }
+                                }
+                                cx.notify();
                             });
-                        }
+                        });
                     }
                 }
             }
@@ -2332,15 +2362,16 @@ impl WindowView {
     fn handle_open_recent(&mut self, action: &OpenRecent, _window: &mut Window, cx: &mut Context<Self>) {
         let path = std::path::PathBuf::from(&action.path);
         if path.exists() {
-            if let Ok(editor) = Editor::from_file(&path) {
-                self.workspace.update(cx, |w, cx| {
-                    w.add_editor(editor);
-                    w.update_outline();
-                    cx.notify();
-                });
-                self.update_native_menus(cx);
+            let i18n = self.i18n.clone();
+            let opened = self.workspace.update(cx, |w, cx| {
+                let ok = w.open_file_or_alert(&path, &i18n);
                 cx.notify();
+                ok
+            });
+            if opened {
+                self.update_native_menus(cx);
             }
+            cx.notify();
         }
     }
 
@@ -2899,18 +2930,21 @@ impl Render for WindowView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 let mut opened_any = false;
                 let mut dir_to_open = None;
+                let i18n = this.i18n.clone();
                 for path in paths.paths() {
                     if path.is_dir() {
                         if dir_to_open.is_none() {
                             dir_to_open = Some(path.clone());
                         }
-                    } else if let Ok(editor) = Editor::from_file(path) {
-                        this.workspace.update(cx, |w, cx| {
-                            w.add_editor(editor);
-                            w.update_outline();
+                    } else {
+                        let ok = this.workspace.update(cx, |w, cx| {
+                            let opened = w.open_file_or_alert(path, &i18n);
                             cx.notify();
+                            opened
                         });
-                        opened_any = true;
+                        if ok {
+                            opened_any = true;
+                        }
                     }
                 }
                 if let Some(dir) = dir_to_open {

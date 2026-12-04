@@ -4,7 +4,6 @@ use crate::workspace::{Workspace, SidebarTab};
 use crate::widgets::{led_color_to_gpui, ui_font_family, with_alpha};
 use zee_core::outline::{self, FlatOutlineItem, OutlineNode};
 use zee_core::file_tree::FlatFileItem;
-use zee_core::buffer::Editor;
 use zee_core::i18n::I18n;
 
 #[derive(Clone)]
@@ -572,12 +571,10 @@ impl SidebarView {
                                     cx.notify();
                                 });
                             } else {
+                                let i18n = this.i18n.clone();
                                 this.workspace.update(cx, |w, cx| {
-                                    if let Ok(editor) = Editor::from_file(&p) {
-                                        w.add_editor(editor);
-                                        w.update_outline();
-                                        cx.notify();
-                                    }
+                                    w.open_file_or_alert(&p, &i18n);
+                                    cx.notify();
                                 });
                             }
                         }))

@@ -327,8 +327,14 @@ impl EditorView {
                             });
                         }
                         Err(e) => {
+                            let path_buf = std::path::PathBuf::from(&p);
                             workspace.update(cx, |w, cx| {
-                                w.vi_message = Some((format!("E484: Can't open file: {}", e), true));
+                                let i18n = zee_core::i18n::I18n::load(&w.config.language);
+                                let (title, message) = zee_core::buffer::format_open_file_error(&e, &path_buf, &i18n);
+                                if e.downcast_ref::<zee_core::buffer::BinaryFileError>().is_some() {
+                                    w.set_alert(title, message.clone());
+                                }
+                                w.vi_message = Some((message, true));
                                 cx.notify();
                             });
                         }

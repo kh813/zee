@@ -31,6 +31,98 @@ use ropey::Rope;
 use crate::{Encoding, LineEnding, ViMode};
 use encoding_rs::*;
 
+/// Typed error returned when [`Editor::from_file`] refuses to open a binary file.
+///
+/// Frontends (GUI and TUI) downcast via `err.downcast_ref::<BinaryFileError>()` or call
+/// [`format_open_file_error`] to show a localized alert instead of opening garbled binary bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryFileError {
+    pub path: PathBuf,
+    pub extension: Option<String>,
+}
+
+impl BinaryFileError {
+    pub fn new(path: &Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        Self {
+            path: path.to_path_buf(),
+            extension,
+        }
+    }
+}
+
+impl std::fmt::Display for BinaryFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.path.display().to_string());
+        write!(f, "'{}' is a binary file and cannot be opened in a text editor.", name)
+    }
+}
+
+impl std::error::Error for BinaryFileError {}
+
+/// Known binary file extensions refused by [`Editor::from_file`] before reading disk contents.
+///
+/// Checked before `File::open` so accidentally clicking or dropping large executables, shared
+/// libraries, archives, or media files fails instantaneously with zero memory allocation.
+pub const BINARY_EXTENSIONS: &[&str] = &[
+    // Executables, shared libraries, compiled objects & bytecode
+    "exe", "dll", "so", "dylib", "bin", "app", "msi", "apk", "deb", "rpm", "wasm",
+    "o", "obj", "a", "lib", "pdb", "sys", "drv", "com", "elf", "macho",
+    "class", "pyc", "pyo", "pyd", "elc", "beam", "rlib", "rmeta",
+    // Raster / proprietary images (SVG is XML text and intentionally excluded)
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "icns", "tiff", "tif",
+    "psd", "ai", "heic", "heif", "avif", "raw", "cr2", "nef",
+    // Audio & video
+    "mp3", "wav", "ogg", "flac", "aac", "m4a", "wma", "opus", "aiff",
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp",
+    // Archives, packages & disk images
+    "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "7z", "rar",
+    "iso", "dmg", "pkg", "zst", "lz4", "cab", "jar", "war", "ear", "whl", "nupkg",
+    // Binary documents & office formats
+    "pdf", "doc", "docx", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx",
+    "odt", "ods", "odp", "pages", "numbers", "key",
+    // Databases, fonts & OS binary metadata
+    "db", "sqlite", "sqlite3", "parquet", "mdb", "accdb",
+    "ttf", "otf", "woff", "woff2", "eot", "ds_store",
+];
+
+/// Formats a file-open error into a localized `(title, message)` pair suitable for alert dialogs
+/// across both GUI (`DialogType::Message`) and TUI (`MessageDialog`).
+pub fn format_open_file_error(
+    err: &anyhow::Error,
+    path: &Path,
+    i18n: &crate::i18n::I18n,
+) -> (String, String) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string());
+
+    if err.downcast_ref::<BinaryFileError>().is_some() {
+        let title = i18n.get("error.binary_file_title").to_string();
+        let message = i18n
+            .get("error.binary_file_message")
+            .replace("{name}", &file_name);
+        (title, message)
+    } else {
+        let title = i18n.get("error").to_string();
+        let message = i18n
+            .get("error.failed_to_open")
+            .replace("{path}", &path.display().to_string())
+            .replace("{error}", &err.to_string());
+        (title, message)
+    }
+}
+
 /// Generates a process-unique monotonic identifier for each [`Editor`] instance.
 ///
 /// Used by asynchronous GUI operations (such as background file saves) to locate the exact
@@ -147,10 +239,88 @@ impl Editor {
         self.rope.len_lines()
     }
 
+    /// Returns `true` if `path` has a known binary extension (e.g. `.exe`, `.dll`, `.so`,
+    /// `.dylib`, `.png`, `.zip`, `.pdf`), versioned Linux shared library name (e.g. `libfoo.so.6`),
+    /// or macOS `.DS_Store` metadata filename.
+    pub fn is_binary_extension(path: &Path) -> bool {
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower_name = file_name.to_ascii_lowercase();
+            if lower_name == ".ds_store" || lower_name.contains(".so.") {
+                return true;
+            }
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lower_ext = ext.to_ascii_lowercase();
+            return BINARY_EXTENSIONS.contains(&lower_ext.as_str());
+        }
+        false
+    }
+
+    /// Sniffs the leading bytes of a file (up to 8 KiB) to detect extensionless binaries
+    /// (such as ELF / Mach-O executables or files containing NUL bytes), while explicitly
+    /// permitting valid UTF-16 LE / UTF-16 BE text files identified by their BOM.
+    pub fn is_binary_content(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        // UTF-16 text files legitimately contain NUL bytes in ASCII characters
+        if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+            return false;
+        }
+        // Well-known binary file magic signatures (for extensionless binaries)
+        const MAGIC_PREFIXES: &[&[u8]] = &[
+            b"\x7FELF",                       // Linux/Unix ELF executable / shared object
+            &[0xFE, 0xED, 0xFA, 0xCE],        // Mach-O 32-bit BE
+            &[0xFE, 0xED, 0xFA, 0xCF],        // Mach-O 64-bit BE
+            &[0xCE, 0xFA, 0xED, 0xFE],        // Mach-O 32-bit LE
+            &[0xCF, 0xFA, 0xED, 0xFE],        // Mach-O 64-bit LE
+            &[0xCA, 0xFE, 0xBA, 0xBE],        // Mach-O Universal / Java class
+            b"\0asm",                         // WebAssembly binary
+            b"\x89PNG\r\n\x1A\n",             // PNG
+            &[0xFF, 0xD8, 0xFF],              // JPEG
+            b"GIF87a",                        // GIF87a
+            b"GIF89a",                        // GIF89a
+            b"PK\x03\x04",                    // ZIP / DOCX / JAR
+            &[0x1F, 0x8B],                    // GZIP
+            b"%PDF-",                         // PDF
+            b"SQLite format 3\0",             // SQLite DB
+        ];
+        if MAGIC_PREFIXES.iter().any(|magic| bytes.starts_with(magic)) {
+            return true;
+        }
+        // Git-style NUL-byte check across the first 8 KiB
+        let sample_len = bytes.len().min(8192);
+        bytes[..sample_len].contains(&0u8)
+    }
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+
+        // Fast-path extension guard: reject known binary files before opening or allocating
+        if Self::is_binary_extension(&path) {
+            return Err(BinaryFileError::new(&path).into());
+        }
+
         let mut file = File::open(&path)?;
-        let mut bytes = Vec::new();
+
+        // Peek up to 8 KiB before reading the entire file so extensionless binaries (ELF/Mach-O)
+        // are rejected early without loading large binary payloads into memory.
+        let mut head = vec![0u8; 8192];
+        let mut head_len = 0usize;
+        while head_len < head.len() {
+            let n = file.read(&mut head[head_len..])?;
+            if n == 0 {
+                break;
+            }
+            head_len += n;
+        }
+        head.truncate(head_len);
+
+        if Self::is_binary_content(&head) {
+            return Err(BinaryFileError::new(&path).into());
+        }
+
+        let mut bytes = head;
         file.read_to_end(&mut bytes)?;
 
         let (encoding, content) = Self::decode_bytes(&bytes);
@@ -5369,6 +5539,7 @@ mod tests {
             ("app.tsx", "TypeScript"),
             ("layout.xml", "XML"),
             ("tsconfig.jsonc", "JSON"),
+            ("application.log", "Log"),
         ];
 
         for (filename, expected) in cases {
@@ -5393,6 +5564,91 @@ mod tests {
                 .unwrap_or_else(|| panic!("Expected shebang syntax '{}'", expected));
             assert_eq!(hl.def.meta.name, expected);
         }
+    }
+
+    #[test]
+    fn test_binary_file_rejection_by_extension_and_content() {
+        // 1. Extension checks (including uppercase, versioned .so.*, and .DS_Store)
+        for bin_name in [
+            "app.exe", "APP.EXE", "kernel32.dll", "libfoo.so", "libssl.so.3",
+            "libbar.dylib", "module.wasm", "image.png", "archive.zip", "doc.pdf", ".DS_Store",
+        ] {
+            assert!(
+                Editor::is_binary_extension(Path::new(bin_name)),
+                "Expected '{}' to be detected as binary extension",
+                bin_name
+            );
+        }
+        for text_name in [
+            "notes.txt", "server.log", "main.rs", "icon.svg", "README.md", "data.json", "Makefile",
+        ] {
+            assert!(
+                !Editor::is_binary_extension(Path::new(text_name)),
+                "Expected '{}' NOT to be flagged as binary extension",
+                text_name
+            );
+        }
+
+        // 2. Editor::from_file rejects binary extensions with BinaryFileError before disk I/O
+        let tmp_dir = std::env::temp_dir().join(format!("zee_test_binary_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        for ext_name in ["tool.exe", "native.dll", "libx.so", "liby.dylib"] {
+            let p = tmp_dir.join(ext_name);
+            std::fs::write(&p, b"MZ\x90\x00\x03\x00").unwrap();
+            let err = Editor::from_file(&p)
+                .err()
+                .unwrap_or_else(|| panic!("Editor::from_file must refuse '{}'", ext_name));
+            assert!(
+                err.downcast_ref::<BinaryFileError>().is_some(),
+                "Error for '{}' must downcast to BinaryFileError",
+                ext_name
+            );
+
+            // Verify localized alert formatting (EN & JA)
+            let i18n_en = crate::i18n::I18n::load("en");
+            let (title_en, msg_en) = format_open_file_error(&err, &p, &i18n_en);
+            assert_eq!(title_en, "Cannot Open Binary File");
+            assert!(msg_en.contains(ext_name));
+
+            let i18n_ja = crate::i18n::I18n::load("ja");
+            let (title_ja, msg_ja) = format_open_file_error(&err, &p, &i18n_ja);
+            assert_eq!(title_ja, "バイナリファイルは開けません");
+            assert!(msg_ja.contains(ext_name));
+        }
+
+        // 3. Extensionless ELF / Mach-O / NUL-byte binaries are rejected by header sniffing
+        let elf_path = tmp_dir.join("compiled_cli");
+        std::fs::write(&elf_path, b"\x7FELF\x02\x01\x01\x00\x00\x00").unwrap();
+        let elf_err = Editor::from_file(&elf_path).err().expect("ELF binary must be rejected");
+        assert!(elf_err.downcast_ref::<BinaryFileError>().is_some());
+
+        let macho_path = tmp_dir.join("macos_bin");
+        std::fs::write(&macho_path, &[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]).unwrap();
+        let macho_err = Editor::from_file(&macho_path).err().expect("Mach-O binary must be rejected");
+        assert!(macho_err.downcast_ref::<BinaryFileError>().is_some());
+
+        // 4. UTF-16 LE BOM text file (contains NUL bytes) MUST still open cleanly
+        let utf16_path = tmp_dir.join("utf16_notes.txt");
+        let mut utf16_bytes = vec![0xFFu8, 0xFE];
+        for unit in "hello".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&utf16_path, &utf16_bytes).unwrap();
+        let utf16_ed = Editor::from_file(&utf16_path).expect("UTF-16 LE BOM text file must be allowed");
+        assert_eq!(utf16_ed.rope.to_string(), "hello");
+
+        // 5. .log file opens cleanly with Log syntax highlighter attached
+        let log_path = tmp_dir.join("app.log");
+        std::fs::write(&log_path, "20261204 19:18:22 INFO server started\n").unwrap();
+        let log_ed = Editor::from_file(&log_path).expect(".log file must open cleanly");
+        assert_eq!(
+            log_ed.syntax_highlighter.as_ref().map(|h| h.def.meta.name.as_str()),
+            Some("Log")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

@@ -333,6 +333,8 @@ impl I18n {
         m.insert("error".to_string(), "Error".to_string());
         m.insert("error.cannot_open_dir".to_string(), "Cannot open directory: {path}".to_string());
         m.insert("error.failed_to_open".to_string(), "Failed to open {path}: {error}".to_string());
+        m.insert("error.binary_file_title".to_string(), "Cannot Open Binary File".to_string());
+        m.insert("error.binary_file_message".to_string(), "'{name}' is a binary file and cannot be opened in this text editor.".to_string());
 
         m.insert("dialog.ok".to_string(), "OK".to_string());
         m.insert("dialog.cancel".to_string(), "Cancel".to_string());
@@ -649,6 +651,8 @@ impl I18n {
         m.insert("error".to_string(), "エラー".to_string());
         m.insert("error.cannot_open_dir".to_string(), "ディレクトリは開けません: {path}".to_string());
         m.insert("error.failed_to_open".to_string(), "ファイルを読み込めませんでした {path}: {error}".to_string());
+        m.insert("error.binary_file_title".to_string(), "バイナリファイルは開けません".to_string());
+        m.insert("error.binary_file_message".to_string(), "「{name}」はバイナリファイルのため、このテキストエディタでは開けません。".to_string());
 
         m.insert("dialog.ok".to_string(), "OK".to_string());
         m.insert("dialog.cancel".to_string(), "キャンセル".to_string());

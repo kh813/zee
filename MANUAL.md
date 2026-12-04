@@ -274,8 +274,8 @@ line_height = 20.0
 
 ### Built-in Syntax Highlighting / 内蔵シンタックスハイライト対応言語一覧
 
-Zee includes built-in syntax highlighting for **33 languages / file formats** out of the box (available in both GUI and CLI without requiring network access):  
-*Zee は以下の **33種類の言語・ファイル形式** のシンタックスハイライトを標準内蔵しています（GUI版・CLI版のすべてでオフラインのまま利用できます）。*
+Zee includes built-in syntax highlighting for **34 languages / file formats** out of the box (available in both GUI and CLI without requiring network access):  
+*Zee は以下の **34種類の言語・ファイル形式** のシンタックスハイライトを標準内蔵しています（GUI版・CLI版のすべてでオフラインのまま利用できます）。*
 
 | Language / 言語 | Extensions & Filenames / 対応拡張子・ファイル名 | Comment / コメント記法 |
 | :--- | :--- | :--- |
@@ -294,6 +294,7 @@ Zee includes built-in syntax highlighting for **33 languages / file formats** ou
 | **JavaScript** | `.js`, `.mjs`, `.cjs`, `.jsx` (and `node`/`deno`/`bun` shebang) | `//`, `/* ... */` |
 | **JSON** | `.json`, `.jsonc`, `.jsonl` | — |
 | **LaTeX** | `.tex`, `.latex`, `.sty`, `.cls`, `.bib`, `.dtx` | `%` |
+| **Log** | `.log` | — |
 | **Lua** | `.lua` (and `lua` shebang) | `--`, `--[[ ... ]]` |
 | **Makefile** | `Makefile`, `makefile`, `GNUmakefile`, `.mk`, `.mak` | `#` |
 | **Markdown** | `.md`, `.markdown` | `<!-- ... -->` |

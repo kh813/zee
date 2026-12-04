@@ -1,6 +1,6 @@
 [package]
 name = "zee-tui"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license.workspace = true
 authors.workspace = true
@@ -26,4 +26,6 @@ anyhow    = { workspace = true }
 base64    = "0.22"
 unicode-width = { workspace = true }
 chrono    = { workspace = true }
-arboard   = "3.6.1"
+# Text-only OS clipboard integration; disable default `image-data` feature so CLI binaries
+# do not pull in the `image` crate (PNG/JPEG/TIFF decoders).
+arboard   = { version = "3.6.1", default-features = false }

@@ -28,17 +28,19 @@ split-debuginfo = "unpacked"
 
 [profile.release]
 strip = true
-opt-level = 3
-codegen-units = 16
-lto = "thin"
+opt-level = "s"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
 
-# Fast optimized profile for local Zee.app iteration (no ThinLTO link wait; ~4-5x faster local rebuilds)
+# Fast optimized profile for local Zee.app iteration (no LTO link wait; ~4-5x faster local rebuilds)
 [profile.release-fast]
 inherits = "release"
 opt-level = 2
 codegen-units = 256
 lto = "off"
 strip = false
+panic = "unwind"
 
 [profile.test]
 debug = 0

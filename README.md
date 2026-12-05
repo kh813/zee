@@ -219,10 +219,15 @@ word_wrap = true              # 右端折り返し
 vi_mode = false               # Vi/Vim モード
 tab_size = 4                  # タブ幅
 expand_tab = false            # タブをスペースに展開
+trim_trailing_whitespace = false  # 保存時に行末空白を削除（Markdown は自動スキップ）
+ensure_final_newline = false      # 保存時に末尾改行を付与（Markdown は自動スキップ）
 sidebar = false               # 起動時にサイドバーを開く
 sidebar_position = "right"    # サイドバー位置 ("right" または "left")
-font_size = 13.0              # GUI フォントサイズ
-line_height = 20.0            # GUI 行の高さ
+startup_window = "new"        # 起動時のウィンドウ ("new" = 新規ファイル / "previous" = 前回のファイル)
+startup_folder = "previous"   # 起動時のフォルダ ("previous" = 前回のフォルダ / "home" = ホームディレクトリ)
+font_size = 12.0              # GUI フォントサイズ
+line_height = 19.0            # GUI 行の高さ
+ui_font_size = 13.0           # GUI UIフォントサイズ
 
 [keybindings]
 # "ctrl-p" = "fuzzy_finder"

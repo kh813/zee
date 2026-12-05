@@ -3524,12 +3524,20 @@ impl WindowView {
                 // Shift long scrollable submenus (e.g. 33+ Syntax definitions) upward so the
                 // list remains visible within standard window heights on Windows and Linux.
                 let sub_top = match sub_id {
-                    SubmenuId::Syntax => px(28.0 + (y_offset - 160.0).max(0.0)),
+                    SubmenuId::Syntax => px(28.0 + (y_offset - 220.0).max(0.0)),
+                    SubmenuId::Theme
+                    | SubmenuId::ReopenWithEncoding
+                    | SubmenuId::ConvertToEncoding
+                    | SubmenuId::Language => px(28.0 + (y_offset - 120.0).max(0.0)),
                     _ => px(28.0 + (y_offset - 4.0).max(0.0)),
                 };
                 let sub_content = match sub_id {
                     SubmenuId::NewFromTemplate => self.render_templates_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::OpenRecent => self.render_recent_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
+                    SubmenuId::ReopenWithEncoding => self.render_encoding_submenu(false, fg, hover_bg, muted_fg, cx).into_any_element(),
+                    SubmenuId::ConvertToEncoding => self.render_encoding_submenu(true, fg, hover_bg, muted_fg, cx).into_any_element(),
+                    SubmenuId::LineEnding => self.render_line_ending_submenu(fg, hover_bg, muted_fg, cx).into_any_element(),
+                    SubmenuId::Theme => self.render_theme_submenu(fg, hover_bg, muted_fg, cx).into_any_element(),
                     SubmenuId::Syntax => self.render_syntax_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Language => self.render_language_submenu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                     SubmenuId::Plugin(plugin_idx) => self.render_plugin_commands_submenu(plugin_idx, fg, hover_bg, muted_fg, cx).into_any_element(),
@@ -4005,6 +4013,133 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.edit.convert_spaces_to_tabs").to_string(), None, false, !has_editor, crate::app::ConvertSpacesToTabs {}, fg, hover_bg, muted_fg, cx))
     }
 
+    fn render_encoding_submenu(
+        &self,
+        convert: bool,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current_encoding = self.workspace.read(cx).active_editor().map(|e| e.encoding);
+        let encodings = [
+            "UTF-8",
+            "UTF-8 with BOM",
+            "UTF-16 LE",
+            "UTF-16 BE",
+            "Shift-JIS",
+            "EUC-JP",
+            "ISO-2022-JP",
+            "Latin-1",
+        ];
+        let mut menu = div().flex().flex_col();
+        for enc_label in encodings {
+            let is_current = current_encoding == Some(self.parse_encoding(enc_label));
+            if convert {
+                menu = menu.child(self.render_submenu_item(
+                    enc_label.to_string(),
+                    None,
+                    is_current,
+                    ConvertToEncoding { encoding: enc_label.to_string() },
+                    fg,
+                    hover_bg,
+                    muted_fg,
+                    cx,
+                ));
+            } else {
+                menu = menu.child(self.render_submenu_item(
+                    enc_label.to_string(),
+                    None,
+                    is_current,
+                    ReopenWithEncoding { encoding: enc_label.to_string() },
+                    fg,
+                    hover_bg,
+                    muted_fg,
+                    cx,
+                ));
+            }
+        }
+        menu
+    }
+
+    fn render_line_ending_submenu(
+        &self,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current_le = self.workspace.read(cx).active_editor().map(|e| e.line_ending);
+        div()
+            .flex()
+            .flex_col()
+            .child(self.render_submenu_item(
+                zee_core::LineEnding::Lf.menu_label().to_string(),
+                None,
+                current_le == Some(zee_core::LineEnding::Lf),
+                SetLineEndingLf {},
+                fg,
+                hover_bg,
+                muted_fg,
+                cx,
+            ))
+            .child(self.render_submenu_item(
+                zee_core::LineEnding::Crlf.menu_label().to_string(),
+                None,
+                current_le == Some(zee_core::LineEnding::Crlf),
+                SetLineEndingCrlf {},
+                fg,
+                hover_bg,
+                muted_fg,
+                cx,
+            ))
+            .child(self.render_submenu_item(
+                zee_core::LineEnding::Cr.menu_label().to_string(),
+                None,
+                current_le == Some(zee_core::LineEnding::Cr),
+                SetLineEndingCr {},
+                fg,
+                hover_bg,
+                muted_fg,
+                cx,
+            ))
+    }
+
+    fn render_theme_submenu(
+        &self,
+        fg: Rgba,
+        hover_bg: Rgba,
+        muted_fg: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut menu = div()
+            .id("theme-submenu-scroll")
+            .flex()
+            .flex_col()
+            .max_h(px(360.0))
+            .overflow_y_scroll();
+
+        for theme in zee_core::theme::Theme::load_all() {
+            let display_label = if zee_core::theme::is_default_theme(&theme.meta.name) {
+                "OS Default"
+            } else {
+                &theme.meta.name
+            };
+            let is_current = zee_core::theme::is_same_theme(display_label, &self.config.theme);
+            menu = menu.child(self.render_submenu_item(
+                display_label.to_string(),
+                None,
+                is_current,
+                SetTheme { name: display_label.to_string() },
+                fg,
+                hover_bg,
+                muted_fg,
+                cx,
+            ));
+        }
+        menu
+    }
+
     fn render_view_menu(&self, fg: Rgba, hover_bg: Rgba, muted_fg: Rgba, border: Rgba, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let has_editor = ws.active_editor().is_some();
@@ -4015,19 +4150,25 @@ impl WindowView {
         div()
             .flex()
             .flex_col()
+            .child(self.render_menu_item(self.i18n.get("menu.view.sidebar").to_string(), Some("Ctrl+B"), false, false, ToggleSidebar {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_menu_item(self.i18n.get("menu.view.refresh_files").to_string(), None, false, false, RefreshFileTree {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.view.go_to_line").to_string(), None, false, !has_editor, GoToLine {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.view.zoom_in").to_string(), Some("Ctrl+="), false, false, ZoomIn {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.zoom_out").to_string(), Some("Ctrl+-"), false, false, ZoomOut {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.reset_zoom").to_string(), Some("Ctrl+0"), false, false, ResetZoom {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
-            .child(self.render_menu_item(self.i18n.get("menu.view.sidebar").to_string(), Some("Ctrl+B"), false, false, ToggleSidebar {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.line_numbers").to_string(), None, line_numbers_checked, false, ToggleLineNumbers {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.word_wrap").to_string(), None, word_wrap_checked, false, ToggleWordWrap {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.vi_mode").to_string(), None, vi_mode_checked, false, ToggleViMode {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
-            .child(self.render_submenu_trigger(SubmenuId::Syntax, 268.0, self.i18n.get("menu.view.syntax").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::Language, 294.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::ReopenWithEncoding, 274.0, self.i18n.get("menu.view.reopen_with_encoding").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::ConvertToEncoding, 300.0, self.i18n.get("menu.view.convert_to_encoding").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::LineEnding, 326.0, self.i18n.get("menu.view.line_ending").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Theme, 352.0, self.i18n.get("menu.view.theme").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Syntax, 378.0, self.i18n.get("menu.view.syntax").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Language, 404.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.app.preferences").to_string(), Some("Ctrl+,"), false, false, OpenSettings {}, fg, hover_bg, muted_fg, cx))
     }
@@ -4082,7 +4223,7 @@ impl WindowView {
             .overflow_y_scroll();
 
         if let Some(manifest) = plugins.get(plugin_idx) {
-            for cmd in &manifest.capabilities.commands {
+            for cmd in manifest.gui_plugins_menu_commands() {
                 menu = menu.child(self.render_submenu_item(
                     cmd.clone(),
                     None,
@@ -4109,9 +4250,9 @@ impl WindowView {
             menu = menu.child(self.render_menu_item(self.i18n.get("menu.plugins.no_plugins").to_string(), None, false, true, NoOp {}, fg, hover_bg, muted_fg, cx));
         } else {
             // Group each plugin's commands under a nested submenu matching macOS native menus,
-            // rather than flattening every command inline under Plugins.
+            // while plugins with their own top-level menu (e.g. git-easy) show only `✓ <name>`.
             for (idx, manifest) in plugins.into_iter().enumerate() {
-                if manifest.capabilities.commands.is_empty() {
+                if manifest.gui_plugins_menu_commands().is_empty() {
                     menu = menu.child(self.render_menu_item(format!("✓ {}", manifest.name), None, false, false, NoOp {}, fg, hover_bg, muted_fg, cx));
                 } else {
                     let y_offset = 4.0 + (idx as f32) * 26.0;

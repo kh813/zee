@@ -20,8 +20,8 @@
   - [x] Fix boundary shift between Files and Outline: add `flex_shrink_0()` to properties panel and `flex_1().min_h_0()` to tree container, keeping the divider line completely stable across tab switches
   - [x] Unify typography (12px text, 10px icons, 24px row height), indentation (`(depth * 14) + 8`), and padding (`px_3 py_2` empty state, `py_1` wrapper) between Files and Outline tabs
 - [ ] **Enhanced Code Outline & Language Support (Phase 25 計画参照)**:
-  - [ ] Support Python, Go, Rust, JSON, CSS, HTML etc. via Tree-sitter integration or WASM plugin providers
-  - [ ] Click-to-jump navigation from outline symbols to buffer location
+  - [ ] Support Python, Go, Rust, JSON, CSS, HTML etc. via Tree-sitter or Lua plugin outline providers
+  - [x] Click-to-jump navigation from outline symbols to buffer location
 
 ### Config & Ecosystem
 - [x] **Configuration Persistence (`~/.config/zee/config.toml`)**:
@@ -33,14 +33,22 @@
 
 ### Plugin System & Management
 - [x] **Plugin Directory (`~/.config/zee/plugins/`)**:
-  - [x] Core `PluginManager` scans and loads WASM plugins from `~/.config/zee/plugins/`
+  - [x] Core `PluginManager` scans and loads Lua 5.4 (`mlua`), Theme, Syntax, and Locale plugins from `~/.config/zee/plugins/` (WASM/WASI runtimes removed in v0.4.0)
 - [x] **Plugin Management UI**:
-  - [x] Dedicated modal dialog (`DialogType::PluginManager`) to list installed plugins, show capabilities (Outline, Commands), install new `.wasm` files via file picker, open plugins folder, and uninstall
+  - [x] Dedicated modal dialog (`DialogType::PluginManager`) to browse Installed & Online Registry (`zee-plugins`), install with animated progress banner, open plugins folder, and uninstall
 - [x] **Plugins Menu in Menu Bar**:
-  - [x] Top-level "Plugins" menu dynamically listing active plugins and their commands
+  - [x] Top-level "Plugins" menu dynamically listing active plugins and nested command submenus across macOS, Windows, and Linux
   - [x] Execution of plugin transforms on active buffer or selection with undo/redo support
 - [x] **Plugin Development Guide**:
-  - [x] Comprehensive developer tutorial and boilerplate reference documented in `docs/plugin_development_guide.md`
+  - [x] Comprehensive Lua 5.4 developer tutorial and boilerplate reference documented in `docs/plugin_development_guide.md`
+
+### Recent Polish Completed (v0.4.0 – v0.4.5)
+- [x] Binary file open refusal with localized modal alert dialogs across GUI and CLI
+- [x] Built-in `Log` (`.log`) syntax highlighting (34 built-in languages total) & dynamic GUI View → Syntax menu
+- [x] Windows / Linux menu bar parity (nested Open Recent, Plugins, Encoding, Line Ending, Theme, Syntax, Language submenus)
+- [x] Compact Preferences dialog (3-column Theme/Language/Font row + 2-column Startup Window/Folder dropdowns) & window-close session persistence
+- [x] Auto-update & plugin restart wait cleanly for Unsaved Changes / Save As dialogs without force-killing
+- [x] Release binary size optimization (~42–46% reduction via `lto = "fat"`, `arboard` cleanup, `toml` unification, and OS `native-certs`)
 
 ### Editing & Selection Enhancements
 - [ ] **Rectangular / Column Selection (矩形選択 - 今後予定)**:
@@ -259,8 +267,8 @@ world plugin {
   - [x] メモリ上限超過時のメモリ拡張拒否テスト (`test_store_limits_memory_allocation`)
   - [x] 非同期実行 & メッセージパッシング応答テスト (`test_async_command_execution`)
   - [x] 設計書 & 進捗記録の作成 (`docs/wasm_plugin_system_design.md`)
-- [ ] **Step 4**: Manifest 権限モデルおよび WASI preopen によるセキュリティサンドボックスを適用。
-- [ ] **Step 5**: SDK（`zee-plugin-sdk`）とテンプレートを整備し、コミュニティへ公開。
+- [ ] **Step 4 (Lua 5.4 移行に伴い再設計予定)**: Lua プラグイン向けの権限・セキュリティガイドライン整備（旧 WASM/WASI 設計は v0.4.0 でアーカイブ済み）。
+- [ ] **Step 5 (Lua 5.4 移行に伴い再設計予定)**: `zee-plugins` 向け Lua スターターテンプレート整備。
 
 ## Phase 22: GUI Font & Spacing and Theme Customization
 - [x] **GUI Font & Typography Customization (`zee-gui`)**:

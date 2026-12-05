@@ -4735,6 +4735,16 @@ mod tests {
             !sub_section.contains("render_menu_item("),
             "render_plugin_commands_submenu must not call render_menu_item (hover would close submenu)"
         );
+
+        // 4. Both macOS and Windows/Linux GUI Plugins menus must filter through
+        //    manifest.gui_plugins_menu_commands() so git-easy shows as `✓ Git Easy` only.
+        assert!(plugins_menu_section.contains("gui_plugins_menu_commands()"));
+        assert!(sub_section.contains("gui_plugins_menu_commands()"));
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(
+            app_src.contains("manifest.gui_plugins_menu_commands()"),
+            "macOS native Plugins menu must filter through gui_plugins_menu_commands()"
+        );
     }
 
     #[test]
@@ -4760,6 +4770,60 @@ mod tests {
         assert!(dialog_src.contains("dialog.plugin.installing"));
         assert!(dialog_src.contains("dialog.plugin.installing_banner"));
         assert!(dialog_src.contains("if self.plugin_installing_id.is_some()"));
+    }
+
+    #[test]
+    fn test_windows_linux_view_menu_parity_with_macos() {
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        let view_start = window_view_src
+            .find("fn render_view_menu(")
+            .expect("render_view_menu must exist");
+        let git_start = window_view_src
+            .find("fn render_git_menu(")
+            .expect("render_git_menu must exist");
+        let view_section = &window_view_src[view_start..git_start];
+
+        // View menu on Windows/Linux must include RefreshFileTree and all nested submenus matching macOS
+        for expected in [
+            "RefreshFileTree {}",
+            "SubmenuId::ReopenWithEncoding",
+            "SubmenuId::ConvertToEncoding",
+            "SubmenuId::LineEnding",
+            "SubmenuId::Theme",
+            "SubmenuId::Syntax",
+            "SubmenuId::Language",
+        ] {
+            assert!(
+                view_section.contains(expected),
+                "Windows/Linux render_view_menu missing macOS parity item: {}",
+                expected
+            );
+        }
+
+        // Dispatcher must route every View submenu ID
+        for dispatch in [
+            "SubmenuId::ReopenWithEncoding => self.render_encoding_submenu(false,",
+            "SubmenuId::ConvertToEncoding => self.render_encoding_submenu(true,",
+            "SubmenuId::LineEnding => self.render_line_ending_submenu(",
+            "SubmenuId::Theme => self.render_theme_submenu(",
+        ] {
+            assert!(
+                window_view_src.contains(dispatch),
+                "render_menu_dropdown missing dispatch for {}",
+                dispatch
+            );
+        }
+
+        // None of the new submenu renderers may call render_menu_item (whose hover closes the submenu)
+        let enc_start = window_view_src
+            .find("fn render_encoding_submenu(")
+            .expect("render_encoding_submenu must exist");
+        let new_submenus_section = &window_view_src[enc_start..view_start];
+        assert!(
+            !new_submenus_section.contains("render_menu_item("),
+            "View submenu renderers must use render_submenu_item rather than render_menu_item"
+        );
     }
 }
 

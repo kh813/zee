@@ -65,6 +65,28 @@ impl PluginManifest {
             || self.description.as_ref().map(|d| d.to_lowercase().contains("experimental")).unwrap_or(false)
             || self.id == "git-easy"
     }
+
+    /// Returns true if this manifest represents the Git Easy plugin (which receives a
+    /// dedicated localized top-level `Git` menu in the GUI).
+    pub fn is_git_easy(&self) -> bool {
+        self.id == "git-easy"
+            || self.name == "Git Easy"
+            || self.name.starts_with("Git Easy")
+            || self.capabilities.commands.iter().any(|c| c.starts_with("git_easy_"))
+    }
+
+    /// Returns the commands to display in the generic GUI `Plugins` menu submenu.
+    ///
+    /// Returns an empty slice for `git-easy` because the GUI already exposes all of its
+    /// commands with localized labels and repository/file context guards under the dedicated
+    /// top-level `Git` menu; the `Plugins` menu instead shows a simple `✓ Git Easy` status entry.
+    pub fn gui_plugins_menu_commands(&self) -> &[String] {
+        if self.is_git_easy() {
+            &[]
+        } else {
+            &self.capabilities.commands
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,6 +271,28 @@ impl RegistryPlugin {
             || self.name.to_lowercase().contains("experimental")
             || self.description.as_ref().map(|d| d.to_lowercase().contains("experimental")).unwrap_or(false)
             || self.id == "git-easy"
+    }
+
+    /// Returns true if this manifest represents the Git Easy plugin (which receives a
+    /// dedicated localized top-level `Git` menu in the GUI).
+    pub fn is_git_easy(&self) -> bool {
+        self.id == "git-easy"
+            || self.name == "Git Easy"
+            || self.name.starts_with("Git Easy")
+            || self.capabilities.commands.iter().any(|c| c.starts_with("git_easy_"))
+    }
+
+    /// Returns the commands to display in the generic GUI `Plugins` menu submenu.
+    ///
+    /// Returns an empty slice for `git-easy` because the GUI already exposes all of its
+    /// commands with localized labels and repository/file context guards under the dedicated
+    /// top-level `Git` menu; the `Plugins` menu instead shows a simple `✓ Git Easy` status entry.
+    pub fn gui_plugins_menu_commands(&self) -> &[String] {
+        if self.is_git_easy() {
+            &[]
+        } else {
+            &self.capabilities.commands
+        }
     }
 }
 
@@ -451,12 +495,7 @@ impl PluginManager {
 
     /// Check if Git Easy plugin is installed and loaded
     pub fn has_git_easy(&self) -> bool {
-        self.all_manifests().iter().any(|m| {
-            m.id == "git-easy"
-                || m.name == "Git Easy"
-                || m.name.starts_with("Git Easy")
-                || m.capabilities.commands.iter().any(|c| c.starts_with("git_easy_"))
-        })
+        self.all_manifests().iter().any(|m| m.is_git_easy())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1703,6 +1742,53 @@ commands = [
 
             let _ = fs::remove_dir_all(&temp_dir);
         }
+    }
+
+    #[test]
+    fn test_git_easy_omits_gui_plugins_submenu_while_other_plugins_keep_commands() {
+        let git_easy = PluginManifest {
+            id: "git-easy".to_string(),
+            name: "Git Easy".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            plugin_type: PluginType::Lua,
+            entry: Some("init.lua".to_string()),
+            author: None,
+            homepage: None,
+            languages: vec!["*".to_string()],
+            capabilities: PluginCapabilities {
+                outline_provider: false,
+                commands: vec!["git_easy_snapshot".to_string(), "git_easy_status".to_string()],
+            },
+            experimental: true,
+        };
+        assert!(git_easy.is_git_easy());
+        assert!(
+            git_easy.gui_plugins_menu_commands().is_empty(),
+            "git-easy should render as a simple status item in GUI Plugins menu (dedicated Git menu owns its commands)"
+        );
+
+        let text_tools = PluginManifest {
+            id: "text-tools".to_string(),
+            name: "Text Tools".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            plugin_type: PluginType::Lua,
+            entry: Some("init.lua".to_string()),
+            author: None,
+            homepage: None,
+            languages: vec!["*".to_string()],
+            capabilities: PluginCapabilities {
+                outline_provider: false,
+                commands: vec!["to_uppercase".to_string(), "format_json".to_string()],
+            },
+            experimental: false,
+        };
+        assert!(!text_tools.is_git_easy());
+        assert_eq!(
+            text_tools.gui_plugins_menu_commands(),
+            &["to_uppercase".to_string(), "format_json".to_string()]
+        );
     }
 }
 

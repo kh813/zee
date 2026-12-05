@@ -1273,11 +1273,12 @@ pub fn build_native_menus(
         plugin_menu_items.push(MenuItem::action(i18n.get("menu.plugins.no_plugins"), NoOp {}));
     } else {
         for manifest in manifests {
-            if manifest.capabilities.commands.is_empty() {
+            let menu_commands = manifest.gui_plugins_menu_commands();
+            if menu_commands.is_empty() {
                 plugin_menu_items.push(MenuItem::action(format!("✓ {}", manifest.name), NoOp {}));
             } else {
                 let mut cmd_items = Vec::new();
-                for cmd in &manifest.capabilities.commands {
+                for cmd in menu_commands {
                     cmd_items.push(MenuItem::action(
                         cmd.clone(),
                         ExecutePluginCommand { command: cmd.clone() },

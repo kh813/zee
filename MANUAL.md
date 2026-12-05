@@ -251,8 +251,9 @@ tab_size = 4
 # Expand tabs to spaces / タブをスペースに展開
 expand_tab = false
 
-# Automatically trim whitespace and ensure trailing newline on save / 保存時自動整形
-format_on_save = false
+# Save-time cleanup (automatically skipped for Markdown files) / 保存時クリーンアップ（Markdown は自動スキップ）
+trim_trailing_whitespace = false
+ensure_final_newline = false
 
 # Open sidebar by default / 起動時にサイドバーを開く
 sidebar = false
@@ -260,9 +261,16 @@ sidebar = false
 # Sidebar dock position ("right" or "left") / サイドバー位置
 sidebar_position = "right"
 
-# Font size and line height for GUI editor / GUIフォントサイズ
-font_size = 13.0
-line_height = 20.0
+# Startup window & folder behavior (GUI) / 起動時のウィンドウ・フォルダ設定（GUI）
+# startup_window: "new" (New File, default) or "previous" (Previous Files)
+# startup_folder: "previous" (Previous Folder, default) or "home" (Home Directory)
+startup_window = "new"
+startup_folder = "previous"
+
+# Font size and line height for GUI editor / GUIフォントサイズ・行の高さ・UIフォントサイズ
+font_size = 12.0
+line_height = 19.0
+ui_font_size = 13.0
 
 # Keybinding Overrides / キーバインドの自由カスタマイズ
 [keybindings]

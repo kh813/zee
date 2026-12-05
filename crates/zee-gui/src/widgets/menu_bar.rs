@@ -8,6 +8,10 @@ use crate::widgets::{ui_font_family, with_alpha};
 pub enum SubmenuId {
     NewFromTemplate,
     OpenRecent,
+    ReopenWithEncoding,
+    ConvertToEncoding,
+    LineEnding,
+    Theme,
     Syntax,
     Language,
     Plugin(usize),

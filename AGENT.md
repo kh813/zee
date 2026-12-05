@@ -4,23 +4,22 @@ This document outlines mandatory development rules and standards for AI coding a
 
 ---
 
-## 1. Mandatory Bugfix Regression Testing & Auto-Improvement (バグ修正時の再発防止テスト自動調査・追加・既存コード改善)
+## 1. Mandatory Bugfix Regression Testing & Compile-Time Prevention (バグ修正時の再発防止テストとコンパイル時検出)
 
 Whenever an issue or bug is reported, discovered, and fixed, **proactively perform the following workflow without waiting for the user to ask for tests**:
 
-1. **Investigate Whether Regression Tests Should Be Written (テスト要否の自動調査)**:
-   - Analyze the root cause of the bug and determine whether automated tests can reproduce the failure and guard against future regressions.
+1. **One Bug Fixed → Add Regression Protection (バグ1件ごとに再発防止テストを追加)**:
+   - Analyze the root cause of the bug and add an automated test that reproduces the failure and guards against future regressions.
    - Check existing test coverage across **all relevant layers (`zee-core`, `zee-gui`, `zee-tui`)** — including whether the same class of bug could also happen in the sibling frontend (e.g., if a bug is fixed in GUI, check whether CLI/TUI needs an equivalent regression test, and vice versa).
-2. **Automatically Add Tests & Improve Existing Code (テストの自動追加と既存コードの改善)**:
-   - Whenever the investigation concludes that tests should be written, **automatically add the regression test(s) as part of the bugfix task** instead of leaving it to a follow-up request.
+   - **Pragmatic exception for trivial changes**: Purely trivial edits that are not worth testing (e.g., typo fixes, minor label/copy tweaks, cosmetic spacing/color adjustments, or truly untestable static assets/OS-WM quirks) do **not** require forced boilerplate tests. When skipping tests on a bugfix, briefly state why.
+2. **Catch Bugs at Compile Time & Test Time First (コンパイル時・テスト時での早期発見を優先)**:
+   - Prefer **compile-time invariants** whenever feasible: narrow types/enums with exhaustive `match`, pass required handles/contexts explicitly (e.g., `window: &mut Window` instead of silently failing re-entrant `cx.active_window()`/`cx.update_window()` lookups), and keep `cargo check --workspace --all-targets` warning-free across macOS and Windows cross-checks so broken wiring fails to compile immediately.
    - **Proactively improve existing code for testability and robustness**:
      - If the buggy logic is embedded inside a monolithic or tightly-coupled function (such as GPUI/TUI rendering), extract pure/testable helper functions (preserving existing behavior) so the exact logic can be unit-tested directly.
      - If existing tests are fragile, incomplete, or lack cross-platform/concurrency safety (e.g., CRLF line endings on Windows, parallel environment-variable races), improve and harden those existing tests as well.
    - Where applicable, mirror or port regression tests across both GUI (`zee-gui`) and CLI/TUI (`zee-tui`) so neither frontend silently regresses.
 3. **Workspace-Wide Verification (全体検証)**:
    - Always run `cargo test --workspace` (and `./scripts/verify-all-targets.sh` before pushing) and verify that 100% of the tests pass before finishing a task or initiating a release.
-4. **No Unverified Fixes (例外の明示)**:
-   - A bugfix is not complete without passing regression tests, unless the investigation confirms it is genuinely untestable in automated runs (e.g., static icon assets, OS window-manager quirks, or external CI runner behavior), in which case state why briefly.
 
 ---
 
@@ -192,14 +191,17 @@ Because high-level specifications (`app_specs.md`, `MANUAL.md`) do not capture l
 
 ---
 
-## 10. Automated Testing as Primary Bug Prevention Across All OSes (全環境自動テストによるバグ予防原則)
+## 10. Automated Testing & Compile-Time Guards as Primary Bug Prevention Across All OSes (コンパイル時チェックと自動テストによるバグ予防原則)
 
-Manual QA cannot be performed on every target environment (macOS GUI, Windows GUI, Linux CLI, and future Linux GUI) for every change. Therefore, **comprehensive automated tests executed during local verification, CI, and pre-release builds are the primary defense against regressions**:
+Manual QA cannot be performed on every target environment (macOS GUI, Windows GUI, Linux CLI, and future Linux GUI) for every change. Therefore, **strong compile-time guarantees and comprehensive automated tests executed during local verification, CI, and pre-release builds are the primary defense against bugs and regressions**:
 
-- **Extract & Test Everything Testable**:
-  - Whenever fixing a bug or implementing core functionality (file I/O, async save state machines, caching, search/replace, cursor/IME rendering, dialogs, menu sync), factor state transitions and decision logic into pure/headless-testable structs or functions and write thorough unit tests covering normal paths, edge cases, and concurrency/reentrancy scenarios.
-- **Structural Regression Guards for UI/Platform Wiring**:
-  - For behaviors wired inside GPUI/AppKit/Win32 event handlers that cannot be driven in headless unit tests, add structural regression guard tests verifying that prohibited patterns (e.g., synchronous `git` process calls or blocking file I/O on the UI main thread, unguarded modal dialogs, missing `cx.notify()`) are never reintroduced.
+- **Shift Bugs Left to Compile Time (コンパイル時で防げるバグは型とコンパイラで潰す)**:
+  - Design APIs so invalid states or re-entrant calls cannot compile silently (e.g., passing `window: &mut Window` directly to UI actions instead of calling `cx.dispatch_action`/`cx.update_window` while a window is borrowed, using exhaustive enum `match` instead of stringly-typed branches where practical, and keeping `--all-targets` compilation clean for both macOS and Windows).
+- **Continuously Enrich Unit & Regression Tests (バグ修正ごとにテストを充実させる)**:
+  - Whenever fixing a bug or implementing core functionality (file I/O, async save state machines, session persistence, caching, search/replace, cursor/IME rendering, dialogs, menu sync), factor state transitions and decision logic into pure/headless-testable structs or functions and write thorough unit tests covering normal paths, edge cases, and concurrency/reentrancy scenarios.
+  - Skip tests only for genuinely trivial changes (e.g., typos, minor copy tweaks, purely cosmetic layout adjustments).
+- **Structural Regression Guards for UI/Platform Wiring (UI・プラットフォーム結線の構造ガード)**:
+  - For behaviors wired inside GPUI/AppKit/Win32 event handlers that cannot be driven in headless unit tests, add structural regression guard tests verifying that prohibited patterns (e.g., synchronous `git` process calls or blocking file I/O on the UI main thread, `cx.dispatch_action` inside window input handlers causing GPUI re-entrancy, unguarded empty-session overwrites, `std::process::exit` bypassing Unsaved Changes dialogs, or missing `cx.notify()`) are never reintroduced.
 - **Build-Time / Pre-Release Gate**:
-  - Every change must pass `./scripts/verify-all-targets.sh` locally (macOS full test suite + Windows cross-target check + Linux Docker test suite) and full multi-OS GitHub Actions CI before release.
+  - Every change must pass `./scripts/verify-all-targets.sh` locally (macOS full test suite + Windows cross-target `--all-targets` check + Linux Docker test suite) and full multi-OS GitHub Actions CI before release.
 

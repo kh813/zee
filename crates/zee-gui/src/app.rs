@@ -779,6 +779,7 @@ impl Global for PendingRestartState {}
 
 pub fn set_pending_restart(kind: PendingRestartKind, cx: &mut App) {
     cx.set_global(PendingRestartState { kind });
+    cx.refresh_windows();
 }
 
 pub fn pending_restart_kind(cx: &App) -> PendingRestartKind {

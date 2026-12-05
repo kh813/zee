@@ -458,6 +458,8 @@ impl I18n {
         m.insert("dialog.plugin.installed_notice".to_string(), "Installed and reloaded plugin '{name}'.".to_string());
         m.insert("dialog.plugin.installed_local_notice".to_string(), "Plugin installed and reloaded.".to_string());
         m.insert("dialog.plugin.uninstalled_notice".to_string(), "Uninstalled plugin '{name}' and refreshed menus.".to_string());
+        m.insert("banner.update_pending_restart".to_string(), "Update downloaded and ready to apply. Restart Zee to finish updating.".to_string());
+        m.insert("banner.update_restart_now".to_string(), "Restart Now".to_string());
 
         m.insert("menu.git".to_string(), "Git".to_string());
         m.insert("menu.git.snapshot".to_string(), "Take Snapshot".to_string());
@@ -794,6 +796,8 @@ impl I18n {
         m.insert("dialog.plugin.installed_notice".to_string(), "プラグイン「{name}」をインストールし、反映しました。".to_string());
         m.insert("dialog.plugin.installed_local_notice".to_string(), "プラグインをインストールし、反映しました。".to_string());
         m.insert("dialog.plugin.uninstalled_notice".to_string(), "プラグイン「{name}」をアンインストールし、反映しました。".to_string());
+        m.insert("banner.update_pending_restart".to_string(), "アップデートの準備が完了しています。再起動して適用してください。".to_string());
+        m.insert("banner.update_restart_now".to_string(), "今すぐ再起動".to_string());
 
         m.insert("menu.git".to_string(), "Git".to_string());
         m.insert("menu.git.snapshot".to_string(), "📸 スナップショット (Snapshot)".to_string());

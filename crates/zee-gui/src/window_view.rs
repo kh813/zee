@@ -630,7 +630,29 @@ impl WindowView {
                                     _ => None,
                                 };
                                 let Some(path) = chosen_path else {
-                                    // User cancelled Save As — abort follow-up close/quit intent.
+                                    // User cancelled Save As:
+                                    // - If an auto-update restart is waiting on exit, immediately
+                                    //   re-open the Unsaved Changes dialog so the user can choose
+                                    //   another filename, Don't Save, or explicitly Cancel back to
+                                    //   the editor (where the persistent restart banner remains visible).
+                                    // - Otherwise, restore keyboard focus to the editor cleanly.
+                                    let _ = cx.update(|cx| {
+                                        let update_pending = crate::app::pending_restart_kind(cx)
+                                            == crate::app::PendingRestartKind::AfterUpdate;
+                                        if intent == UnsavedChangesIntent::Quit && update_pending {
+                                            cx.dispatch_action(&Quit {});
+                                        } else if let Some(window_handle) = cx.active_window() {
+                                            let _ = cx.update_window(window_handle, |any_view, window, cx| {
+                                                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                                                    view_handle.update(cx, |view, cx| {
+                                                        view.editor.update(cx, |editor, cx| {
+                                                            editor.focus_handle.focus(window, cx);
+                                                        });
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
                                     return;
                                 };
                                 this_weak
@@ -3147,9 +3169,80 @@ impl WindowView {
 
         container
             .child(self.tab_bar.clone())
+            .children(self.render_update_pending_banner(cx))
             .child(self.find_panel.clone())
             .child(main_area)
             .child(self.status_bar.clone())
+    }
+
+    /// Persistent non-blocking banner shown whenever an auto-update has been staged and is
+    /// waiting for Zee to exit (e.g. if the user dismissed an Unsaved Changes dialog to finish
+    /// editing before restarting). Clicking "Restart Now" dispatches `Quit` via
+    /// `window.dispatch_action` (deferred, avoiding GPUI window re-entrancy).
+    fn render_update_pending_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if crate::app::pending_restart_kind(cx) != crate::app::PendingRestartKind::AfterUpdate {
+            return None;
+        }
+        let (fg, accent, border_color) = {
+            let theme = &self.workspace.read(cx).theme;
+            (
+                crate::widgets::led_color_to_gpui(theme.ui.panel_fg),
+                crate::widgets::led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.ui.menu_item_active_fg)),
+                with_alpha(crate::widgets::led_color_to_gpui(theme.editor.line_number), 0.35),
+            )
+        };
+        let msg = self.i18n.get("banner.update_pending_restart").to_string();
+        let restart_label = self.i18n.get("banner.update_restart_now").to_string();
+
+        Some(
+            div()
+                .w_full()
+                .h(px(30.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(with_alpha(accent, 0.14))
+                .border_b_1()
+                .border_color(border_color)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(accent)
+                                .font_weight(FontWeight::BOLD)
+                                .child("⬆")
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(msg)
+                        )
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(accent)
+                        .text_color(gpui::rgb(0xffffff))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(Box::new(Quit {}), cx);
+                        }))
+                        .child(restart_label)
+                )
+        )
     }
 
     fn render_tab_context_menu(

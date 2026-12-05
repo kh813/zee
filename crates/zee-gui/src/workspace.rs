@@ -5046,6 +5046,56 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_update_save_as_cancel_reprompts_and_shows_pending_restart_banner() {
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        // 1. Cancelling Save As from Unsaved Changes must re-prompt Quit when AfterUpdate is
+        //    active, and otherwise restore focus to the editor (never silently leave focus lost).
+        let cancel_start = window_view_src
+            .find("let Some(path) = chosen_path else {")
+            .expect("Save As cancellation handler must exist in window_view.rs");
+        let cancel_end = window_view_src[cancel_start..]
+            .find("return;\n                                };")
+            .map(|o| cancel_start + o + 40)
+            .expect("Save As cancellation handler must terminate with return");
+        let cancel_section = &window_view_src[cancel_start..cancel_end];
+        assert!(
+            cancel_section.contains("PendingRestartKind::AfterUpdate")
+                && cancel_section.contains("cx.dispatch_action(&Quit {})"),
+            "Cancelling Save As during PendingRestartKind::AfterUpdate must re-open the Unsaved Changes dialog"
+        );
+        assert!(
+            cancel_section.contains("editor.focus_handle.focus(window, cx)"),
+            "Cancelling Save As outside an update must restore keyboard focus to the editor"
+        );
+
+        // 2. Persistent non-blocking banner must render while PendingRestartKind::AfterUpdate is
+        //    active and dispatch Quit via `window.dispatch_action` (re-entrancy safe).
+        let banner_start = window_view_src
+            .find("fn render_update_pending_banner(")
+            .expect("render_update_pending_banner must exist in window_view.rs");
+        let banner_end = window_view_src[banner_start..]
+            .find("fn render_tab_context_menu(")
+            .map(|o| banner_start + o)
+            .expect("render_tab_context_menu must follow render_update_pending_banner");
+        let banner_section = &window_view_src[banner_start..banner_end];
+        assert!(
+            banner_section.contains("PendingRestartKind::AfterUpdate")
+                && banner_section.contains("banner.update_pending_restart")
+                && banner_section.contains("banner.update_restart_now")
+                && banner_section.contains("window.dispatch_action(Box::new(Quit {}), cx)"),
+            "Pending update restart banner must render localized text and dispatch Quit safely via window.dispatch_action"
+        );
+
+        let i18n_en = zee_core::I18n::load("en");
+        assert!(i18n_en.get("banner.update_pending_restart").contains("Restart"));
+        assert_eq!(i18n_en.get("banner.update_restart_now"), "Restart Now");
+        let i18n_ja = zee_core::I18n::load("ja");
+        assert!(i18n_ja.get("banner.update_pending_restart").contains("再起動"));
+        assert_eq!(i18n_ja.get("banner.update_restart_now"), "今すぐ再起動");
+    }
 }
 
 

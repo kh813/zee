@@ -3634,7 +3634,7 @@ mod tests {
         let untitled_md_cursor_before = ws.active_editor().unwrap().cursor;
         ws.save_as_active_editor(&untitled_md_path).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&untitled_md_path).unwrap(),
+            std::fs::read_to_string(&untitled_md_path).unwrap().replace("\r\n", "\n"),
             md_content,
             "First Save As from untitled plain text to .md must preserve '- ' and trailing spaces without newline"
         );
@@ -3646,12 +3646,13 @@ mod tests {
         ws.new_tab();
         {
             let ed = ws.active_editor_mut().unwrap();
+            assert_eq!(ed.line_ending, zee_core::LineEnding::os_default());
             ed.insert(0, "package main   \nfunc main() {} ");
         }
         let go_line_before = ws.active_editor().unwrap().char_to_line_col(ws.active_editor().unwrap().cursor).0;
         ws.save_as_active_editor(&untitled_go_path).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&untitled_go_path).unwrap(),
+            std::fs::read_to_string(&untitled_go_path).unwrap().replace("\r\n", "\n"),
             "package main\nfunc main() {}\n"
         );
         assert_eq!(
@@ -3852,18 +3853,24 @@ mod tests {
         std::fs::write(&existing_file, "# hi").unwrap();
 
         // 1. Existing file uses its parent dir + filename
-        let (dir, name) = resolve_save_prompt_defaults(Some(&existing_file), &temp_dir, true);
+        let (dir, name) = resolve_save_prompt_defaults(Some(&existing_file), None, &temp_dir, true);
         assert_eq!(dir, sub_dir);
         assert_eq!(name.as_deref(), Some("memo.md"));
 
-        // 2. Untitled buffer uses workspace root + no suggested name
-        let (dir, name) = resolve_save_prompt_defaults(None, &temp_dir, true);
+        // 2. Untitled buffer uses workspace root + default untitled.txt (or active syntax extension)
+        let (dir, name) = resolve_save_prompt_defaults(None, None, &temp_dir, true);
         assert_eq!(dir, temp_dir);
-        assert_eq!(name, None);
+        assert_eq!(name.as_deref(), Some("untitled.txt"));
+
+        let md_def = zee_core::syntax::SyntaxDefinition::find_by_name("Markdown").expect("Markdown syntax");
+        let md_hl = zee_core::syntax::SyntaxHighlighter::new(md_def).expect("Markdown highlighter");
+        let (dir, name) = resolve_save_prompt_defaults(None, Some(&md_hl), &temp_dir, true);
+        assert_eq!(dir, temp_dir);
+        assert_eq!(name.as_deref(), Some("untitled.md"));
 
         // 3. Non-existent parent directory falls back to valid workspace root
         let ghost_file = temp_dir.join("does_not_exist_dir").join("draft.txt");
-        let (dir, name) = resolve_save_prompt_defaults(Some(&ghost_file), &temp_dir, true);
+        let (dir, name) = resolve_save_prompt_defaults(Some(&ghost_file), None, &temp_dir, true);
         assert_eq!(dir, temp_dir);
         assert_eq!(name.as_deref(), Some("draft.txt"));
 

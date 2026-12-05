@@ -134,13 +134,15 @@ impl GitMenuCache {
 /// 3. Fallback to [`zee_core::file_tree::user_root_dir`].
 pub(crate) fn resolve_save_prompt_defaults(
     active_path: Option<&Path>,
+    active_syntax: Option<&zee_core::syntax::SyntaxHighlighter>,
     root_path: &Path,
     has_custom_root: bool,
 ) -> (PathBuf, Option<String>) {
     let suggested_name = active_path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| Some(zee_core::buffer::default_untitled_save_filename(active_syntax)));
 
     if let Some(parent) = active_path.and_then(|p| p.parent()) {
         if !parent.as_os_str().is_empty() && parent.is_dir() {
@@ -603,9 +605,10 @@ impl WindowView {
                     });
                     let untitled_prompt = if save_job.is_none() {
                         let ws = this.workspace.read(cx);
-                        ws.active_editor().filter(|e| e.path.is_none()).map(|_| {
+                        ws.active_editor().filter(|e| e.path.is_none()).map(|active| {
                             let (dir, suggested) = resolve_save_prompt_defaults(
                                 None,
+                                active.syntax_highlighter.as_ref(),
                                 &ws.file_tree.root_path,
                                 ws.has_custom_root,
                             );
@@ -637,7 +640,11 @@ impl WindowView {
                                 this_weak
                                     .update(&mut cx, |view, cx| {
                                         view.workspace.update(cx, |w, _| {
-                                            w.prepare_active_editor_save_payload(Some(path))
+                                            let completed = zee_core::buffer::ensure_default_extension(
+                                                path,
+                                                w.active_editor().and_then(|e| e.syntax_highlighter.as_ref()),
+                                            );
+                                            w.prepare_active_editor_save_payload(Some(completed))
                                         })
                                     })
                                     .ok()
@@ -1071,16 +1078,18 @@ impl WindowView {
         if self.save_dialog_in_flight {
             return;
         }
-        let (dir, suggested) = {
+        let (dir, suggested, was_untitled) = {
             let ws = self.workspace.read(cx);
             let Some(active) = ws.active_editor() else {
                 return;
             };
-            resolve_save_prompt_defaults(
+            let (dir, suggested) = resolve_save_prompt_defaults(
                 active.path.as_deref(),
+                active.syntax_highlighter.as_ref(),
                 &ws.file_tree.root_path,
                 ws.has_custom_root,
-            )
+            );
+            (dir, suggested, active.path.is_none())
         };
 
         self.save_dialog_in_flight = true;
@@ -1101,7 +1110,16 @@ impl WindowView {
                 let _ = this.update(&mut cx, |view, cx| {
                     view.save_dialog_in_flight = false;
                     if let Some(path) = chosen_path {
-                        view.spawn_async_save(Some(path), cx);
+                        let final_path = if was_untitled {
+                            let ws = view.workspace.read(cx);
+                            zee_core::buffer::ensure_default_extension(
+                                path,
+                                ws.active_editor().and_then(|e| e.syntax_highlighter.as_ref()),
+                            )
+                        } else {
+                            path
+                        };
+                        view.spawn_async_save(Some(final_path), cx);
                     }
                 });
             }

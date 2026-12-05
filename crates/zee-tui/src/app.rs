@@ -469,7 +469,7 @@ impl App {
         manifests: &[zee_core::plugin::PluginManifest],
     ) -> Vec<Menu> {
         let cur_enc = buffer.map(|b| b.encoding).unwrap_or(Encoding::Utf8);
-        let cur_le = buffer.map(|b| b.line_ending).unwrap_or(LineEnding::Lf);
+        let cur_le = buffer.map(|b| b.line_ending).unwrap_or_else(LineEnding::os_default);
         let cur_syntax = buffer.and_then(|b| b.syntax_highlighter.as_ref().map(|h| h.def.meta.name.clone())).unwrap_or_else(|| "Plain Text".to_string());
 
         let encodings = [(Encoding::Utf8, "UTF-8"),
@@ -10708,7 +10708,7 @@ mod tests {
         let untitled_cursor_before = app.buffers[new_idx].cursor;
         app.save_as_buffer(new_idx, &untitled_md_path).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&untitled_md_path).unwrap(),
+            std::fs::read_to_string(&untitled_md_path).unwrap().replace("\r\n", "\n"),
             md_content,
             "TUI Save As from untitled plain text to .md must preserve '- ' and trailing spaces"
         );
@@ -10728,7 +10728,7 @@ mod tests {
         }
         app.handle_key(make_key(KeyCode::Enter));
         assert_eq!(
-            std::fs::read_to_string(&vi_md_path).unwrap(),
+            std::fs::read_to_string(&vi_md_path).unwrap().replace("\r\n", "\n"),
             md_content,
             "TUI Vi :w memo.md from untitled plain text must preserve '- ' and trailing spaces"
         );

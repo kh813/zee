@@ -68,6 +68,83 @@ impl std::fmt::Display for BinaryFileError {
 
 impl std::error::Error for BinaryFileError {}
 
+/// Returns the default file extension (without leading dot) for a buffer's active syntax,
+/// falling back to `"txt"` for Plain Text or syntaxes without extensions.
+pub fn default_extension_for_syntax(syntax: Option<&crate::syntax::SyntaxHighlighter>) -> &str {
+    syntax
+        .and_then(|h| {
+            h.def
+                .meta
+                .extensions
+                .iter()
+                .map(|ext| ext.trim().trim_start_matches('.'))
+                .find(|ext| !ext.is_empty())
+        })
+        .unwrap_or("txt")
+}
+
+/// Returns the default suggested filename for an untitled buffer's first Save As dialog
+/// (e.g. `"untitled.txt"`, or `"untitled.md"` when Markdown syntax is selected).
+pub fn default_untitled_save_filename(syntax: Option<&crate::syntax::SyntaxHighlighter>) -> String {
+    format!("untitled.{}", default_extension_for_syntax(syntax))
+}
+
+/// Returns true if `file_name` is an intentional extensionless filename (such as a dotfile
+/// like `.gitignore` or a standard project file like `Makefile` / `Dockerfile` / `LICENSE`).
+fn is_known_extensionless_filename(file_name: &str) -> bool {
+    if file_name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "containerfile"
+            | "vagrantfile"
+            | "gemfile"
+            | "rakefile"
+            | "justfile"
+            | "procfile"
+            | "brewfile"
+            | "cmakelists"
+            | "license"
+            | "licence"
+            | "readme"
+            | "changelog"
+            | "authors"
+            | "notice"
+            | "copying"
+            | "codeowners"
+    )
+}
+
+/// Ensures a first-time save path for an untitled buffer has a file extension (defaulting
+/// to `.txt`, or the active syntax's primary extension).
+///
+/// Paths that already have an extension, dotfiles (e.g. `.env`, `.gitignore`), and well-known
+/// extensionless filenames (`Makefile`, `Dockerfile`, `LICENSE`, etc.) are preserved unchanged.
+pub fn ensure_default_extension(
+    path: PathBuf,
+    syntax: Option<&crate::syntax::SyntaxHighlighter>,
+) -> PathBuf {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path;
+    };
+    if file_name.is_empty()
+        || path.extension().is_some()
+        || is_known_extensionless_filename(file_name)
+    {
+        return path;
+    }
+    let ext = default_extension_for_syntax(syntax);
+    let completed_name = format!("{}.{}", file_name, ext);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(completed_name),
+        _ => PathBuf::from(completed_name),
+    }
+}
+
 /// Known binary file extensions refused by [`Editor::from_file`] before reading disk contents.
 ///
 /// Checked before `File::open` so accidentally clicking or dropping large executables, shared
@@ -209,7 +286,7 @@ impl Editor {
             rope: Rope::new(),
             path: None,
             encoding: Encoding::Utf8,
-            line_ending: LineEnding::Lf,
+            line_ending: LineEnding::os_default(),
             read_only: false,
             pinned: false,
             vi_mode: crate::ViMode::Insert,
@@ -5649,6 +5726,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_new_editor_defaults_and_untitled_extension_completion() {
+        // 1. Default encoding is UTF-8 and default line ending matches the host OS
+        let ed = Editor::new();
+        assert_eq!(ed.encoding, Encoding::Utf8);
+        assert_eq!(ed.line_ending, LineEnding::os_default());
+        #[cfg(target_os = "windows")]
+        assert_eq!(ed.line_ending, LineEnding::Crlf);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(ed.line_ending, LineEnding::Lf);
+
+        // 2. Default untitled filename and extension completion for Plain Text
+        assert_eq!(default_extension_for_syntax(None), "txt");
+        assert_eq!(default_untitled_save_filename(None), "untitled.txt");
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("/tmp/memo"), None),
+            PathBuf::from("/tmp/memo.txt")
+        );
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("notes"), None),
+            PathBuf::from("notes.txt")
+        );
+
+        // 3. Paths with an explicit extension are preserved unchanged
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("/tmp/notes.md"), None),
+            PathBuf::from("/tmp/notes.md")
+        );
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("/tmp/app.log"), None),
+            PathBuf::from("/tmp/app.log")
+        );
+
+        // 4. Dotfiles and well-known extensionless filenames are preserved unchanged
+        for keep in [".gitignore", ".env", "Makefile", "Dockerfile", "LICENSE", "README"] {
+            let p = PathBuf::from("/tmp").join(keep);
+            assert_eq!(
+                ensure_default_extension(p.clone(), None),
+                p,
+                "Extensionless special filename {} must not have .txt appended",
+                keep
+            );
+        }
+
+        // 5. Active syntax highlighter overrides the default extension (e.g. Markdown -> .md, Rust -> .rs)
+        let md_def = crate::syntax::SyntaxDefinition::find_by_name("Markdown").expect("Markdown syntax must exist");
+        let md_hl = crate::syntax::SyntaxHighlighter::new(md_def).expect("Markdown highlighter");
+        assert_eq!(default_untitled_save_filename(Some(&md_hl)), "untitled.md");
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("/tmp/readme_draft"), Some(&md_hl)),
+            PathBuf::from("/tmp/readme_draft.md")
+        );
+
+        let rs_def = crate::syntax::SyntaxDefinition::find_by_name("Rust").expect("Rust syntax must exist");
+        let rs_hl = crate::syntax::SyntaxHighlighter::new(rs_def).expect("Rust highlighter");
+        assert_eq!(default_untitled_save_filename(Some(&rs_hl)), "untitled.rs");
+        assert_eq!(
+            ensure_default_extension(PathBuf::from("/tmp/scratch"), Some(&rs_hl)),
+            PathBuf::from("/tmp/scratch.rs")
+        );
     }
 }
 

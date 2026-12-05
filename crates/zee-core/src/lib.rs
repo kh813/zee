@@ -187,6 +187,19 @@ pub enum LineEnding {
 }
 
 impl LineEnding {
+    /// Returns the native default line ending for the current OS
+    /// (`CRLF` on Windows, `LF` on macOS and Linux/Unix).
+    pub const fn os_default() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            LineEnding::Crlf
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            LineEnding::Lf
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             LineEnding::Lf => "LF",

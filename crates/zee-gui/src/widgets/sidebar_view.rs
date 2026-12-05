@@ -80,7 +80,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
+        let (active_tab, show_history, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
             let workspace = self.workspace.read(cx);
             let theme = &workspace.theme;
 
@@ -92,7 +92,12 @@ impl Render for SidebarView {
             let hover_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.5);
             let sel_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.85);
 
-            let active_tab = workspace.sidebar_tab;
+            let show_history = workspace.should_show_history_tab();
+            let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_history {
+                SidebarTab::Files
+            } else {
+                workspace.sidebar_tab
+            };
             let is_right_sidebar = workspace.config.sidebar_position != "left";
             let show_hidden = workspace.file_tree.show_hidden;
             let file_items = workspace.file_tree.flatten();
@@ -122,7 +127,7 @@ impl Render for SidebarView {
 
             let root_path = workspace.file_tree.root_path.clone();
 
-            (active_tab, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
+            (active_tab, show_history, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
         };
 
         // Render header tabs
@@ -185,25 +190,27 @@ impl Render for SidebarView {
                             }))
                             .child("Outline")
                     )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(if active_tab == SidebarTab::History { active_fg } else { muted_fg })
-                            .font_weight(if active_tab == SidebarTab::History { FontWeight::BOLD } else { FontWeight::NORMAL })
-                            .bg(if active_tab == SidebarTab::History { with_alpha(active_fg, 0.12) } else { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } })
-                            .hover(move |s| s.bg(with_alpha(active_fg, 0.18)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.workspace.update(cx, |w, cx| {
-                                    w.sidebar_tab = SidebarTab::History;
-                                    cx.notify();
-                                });
-                            }))
-                            .child("History")
-                    )
+                    .when(show_history, |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(if active_tab == SidebarTab::History { active_fg } else { muted_fg })
+                                .font_weight(if active_tab == SidebarTab::History { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .bg(if active_tab == SidebarTab::History { with_alpha(active_fg, 0.12) } else { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } })
+                                .hover(move |s| s.bg(with_alpha(active_fg, 0.18)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    this.workspace.update(cx, |w, cx| {
+                                        w.sidebar_tab = SidebarTab::History;
+                                        cx.notify();
+                                    });
+                                }))
+                                .child("History")
+                        )
+                    })
             )
             .child(
                 div()

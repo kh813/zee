@@ -75,6 +75,10 @@ pub struct Workspace {
     pub config: Config,
     pub sidebar_visible: bool,
     pub sidebar_tab: SidebarTab,
+    /// Cached result of background `zee_core::git::is_git_repo(&file_tree.root_path)` probe.
+    /// Updated asynchronously by `WindowView::schedule_git_menu_refresh` so the UI thread never
+    /// spawns blocking `git` subprocesses when deciding whether to show the History tab.
+    pub is_git_repo: bool,
     pub file_tree: FileTree,
     pub outline_nodes: Vec<OutlineNode>,
     pub plugin_manager: zee_core::plugin::PluginManager,
@@ -124,6 +128,7 @@ impl Workspace {
             config,
             sidebar_visible,
             sidebar_tab: SidebarTab::Files,
+            is_git_repo: false,
             file_tree,
             outline_nodes: Vec::new(),
             plugin_manager,
@@ -485,6 +490,22 @@ impl Workspace {
         self.has_custom_root = true;
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
+        self.is_git_repo = false;
+    }
+
+    /// Returns `true` only when `git-easy` is installed AND the current root folder is a Git
+    /// repository, so the sidebar History tab stays hidden when Git history cannot be used.
+    pub fn should_show_history_tab(&self) -> bool {
+        self.plugin_manager.has_git_easy() && self.is_git_repo
+    }
+
+    /// Updates the cached `is_git_repo` flag from the background Git probe and falls back from
+    /// `SidebarTab::History` to `SidebarTab::Files` if History is no longer available.
+    pub fn set_is_git_repo(&mut self, is_git_repo: bool) {
+        self.is_git_repo = is_git_repo;
+        if !self.should_show_history_tab() && self.sidebar_tab == SidebarTab::History {
+            self.sidebar_tab = SidebarTab::Files;
+        }
     }
 
     pub fn reload_config(&mut self) {
@@ -498,6 +519,9 @@ impl Workspace {
     pub fn reload_plugins(&mut self) {
         self.plugin_manager = zee_core::plugin::PluginManager::new();
         self.plugins_version = self.plugins_version.wrapping_add(1);
+        if !self.should_show_history_tab() && self.sidebar_tab == SidebarTab::History {
+            self.sidebar_tab = SidebarTab::Files;
+        }
     }
 
     pub fn update_outline(&mut self) {
@@ -700,9 +724,18 @@ impl Workspace {
         self.editors.iter().position(|e| e.path.as_ref() == Some(&path.to_path_buf()))
     }
 
+    /// Explicitly opens a brand-new untitled tab (Cmd+T / Ctrl+T / File -> New Tab / `+`).
+    /// Always appends a new tab rather than silently replacing an existing empty untitled tab,
+    /// while opening files via [`Self::add_editor`] still replaces a clean initial empty tab.
     pub fn new_tab(&mut self) {
-        let editor = Editor::new();
-        self.add_editor(editor);
+        let mut editor = Editor::new();
+        editor.vi_mode = if self.config.vi_mode {
+            zee_core::ViMode::Normal
+        } else {
+            zee_core::ViMode::Insert
+        };
+        self.editors.push(editor);
+        self.active_editor_index = self.editors.len() - 1;
     }
 
     /// Switches the active editor's syntax highlighter by display name (case-insensitive,
@@ -1320,21 +1353,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new_tab_replaces_clean_initial_buffer_and_adds_when_modified() {
+    fn test_new_tab_always_adds_new_tab_even_from_clean_empty_buffer() {
         let mut workspace = Workspace::new(Config::default());
         assert_eq!(workspace.editors.len(), 1);
         assert_eq!(workspace.active_editor_index, 0);
 
-        // Calling new_tab on clean initial buffer reuses it
-        workspace.new_tab();
-        assert_eq!(workspace.editors.len(), 1);
-        assert_eq!(workspace.active_editor_index, 0);
-
-        // Modify first buffer and new_tab adds a new tab
-        workspace.active_editor_mut().unwrap().insert(0, "content");
+        // Explicitly invoking new_tab (Cmd+T / Ctrl+T) on a clean initial buffer MUST add a second tab
         workspace.new_tab();
         assert_eq!(workspace.editors.len(), 2);
         assert_eq!(workspace.active_editor_index, 1);
+
+        // Calling new_tab again on the newly created empty tab MUST add a third tab
+        workspace.new_tab();
+        assert_eq!(workspace.editors.len(), 3);
+        assert_eq!(workspace.active_editor_index, 2);
+
+        // Opening an actual file via add_editor on a single clean initial buffer still replaces it
+        let mut file_ws = Workspace::new(Config::default());
+        let mut opened = Editor::new();
+        opened.path = Some(PathBuf::from("example.rs"));
+        file_ws.add_editor(opened);
+        assert_eq!(file_ws.editors.len(), 1);
+        assert_eq!(file_ws.active_editor_index, 0);
+        assert_eq!(
+            file_ws.editors[0].path.as_deref(),
+            Some(std::path::Path::new("example.rs"))
+        );
     }
 
     #[test]
@@ -4949,6 +4993,59 @@ mod tests {
         let i18n_ja = zee_core::I18n::load("ja");
         assert_eq!(i18n_ja.get("dialog.settings.sidebar_position"), "サイドパネル");
         assert_eq!(i18n_ja.get("dialog.settings.sidebar_hidden"), "非表示");
+    }
+
+    #[test]
+    fn test_sidebar_history_tab_requires_git_easy_and_git_repo() {
+        let mut ws = Workspace::new(Config::default());
+        // Simulate git-easy NOT installed
+        ws.plugin_manager.lua_plugins.retain(|p| p.manifest.id != "git-easy");
+        ws.is_git_repo = false;
+        assert!(!ws.should_show_history_tab());
+
+        // Even inside a Git repo, History tab must stay hidden without git-easy
+        ws.set_is_git_repo(true);
+        assert!(!ws.should_show_history_tab());
+
+        // Simulate git-easy installed
+        let git_easy_manifest = zee_core::plugin::PluginManifest {
+            id: "git-easy".to_string(),
+            name: "Git Easy".to_string(),
+            version: "1.0.0".to_string(),
+            author: None,
+            description: None,
+            homepage: None,
+            languages: Vec::new(),
+            plugin_type: zee_core::plugin::PluginType::Lua,
+            capabilities: zee_core::plugin::PluginCapabilities::default(),
+            entry: None,
+            experimental: false,
+        };
+        ws.plugin_manager.lua_plugins.push(
+            zee_core::plugin::LuaPlugin::load_from_str(git_easy_manifest, "")
+                .expect("load dummy git-easy plugin"),
+        );
+
+        // With git-easy installed AND inside a Git repo -> History tab is visible
+        ws.set_is_git_repo(true);
+        assert!(ws.should_show_history_tab());
+        ws.sidebar_tab = SidebarTab::History;
+
+        // Leaving Git repo (non-initialized folder) hides History and falls back to Files
+        ws.set_is_git_repo(false);
+        assert!(!ws.should_show_history_tab());
+        assert_eq!(ws.sidebar_tab, SidebarTab::Files);
+
+        // SidebarView must gate History tab rendering on should_show_history_tab()
+        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+        assert!(
+            sidebar_src.contains("workspace.should_show_history_tab()"),
+            "SidebarView must check workspace.should_show_history_tab() before showing History"
+        );
+        assert!(
+            sidebar_src.contains(".when(show_history,"),
+            "SidebarView must conditionally hide the History tab button when show_history is false"
+        );
     }
 }
 

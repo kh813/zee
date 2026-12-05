@@ -218,27 +218,29 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     let config_new_tab = config.clone();
     let i18n_new_tab = i18n.clone();
     app.on_action(move |_: &NewTab, cx| {
-        let mut handled = false;
-        if let Some(active_window) = cx.active_window() {
-            if let Ok(res) = cx.update_window(active_window, |any_view, _window, cx| {
-                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                    view_handle.update(cx, |view, cx| {
-                        view.workspace.update(cx, |w, cx| {
-                            w.new_tab();
-                            cx.notify();
+        let cfg = config_new_tab.clone();
+        let i18n = i18n_new_tab.clone();
+        // Defer so active window borrow is released before `update_window` (avoids GPUI re-entrancy).
+        cx.defer(move |cx| {
+            let mut handled = false;
+            if let Some(active_window) = cx.active_window() {
+                if let Ok(res) = cx.update_window(active_window, |any_view, window, cx| {
+                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                        view_handle.update(cx, |view, cx| {
+                            view.open_new_tab(window, cx);
                         });
-                    });
-                    true
-                } else {
-                    false
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    handled = res;
                 }
-            }) {
-                handled = res;
             }
-        }
-        if !handled {
-            new_window(config_new_tab.clone(), i18n_new_tab.clone(), cx);
-        }
+            if !handled {
+                new_window(cfg, i18n, cx);
+            }
+        });
     });
 
     let config_new_win = config.clone();
@@ -250,27 +252,28 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     let config_new = config.clone();
     let i18n_new = i18n.clone();
     app.on_action(move |_: &New, cx| {
-        let mut handled = false;
-        if let Some(active_window) = cx.active_window() {
-            if let Ok(res) = cx.update_window(active_window, |any_view, _window, cx| {
-                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                    view_handle.update(cx, |view, cx| {
-                        view.workspace.update(cx, |w, cx| {
-                            w.new_tab();
-                            cx.notify();
+        let cfg = config_new.clone();
+        let i18n = i18n_new.clone();
+        cx.defer(move |cx| {
+            let mut handled = false;
+            if let Some(active_window) = cx.active_window() {
+                if let Ok(res) = cx.update_window(active_window, |any_view, window, cx| {
+                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                        view_handle.update(cx, |view, cx| {
+                            view.open_new_tab(window, cx);
                         });
-                    });
-                    true
-                } else {
-                    false
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    handled = res;
                 }
-            }) {
-                handled = res;
             }
-        }
-        if !handled {
-            new_window(config_new.clone(), i18n_new.clone(), cx);
-        }
+            if !handled {
+                new_window(cfg, i18n, cx);
+            }
+        });
     });
 
     setup_menu(app, &i18n, &config);

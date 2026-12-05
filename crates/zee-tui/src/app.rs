@@ -4946,8 +4946,16 @@ impl App {
     fn perform_action(&mut self, action: Action) {
         match action {
             Action::New => {
-                let editor = self.new_editor();
-                self.add_buffer(editor);
+                // Explicitly creating a new buffer (Ctrl+T / Ctrl+N / File -> New) must always
+                // open a new tab rather than reusing an empty untitled buffer.
+                let mut editor = self.new_editor();
+                editor.vi_mode = if self.config.vi_mode {
+                    zee_core::ViMode::Normal
+                } else {
+                    zee_core::ViMode::Insert
+                };
+                self.buffers.push(editor);
+                self.active_buffer = self.buffers.len() - 1;
                 self.update_active_outline();
                 self.recompute_layout();
             }
@@ -7303,21 +7311,21 @@ mod tests {
         assert_eq!(app.buffers.len(), 1);
         assert_eq!(app.focus, Focus::Editor);
 
-        // Perform New Buffer on clean buffer reuses it
-        app.perform_action(Action::New);
-        assert_eq!(app.buffers.len(), 1);
-        assert_eq!(app.active_buffer, 0);
-
-        // Modify buffer and perform New Buffer adds second buffer
-        app.buffers[0].insert(0, "edited");
+        // Perform New Buffer on clean buffer MUST add a new tab (Ctrl+T / Ctrl+N)
         app.perform_action(Action::New);
         assert_eq!(app.buffers.len(), 2);
         assert_eq!(app.active_buffer, 1);
 
+        // Modify buffer and perform New Buffer adds a third buffer
+        app.buffers[1].insert(0, "edited");
+        app.perform_action(Action::New);
+        assert_eq!(app.buffers.len(), 3);
+        assert_eq!(app.active_buffer, 2);
+
         // Close Buffer
         app.perform_action(Action::Close);
-        assert_eq!(app.buffers.len(), 1);
-        assert_eq!(app.active_buffer, 0);
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.active_buffer, 1);
     }
 
     #[test]

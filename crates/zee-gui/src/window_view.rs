@@ -900,18 +900,21 @@ impl WindowView {
         cx.notify();
     }
 
-    fn handle_new(&mut self, _: &New, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.update(cx, |w, cx| {
             w.new_tab();
             cx.notify();
         });
+        let focus_handle = self.editor.read(cx).focus_handle.clone();
+        focus_handle.focus(window, cx);
     }
 
-    fn handle_new_tab(&mut self, _: &NewTab, _window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |w, cx| {
-            w.new_tab();
-            cx.notify();
-        });
+    fn handle_new(&mut self, _: &New, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_tab(window, cx);
+    }
+
+    fn handle_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_tab(window, cx);
     }
 
     fn handle_new_window(&mut self, _: &NewWindow, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1948,7 +1951,17 @@ impl WindowView {
                     .await;
 
                 let _ = this.update(&mut cx, |view, cx| {
-                    if view.git_menu_cache.apply_result(cache_key, generation, is_repo, is_ignored) {
+                    let menu_changed = view.git_menu_cache.apply_result(cache_key.clone(), generation, is_repo, is_ignored);
+                    let current_root = view.workspace.read(cx).file_tree.root_path.clone();
+                    let mut repo_changed = false;
+                    if current_root == cache_key.0 && view.workspace.read(cx).is_git_repo != is_repo {
+                        repo_changed = true;
+                        view.workspace.update(cx, |w, cx| {
+                            w.set_is_git_repo(is_repo);
+                            cx.notify();
+                        });
+                    }
+                    if menu_changed || repo_changed {
                         view.update_native_menus(cx);
                         cx.notify();
                     }

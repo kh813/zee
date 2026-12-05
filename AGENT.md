@@ -37,19 +37,27 @@ Because `cargo test --workspace` executes tests across multiple threads concurre
 
 ## 3. Strict Release Targets & Archive Format (通常リリース時の同梱バイナリ制限とZIP統一)
 
-Standard releases (`.github/workflows/release.yml`, triggered by git tag `v*`) must adhere strictly to the following 3 patterns only:
-1. **Linux**: CLI only (`zee-cli-v*-linux-x64.zip`)
-   - Contains **only a single binary `zee`** (stripped using `strip` to optimize file size).
-   - Must **not** include GUI elements or dual binaries (`zeeg`, desktop zip).
-2. **macOS**: Apple Silicon GUI only (`zee-v*-macos-arm64.zip` containing `Zee.app`).
-3. **Windows**: x64 GUI only (`zee-v*-windows-x64.zip` containing `zee.exe`).
+Standard releases (`.github/workflows/release.yml`, triggered by `workflow_dispatch` or git tag `v*`) and release cache warming (`.github/workflows/warm-release-cache.yml`) **MUST build and publish ONLY the following 3 targets — never mix GUI and CLI on the same OS in standard releases**:
+
+| OS | Standard Release (`release.yml`) | Build Command | Output Archive (`.zip` only) | Strictly Prohibited in Standard Release |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS (arm64)** | **GUI only** (`Zee.app`) | `cargo build --release -p zee-gui --bin zeeg` | `zee-v*-macos-arm64.zip` | **NO CLI (`zee-tui` / `zee-cli-*`)** |
+| **Windows (x64)** | **GUI only** (`zee.exe`) | `cargo build --release -p zee-gui --bin zeeg` | `zee-v*-windows-x64.zip` | **NO CLI (`zee-tui` / `zee-cli-*`)** |
+| **Linux (x64)** | **CLI only** (`zee`, stripped) | `cargo build --release -p zee-tui --bin zee` | `zee-cli-v*-linux-x64.zip` | **NO GUI (`zee-gui` / `zeeg` / desktop zip)** |
+
+### On-Demand Non-Standard Targets (指示があった時のみビルド)
+Non-standard targets (**macOS CLI**, **Windows CLI**, **Linux GUI**, Windows ARM64, Linux ARM64) must **NEVER** be added to `.github/workflows/release.yml` or `.github/workflows/warm-release-cache.yml`. Build them **only when explicitly requested by the user** via `.github/workflows/extended-release.yml` (all inputs default to `false`):
+```bash
+# Example: build only the explicitly requested extended targets for tag vX.Y.Z
+gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_macos_cli=true
+gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_windows_cli=true
+gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_linux_gui=true
+```
 
 ### Unified Archive Format (.zip Only)
 - **All release packages across all platforms MUST be `.zip` archives only.**
 - **Never produce or upload `.tar.gz` packages** for standard releases. Linux CLI releases must be packaged exclusively as `.zip`.
-- Automated regression test `test_release_workflow_matrix_standard_build_only` continuously verifies `.github/workflows/release.yml` and will fail if `.tar.gz` or `tar -` is present.
-
-*Note*: Full-build / extended targets (Linux GUI `zeeg`, macOS CLI, ARM64 builds) are strictly reserved for manual trigger via `.github/workflows/extended-release.yml` and must never be published in regular tag releases.
+- Automated regression test `test_release_workflow_matrix_standard_build_only` in `crates/zee-core/src/selfupdate.rs` strictly enforces per-OS build commands across `.github/workflows/release.yml`, `.github/workflows/warm-release-cache.yml`, and `.github/workflows/extended-release.yml`.
 
 ---
 

@@ -84,9 +84,9 @@ jobs:
           shared-key: "release-${{ matrix.name }}"
           cache-on-failure: true
 
-      - name: Warm macOS release build cache
+      - name: Warm macOS GUI release build cache
         if: matrix.is_macos
-        run: cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee --target ${{ matrix.target }}
+        run: cargo build --release -p zee-gui --bin zeeg --target ${{ matrix.target }}
 
       - name: Install mold linker (Linux)
         if: matrix.is_linux

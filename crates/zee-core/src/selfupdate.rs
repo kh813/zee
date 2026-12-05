@@ -1494,6 +1494,105 @@ mod tests {
             3,
             "Release workflow must have exactly 3 build targets (macOS GUI, Linux CLI, Windows GUI)."
         );
+
+        // 4. Enforce per-OS GUI/CLI separation in release.yml:
+        //    macOS = GUI only, Windows = GUI only, Linux = CLI only.
+        let content = content.replace("\r\n", "\n");
+        let macos_start = content
+            .find("# --- macOS:")
+            .expect("macOS build section must exist in release.yml");
+        let linux_start = content
+            .find("# --- Linux:")
+            .expect("Linux build section must exist in release.yml");
+        let windows_start = content
+            .find("# --- Windows:")
+            .expect("Windows build section must exist in release.yml");
+        let stats_start = content[windows_start..]
+            .find("- name: Show sccache stats")
+            .map(|o| windows_start + o)
+            .expect("sccache stats step must follow Windows build section");
+
+        let macos_section = &content[macos_start..linux_start];
+        let linux_section = &content[linux_start..windows_start];
+        let windows_section = &content[windows_start..stats_start];
+
+        assert!(
+            macos_section.contains("-p zee-gui --bin zeeg"),
+            "macOS standard release must build GUI (zeeg)"
+        );
+        assert!(
+            !macos_section.contains("zee-tui")
+                && !macos_section.contains("zee-cli-")
+                && !macos_section.contains("CLI_ARCHIVE_NAME"),
+            "CRITICAL REGRESSION: macOS standard release must be GUI only (no zee-tui / CLI zip)"
+        );
+
+        assert!(
+            linux_section.contains("-p zee-tui --bin zee"),
+            "Linux standard release must build CLI (zee)"
+        );
+        assert!(
+            !linux_section.contains("zee-gui") && !linux_section.contains("zeeg"),
+            "CRITICAL REGRESSION: Linux standard release must be CLI only (no zee-gui / zeeg)"
+        );
+
+        assert!(
+            windows_section.contains("-p zee-gui --bin zeeg"),
+            "Windows standard release must build GUI (zeeg)"
+        );
+        assert!(
+            !windows_section.contains("zee-tui")
+                && !windows_section.contains("zee-cli-")
+                && !windows_section.contains("CLI_ARCHIVE_NAME"),
+            "CRITICAL REGRESSION: Windows standard release must be GUI only (no zee-tui / CLI zip)"
+        );
+
+        // 5. warm-release-cache.yml must mirror the exact same per-OS GUI/CLI separation
+        let warm_yml = fs::read_to_string(workspace_root.join(".github/workflows/warm-release-cache.yml"))
+            .expect("warm-release-cache.yml must exist")
+            .replace("\r\n", "\n");
+        let warm_mac_start = warm_yml
+            .find("if: matrix.is_macos")
+            .expect("warm-release-cache.yml must have macOS step");
+        let warm_linux_start = warm_yml
+            .find("if: matrix.is_linux")
+            .expect("warm-release-cache.yml must have Linux step");
+        let warm_win_start = warm_yml
+            .find("if: matrix.is_windows")
+            .expect("warm-release-cache.yml must have Windows step");
+        // Find the second `if: matrix.is_windows` (build cache step, after Defender optimization)
+        let warm_win_build_start = warm_yml[warm_linux_start..]
+            .find("if: matrix.is_windows")
+            .map(|o| warm_linux_start + o)
+            .unwrap_or(warm_win_start);
+        assert!(
+            !warm_yml[warm_mac_start..warm_linux_start].contains("zee-tui"),
+            "warm-release-cache.yml macOS step must warm GUI only (no zee-tui)"
+        );
+        assert!(
+            !warm_yml[warm_linux_start..warm_win_build_start].contains("zee-gui"),
+            "warm-release-cache.yml Linux step must warm CLI only (no zee-gui)"
+        );
+        assert!(
+            !warm_yml[warm_win_build_start..].contains("zee-tui"),
+            "warm-release-cache.yml Windows step must warm GUI only (no zee-tui)"
+        );
+
+        // 6. extended-release.yml must expose opt-in on-demand non-standard targets
+        let ext_yml = fs::read_to_string(workspace_root.join(".github/workflows/extended-release.yml"))
+            .expect("extended-release.yml must exist")
+            .replace("\r\n", "\n");
+        for input in ["build_macos_cli:", "build_windows_cli:", "build_linux_gui:"] {
+            assert!(
+                ext_yml.contains(input),
+                "extended-release.yml must expose on-demand input {}",
+                input
+            );
+        }
+        assert!(
+            !ext_yml.contains("default: true"),
+            "extended-release.yml on-demand targets must all default to false so only explicitly requested targets build"
+        );
     }
 
     #[test]

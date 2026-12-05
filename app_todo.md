@@ -42,12 +42,15 @@
 - [x] **Plugin Development Guide**:
   - [x] Comprehensive Lua 5.4 developer tutorial and boilerplate reference documented in `docs/plugin_development_guide.md`
 
-### Recent Polish Completed (v0.4.0 – v0.4.5)
+### Recent Polish Completed (v0.4.0 – v0.4.10)
 - [x] Binary file open refusal with localized modal alert dialogs across GUI and CLI
 - [x] Built-in `Log` (`.log`) syntax highlighting (34 built-in languages total) & dynamic GUI View → Syntax menu
 - [x] Windows / Linux menu bar parity (nested Open Recent, Plugins, Encoding, Line Ending, Theme, Syntax, Language submenus)
-- [x] Compact Preferences dialog (3-column Theme/Language/Font row + 2-column Startup Window/Folder dropdowns) & window-close session persistence
-- [x] Auto-update & plugin restart wait cleanly for Unsaved Changes / Save As dialogs without force-killing
+- [x] Compact Preferences dialog (3-column Theme/Language/Font row, 3-way Side Panel Hidden/Left/Right selector, 2-column Startup Window/Folder dropdowns) & window-close session persistence
+- [x] Untitled file defaults: OS standard line ending (`CRLF` on Windows, `LF` on macOS/Linux), UTF-8 encoding, and automatic default extension completion on first Save As
+- [x] Hot-reload plugins & menus across all windows without restarting Zee (no restart prompt)
+- [x] Consolidated `Git` side panel tab (`git init`, snapshot/draft/merge/restore/status actions, async cached branch & commit history with click-to-view details) replacing the top-level Git menu
+- [x] Auto-update pre-signing on macOS, empty-session overwrite guard, immediate Unsaved Changes re-prompt on Save As cancel, and persistent "Restart Now" banner
 - [x] Release binary size optimization (~42–46% reduction via `lto = "fat"`, `arboard` cleanup, `toml` unification, and OS `native-certs`)
 
 ### Editing & Selection Enhancements

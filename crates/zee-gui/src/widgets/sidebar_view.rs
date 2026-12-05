@@ -35,6 +35,7 @@ pub enum SidebarEvent {
     Refresh,
     ToggleShowHidden,
     GitAction { command: String, path: std::path::PathBuf },
+    GitCommitClick { hash: String },
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -80,7 +81,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, show_git, is_git_repo, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
+        let (active_tab, show_git, is_git_repo, git_branch, git_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
             let workspace = self.workspace.read(cx);
             let theme = &workspace.theme;
 
@@ -94,6 +95,8 @@ impl Render for SidebarView {
 
             let show_git = workspace.should_show_git_tab();
             let is_git_repo = workspace.is_git_repo;
+            let git_branch = workspace.git_branch.clone();
+            let git_commits = workspace.git_commits.clone();
             let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_git {
                 SidebarTab::Files
             } else {
@@ -128,7 +131,7 @@ impl Render for SidebarView {
 
             let root_path = workspace.file_tree.root_path.clone();
 
-            (active_tab, show_git, is_git_repo, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
+            (active_tab, show_git, is_git_repo, git_branch, git_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
         };
 
         // Render header tabs
@@ -268,7 +271,7 @@ impl Render for SidebarView {
         let content = match active_tab {
             SidebarTab::Files => self.render_files(file_items, active_path.as_ref(), text_color, active_fg, muted_fg, hover_bg, sel_bg, cx).into_any_element(),
             SidebarTab::Outline => self.render_outline(&outline_nodes, text_color, active_fg, muted_fg, hover_bg, cx).into_any_element(),
-            SidebarTab::History => self.render_git_panel(&root_path, is_git_repo, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
+            SidebarTab::History => self.render_git_panel(&root_path, is_git_repo, &git_branch, &git_commits, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
         };
 
         let mut container = div()
@@ -712,6 +715,8 @@ impl SidebarView {
         &self,
         root_path: &std::path::Path,
         is_git_repo: bool,
+        cached_branch: &str,
+        commits: &[zee_core::git::GitCommitItem],
         active_file: Option<&std::path::PathBuf>,
         text_color: Rgba,
         active_fg: Rgba,
@@ -772,11 +777,11 @@ impl SidebarView {
                 .into_any_element();
         }
 
-        let branch = {
-            let b = zee_core::git::get_current_branch(root_path);
-            if b.is_empty() { "main".to_string() } else { b }
+        let branch = if cached_branch.is_empty() {
+            "main".to_string()
+        } else {
+            cached_branch.to_string()
         };
-        let commits = zee_core::git::git_log_items(root_path, 50).unwrap_or_default();
 
         let p_snap = root_path.to_path_buf();
         let branch_bar = div()
@@ -956,8 +961,9 @@ impl SidebarView {
             .flex_col()
             .py_1()
             .children(
-                commits.into_iter().map(|item| {
+                commits.iter().cloned().map(|item| {
                     let has_hash = !item.hash.is_empty();
+                    let hash_for_click = item.hash.clone();
                     div()
                         .w_full()
                         .px_2p5()
@@ -966,6 +972,14 @@ impl SidebarView {
                         .border_color(with_alpha(border_color, 0.4))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
+                        .when(has_hash, |d| {
+                            d.on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(SidebarEvent::GitCommitClick {
+                                    hash: hash_for_click.clone(),
+                                });
+                            }))
+                        })
                         .child(
                             div()
                                 .flex()

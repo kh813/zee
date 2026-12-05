@@ -106,10 +106,10 @@ zee-cli myfile.txt
   Known binary extensions (`.exe`, `.dll`, `.so`, `.so.*`, `.dylib`, `.wasm`, images, audio/video, archives, PDF/Office binaries, databases, fonts, `.DS_Store`) are rejected immediately before reading from disk, and extensionless binaries (ELF, Mach-O, NUL-byte files) are detected by inspecting the leading 8 KiB. UTF-16 LE/BE BOM text files remain supported.  
   *`.exe`・`.dll`・`.so`・`.dylib`・画像・アーカイブ・PDF 等のバイナリ拡張子はディスク読み込み前に即拒否し、拡張子なしの実行ファイル（ELF / Mach-O や NUL バイトを含むファイル）も先頭 8 KiB のヘッダ判定でブロックしてアラートを表示します（UTF-16 BOM 付きテキストファイルはそのまま開けます）。*
 
-### Sidebar: File Tree & Multi-Language Outline / サイドバー
+### Side Panel: File Tree, Outline & Git / サイドパネル
 
-Toggle the sidebar with `View > [x] Sidebar` or `Ctrl+B` / `⌘B`:  
-*`View > [x] Sidebar` または `Ctrl+B` / `⌘B` でサイドバーの表示/非表示を切り替えます:*
+Configure the side panel as **Hidden / Left / Right** in `Preferences` (`⌘,` / `Ctrl+,`), or toggle it anytime via `View > [x] Sidebar` or `Ctrl+B` / `⌘B`:  
+*設定画面（`⌘,` / `Ctrl+,`）の「サイドパネル」から「非表示 / 左側 / 右側」を選択できるほか、`View > [x] Sidebar` や `Ctrl+B` / `⌘B` でもいつでも開閉できます:*
 
 - **Files Tab / ファイルツリー**:
   - Interactive file explorer with directory expansion and smooth scrolling.
@@ -130,6 +130,15 @@ Toggle the sidebar with `View > [x] Sidebar` or `Ctrl+B` / `⌘B`:
     - **Go**: Structs, interfaces, and functions (`func`) / 型・関数
     - **JSON**: Key hierarchy and nested structures / キー階層
     - **HTML / CSS**: Heading tags, titles, media rules, and selectors / 見出しやセレクタ
+- **Git Tab (`git-easy` plugin) / Git タブ**:
+  - Automatically appears in the side panel when the `git-easy` plugin is installed (no restart required; also accessible from `Plugins > ✓ Git Easy` even when the side panel is hidden).
+  - Uninitialized folders display a one-click **Initialize Git (`git init`)** button to initialize the repository and capture the first snapshot.
+  - Initialized repositories display the current branch, quick actions (Snapshot, New Draft, Switch Draft, Merge Draft, Restore Latest, Status, Add File), and an asynchronously cached commit history where clicking any commit shows its details and changed files.
+  - *`git-easy` プラグインをインストールするとサイドパネルに `Git` タブが即時表示されます（アプリ再起動不要、サイドパネル非表示時も `プラグイン > ✓ Git Easy` から開けます）。未初期化フォルダではワンクリックで `git init`＆初回スナップショット作成ができ、初期化済みフォルダでは各種 Git 操作と非同期キャッシュされた履歴一覧（クリックでコミット詳細・変更ファイル表示）を利用できます。*
+- **Untitled File Defaults / 新規ファイルの保存デフォルト**:
+  - New untitled buffers default to **UTF-8** and the **OS standard line ending** (`CRLF` on Windows, `LF` on macOS/Linux).
+  - On the first Save As, if no extension is entered, Zee automatically appends `.txt` (or the extension matching the active syntax highlighter).
+  - *新規ファイルは UTF-8＋OS標準改行コード（Windows は CRLF、macOS/Linux は LF）で作成され、初回保存時に拡張子が未入力なら `.txt`（シンタックス指定済みなら対応拡張子）を自動補完します。*
 
 ### Mouse Block (Rectangular) Selection / マウス矩形選択
 

@@ -49,12 +49,11 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
 - **Dual GUI & CLI Parity / GUIとCLIの完全同期**:
   - Native hardware-accelerated desktop GUI (`Zee.app` / `zee.exe` / `zee --gui`) and terminal CLI (`zee` / `zee-cli`) share 100% feature and shortcut parity.
   - *GUI版とターミナルCLI版でショートカットや操作体系が100%一致。*
-- **Sidebar: File Tree & Outline / サイドバー（ファイルツリー & アウトライン）**:
-  - Collapsible file explorer and code symbol outline navigation.
-  - Full file management: create, rename, and delete files/folders directly via context menu (or `m` key in CLI).
-  - Dotfiles & hidden file toggle (`👁` button or `h` key).
-  - Multi-language symbol outline: Markdown, Rust, Python, Go, JSON, YAML, Shell, HTML, CSS.
-  - *フォルダツリーと関数/見出しのアウトライン表示。ファイルの新規作成・名前変更・削除や隠しファイル切り替えに対応。*
+- **Side Panel: Files, Outline & Git / サイドパネル（ファイルツリー・アウトライン・Git）**:
+  - Configurable as **Hidden / Left / Right** in Preferences (`⌘,` / `Ctrl+,`) or toggled anytime with `⌘B` / `Ctrl+B`.
+  - Collapsible file explorer and code symbol outline navigation (Markdown, Rust, Python, Go, JSON, YAML, Shell, HTML, CSS) with full file management and dotfiles toggle (`👁` / `h`).
+  - Installing the `git-easy` plugin adds an integrated **Git** tab to the side panel (one-click `git init` for uninitialized folders, snapshot/draft/merge/restore/status controls, and asynchronous commit history with click-to-view commit details).
+  - *設定画面で「非表示 / 左側 / 右側」を選択可能。ファイル管理・多言語アウトラインに加え、`git-easy` 導入時はサイドパネルに `Git` タブが統合され、`git init`・スナップショット・ドラフト操作・非同期コミット履歴＆詳細表示を完結できます。*
 - **Fuzzy Finder & Project Search / クイックオープン & プロジェクト全体検索**:
   - `Ctrl+P` / `Cmd+P`: Fast workspace fuzzy file finder.
   - `Ctrl+Shift+F` / `Cmd+Shift+F`: Instant workspace-wide search (grep) across all project files with direct jump to matching line and column.
@@ -81,10 +80,10 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
   - *ファイル名に行番号を添えて即座に対象行を開く。*
 - **Extensible Plugins & Built-in Syntax Highlighting (34 Languages) / プラグイン・内蔵シンタックスハイライト（34言語対応）**:
   - Built-in syntax highlighting for **34 languages**: Batch (`.bat`/`.cmd`), C, C++, C#, CSS/SCSS/Less, Diff/Patch, Dockerfile, Elixir, Go, HTML, INI/Config (`.ini`/`.cfg`/`.conf`/`.env`), Java, JavaScript, JSON, LaTeX, Log (`.log` — timestamps including `YYYYMMDD` & severity levels `ERROR`/`WARN`/`INFO`/`DEBUG`), Lua, Makefile, Markdown, Perl, PHP, Plain Text, PostScript, PowerShell, Python, Ruby, Rust, Shell, SQL, Swift, TOML, TypeScript, XML, YAML. (See [MANUAL.md](MANUAL.md#built-in-syntax-highlighting--内蔵シンタックスハイライト対応言語一覧) for full extension list.)
-  - Embedded Lua 5.4 runtime for custom text transformers and outlines with an in-app Plugin Manager.
+  - Embedded Lua 5.4 runtime for custom text transformers and outlines with an in-app Plugin Manager that **hot-reloads plugins and menus across all windows without restarting Zee**.
   - Fully customizable color schemes (themes), syntax highlighting (regex-based), and translations (locales) via simple TOML files.
   - Built-in syntax highlighting (e.g. Python, Rust) can be automatically overridden simply by dropping a custom `python.toml` into `~/.config/zee/syntax/`.
-  - *34言語のシンタックスハイライトを標準内蔵（オフライン環境でも即利用可能）。Luaプラグインによる拡張に加え、テーマ・シンタックス・UI言語パックをTOMLファイルで自由にカスタマイズ・追加・上書き可能（[開発・カスタマイズガイド](docs/plugin_development_guide.md#10-静的リソース拡張テーマシンタックス言語パック)）。*
+  - *34言語のシンタックスハイライトを標準内蔵（オフライン環境でも即利用可能）。Luaプラグインによる拡張はアプリ再起動なしで全ウィンドウ・メニューに即時反映され、テーマ・シンタックス・UI言語パックもTOMLファイルで自由にカスタマイズ・追加・上書き可能（[開発・カスタマイズガイド](docs/plugin_development_guide.md#10-静的リソース拡張テーマシンタックス言語パック)）。*
 - **Optional Vi Mode / Viモード (Vim互換)**:
   - Modal editing (`Normal`, `Insert`, `Visual`, `VisualBlock`) with Ex command line (`:w`, `:q`, `:wq`, `:%s`).
   - Full Japanese IME transparency: automatically normalizes full-width keys (`っ` for `dd`, `い` for `i`).
@@ -93,8 +92,9 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
   - Browse, open, edit, and save Google Drive files seamlessly with OAuth 2.0 integration and credentials JSON import.
   - *Googleドライブ上のファイルを直接開いて同期・保存可能。認証JSONのインポートに対応。*
 - **In-App Self-Update / セルフアップデート**:
-  - One-click update check (`Help` → `Check for Updates...`) with automatic open tabs and session restoration.
-  - *ワンクリックで更新チェック・自動適用し、作業中のタブやカーソル位置を自動復元。*
+  - One-click update check (`Help` → `Check for Updates...`) with automatic open tabs and session restoration, graceful Unsaved Changes / Save As handling, and a persistent "Restart Now" banner if you defer restarting.
+  - New untitled files default to UTF-8 and the OS standard line ending (CRLF on Windows, LF on macOS/Linux), with automatic default extension completion (`.txt` or active syntax extension) on first Save As.
+  - *ワンクリックで更新チェック・自動適用し、未保存確認や保存キャンセル時も安全に復帰しつつ作業中のタブやカーソル位置を自動復元。新規ファイルの初回保存時は拡張子（`.txt` 等）を自動補完します。*
 
 ---
 

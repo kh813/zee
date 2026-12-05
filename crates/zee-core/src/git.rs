@@ -393,6 +393,36 @@ pub fn git_log_items(root: &Path, max_count: usize) -> Result<Vec<GitCommitItem>
     Ok(items)
 }
 
+/// Returns human-readable commit metadata and file change summary (`git show --stat`)
+/// for a specific commit hash. Rejects any non-hex input to prevent argument injection.
+pub fn git_commit_details(root: &Path, hash: &str) -> Result<String> {
+    let trimmed = hash.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        anyhow::bail!("Invalid commit hash: '{}'", hash);
+    }
+    ensure_git_repo(root)?;
+
+    let mut cmd = base_git_command(root);
+    cmd.args([
+        "show",
+        "--stat",
+        "--date=short",
+        "--format=Commit: %H%nAuthor: %an <%ae>%nDate:   %ad (%ar)%n%n%s%n%b",
+        trimmed,
+    ]);
+    let output = cmd.output().context("Failed to run git show")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git show failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 pub fn git_restore_latest(root: &Path, target: Option<&Path>) -> Result<String> {
     ensure_git_repo(root)?;
 
@@ -649,6 +679,33 @@ mod tests {
             std::fs::write(&log_file, "log").unwrap();
             assert!(is_path_ignored_in_repo(&temp_dir, &log_file, true));
             assert!(!is_path_ignored_in_repo(&temp_dir, &file, true));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_git_commit_details_and_hash_validation() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_git_commit_details_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Malformed or flag-like hashes must always be rejected
+        assert!(git_commit_details(&temp_dir, "").is_err());
+        assert!(git_commit_details(&temp_dir, "--version").is_err());
+        assert!(git_commit_details(&temp_dir, "abc123;rm").is_err());
+
+        if is_git_installed() {
+            std::fs::write(temp_dir.join("notes.txt"), "hello git\n").unwrap();
+            git_snapshot(&temp_dir, Some("Detail test commit")).unwrap();
+            let items = git_log_items(&temp_dir, 5).unwrap();
+            assert!(!items.is_empty());
+            let details = git_commit_details(&temp_dir, &items[0].hash).unwrap();
+            assert!(details.contains("Detail test commit"));
+            assert!(details.contains("notes.txt"));
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);

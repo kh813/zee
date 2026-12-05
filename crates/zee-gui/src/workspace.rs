@@ -77,8 +77,12 @@ pub struct Workspace {
     pub sidebar_tab: SidebarTab,
     /// Cached result of background `zee_core::git::is_git_repo(&file_tree.root_path)` probe.
     /// Updated asynchronously by `WindowView::schedule_git_menu_refresh` so the UI thread never
-    /// spawns blocking `git` subprocesses when deciding whether to show the History tab.
+    /// spawns blocking `git` subprocesses when rendering the Git side panel.
     pub is_git_repo: bool,
+    /// Cached current Git branch name for the active root folder (populated asynchronously).
+    pub git_branch: String,
+    /// Cached recent Git commits for the active root folder (populated asynchronously).
+    pub git_commits: Vec<zee_core::git::GitCommitItem>,
     pub file_tree: FileTree,
     pub outline_nodes: Vec<OutlineNode>,
     pub plugin_manager: zee_core::plugin::PluginManager,
@@ -129,6 +133,8 @@ impl Workspace {
             sidebar_visible,
             sidebar_tab: SidebarTab::Files,
             is_git_repo: false,
+            git_branch: String::new(),
+            git_commits: Vec::new(),
             file_tree,
             outline_nodes: Vec::new(),
             plugin_manager,
@@ -491,6 +497,8 @@ impl Workspace {
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
         self.is_git_repo = false;
+        self.git_branch.clear();
+        self.git_commits.clear();
     }
 
     /// Returns `true` whenever `git-easy` is installed so the sidebar `Git` tab is available
@@ -502,6 +510,32 @@ impl Workspace {
     /// Updates the cached `is_git_repo` flag from the background Git probe.
     pub fn set_is_git_repo(&mut self, is_git_repo: bool) {
         self.is_git_repo = is_git_repo;
+        if !is_git_repo {
+            self.git_branch.clear();
+            self.git_commits.clear();
+        }
+    }
+
+    /// Updates cached Git side-panel metadata (`is_git_repo`, branch name, commit history)
+    /// produced on the background executor so `SidebarView::render_git_panel` stays non-blocking.
+    pub fn set_git_panel_data(
+        &mut self,
+        is_git_repo: bool,
+        branch: String,
+        commits: Vec<zee_core::git::GitCommitItem>,
+    ) {
+        self.is_git_repo = is_git_repo;
+        if is_git_repo {
+            self.git_branch = if branch.is_empty() {
+                "main".to_string()
+            } else {
+                branch
+            };
+            self.git_commits = commits;
+        } else {
+            self.git_branch.clear();
+            self.git_commits.clear();
+        }
     }
 
     pub fn reload_config(&mut self) {
@@ -5095,6 +5129,59 @@ mod tests {
         let i18n_ja = zee_core::I18n::load("ja");
         assert!(i18n_ja.get("banner.update_pending_restart").contains("再起動"));
         assert_eq!(i18n_ja.get("banner.update_restart_now"), "今すぐ再起動");
+    }
+
+    #[test]
+    fn test_git_panel_is_async_cached_and_supports_commit_click() {
+        let mut ws = Workspace::new(Config::default());
+        assert!(ws.git_branch.is_empty());
+        assert!(ws.git_commits.is_empty());
+
+        let sample_commit = zee_core::git::GitCommitItem {
+            hash: "abc1234".to_string(),
+            author: "Tester".to_string(),
+            time_ago: "1 min ago".to_string(),
+            message: "Initial snapshot".to_string(),
+        };
+        ws.set_git_panel_data(true, "".to_string(), vec![sample_commit.clone()]);
+        assert!(ws.is_git_repo);
+        assert_eq!(ws.git_branch, "main");
+        assert_eq!(ws.git_commits, vec![sample_commit]);
+
+        // Switching to a non-repo clears cached branch & commits immediately
+        ws.set_git_panel_data(false, "main".to_string(), vec![]);
+        assert!(!ws.is_git_repo);
+        assert!(ws.git_branch.is_empty());
+        assert!(ws.git_commits.is_empty());
+
+        // SidebarView::render_git_panel must NEVER spawn synchronous git commands during render()
+        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+        let panel_start = sidebar_src
+            .find("fn render_git_panel(")
+            .expect("render_git_panel must exist");
+        let panel_end = sidebar_src[panel_start..]
+            .find("fn render_file_properties(")
+            .map(|o| panel_start + o)
+            .expect("render_file_properties must follow render_git_panel");
+        let panel_section = &sidebar_src[panel_start..panel_end];
+        assert!(
+            !panel_section.contains("zee_core::git::get_current_branch")
+                && !panel_section.contains("zee_core::git::git_log_items")
+                && !panel_section.contains("zee_core::git::is_git_repo"),
+            "render_git_panel must read cached git_branch/git_commits and never spawn synchronous git commands"
+        );
+        assert!(
+            panel_section.contains("SidebarEvent::GitCommitClick"),
+            "render_git_panel must emit SidebarEvent::GitCommitClick when clicking a commit row"
+        );
+
+        // WindowView must fetch commit details on the background executor
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        assert!(
+            window_view_src.contains("SidebarEvent::GitCommitClick")
+                && window_view_src.contains("zee_core::git::git_commit_details"),
+            "WindowView must handle SidebarEvent::GitCommitClick asynchronously via git_commit_details"
+        );
     }
 }
 

@@ -490,6 +490,47 @@ impl WindowView {
                 crate::widgets::sidebar_view::SidebarEvent::GitAction { command, path } => {
                     this.execute_git_easy_command(command, Some(path.clone()), cx);
                 }
+                crate::widgets::sidebar_view::SidebarEvent::GitCommitClick { hash } => {
+                    let root_path = this.workspace.read(cx).file_tree.root_path.clone();
+                    let hash_owned = hash.clone();
+                    let bg_executor = cx.background_executor().clone();
+                    cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                        let mut cx = cx.clone();
+                        async move {
+                            let hash_bg = hash_owned.clone();
+                            let details_res = bg_executor
+                                .spawn(async move {
+                                    zee_core::git::git_commit_details(&root_path, &hash_bg)
+                                })
+                                .await;
+                            let _ = this_weak.update(&mut cx, |view, cx| {
+                                match details_res {
+                                    Ok(details) => {
+                                        view.show_dialog(
+                                            DialogType::Message {
+                                                title: format!("Git Commit {}", hash_owned),
+                                                message: details,
+                                            },
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        view.show_dialog(
+                                            DialogType::Message {
+                                                title: format!("Git Commit {}", hash_owned),
+                                                message: format!("{:#}", err),
+                                            },
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
         }).detach();
 
@@ -1961,29 +2002,49 @@ impl WindowView {
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let (is_repo, is_ignored) = bg_executor
+                let (is_repo, is_ignored, branch, commits) = bg_executor
                     .spawn(async move {
                         let is_repo = zee_core::git::is_git_repo(&bg_root);
                         let is_ignored = bg_file
                             .as_deref()
                             .map(|p| zee_core::git::is_path_ignored_in_repo(&bg_root, p, is_repo))
                             .unwrap_or(false);
-                        (is_repo, is_ignored)
+                        let (branch, commits) = if is_repo {
+                            let b = zee_core::git::get_current_branch(&bg_root);
+                            let c = zee_core::git::git_log_items(&bg_root, 50).unwrap_or_default();
+                            (b, c)
+                        } else {
+                            (String::new(), Vec::new())
+                        };
+                        (is_repo, is_ignored, branch, commits)
                     })
                     .await;
 
                 let _ = this.update(&mut cx, |view, cx| {
                     let menu_changed = view.git_menu_cache.apply_result(cache_key.clone(), generation, is_repo, is_ignored);
                     let current_root = view.workspace.read(cx).file_tree.root_path.clone();
-                    let mut repo_changed = false;
-                    if current_root == cache_key.0 && view.workspace.read(cx).is_git_repo != is_repo {
-                        repo_changed = true;
-                        view.workspace.update(cx, |w, cx| {
-                            w.set_is_git_repo(is_repo);
-                            cx.notify();
-                        });
+                    let mut panel_changed = false;
+                    if current_root == cache_key.0 {
+                        let normalized_branch = if is_repo {
+                            if branch.is_empty() { "main".to_string() } else { branch }
+                        } else {
+                            String::new()
+                        };
+                        let needs_update = {
+                            let w = view.workspace.read(cx);
+                            w.is_git_repo != is_repo
+                                || w.git_branch != normalized_branch
+                                || w.git_commits != commits
+                        };
+                        if needs_update {
+                            panel_changed = true;
+                            view.workspace.update(cx, |w, cx| {
+                                w.set_git_panel_data(is_repo, normalized_branch, commits);
+                                cx.notify();
+                            });
+                        }
                     }
-                    if menu_changed || repo_changed {
+                    if menu_changed || panel_changed {
                         view.update_native_menus(cx);
                         cx.notify();
                     }

@@ -4185,6 +4185,7 @@ impl App {
 
                         let _ = Config::write_key("theme", &new_cfg.theme);
                         let _ = Config::write_key("language", &new_cfg.language);
+                        let _ = Config::write_key("sidebar", &new_cfg.sidebar.to_string());
                         let _ = Config::write_key("sidebar_position", &new_cfg.sidebar_position);
                         let _ = Config::write_key("tab_size", &new_cfg.tab_size.to_string());
                         let _ = Config::write_key("expand_tab", &new_cfg.expand_tab.to_string());
@@ -4197,6 +4198,7 @@ impl App {
                         let _ = Config::save_show_hidden(new_cfg.show_hidden);
 
                         self.config = *new_cfg;
+                        self.sidebar.visible = self.config.sidebar;
 
                         if self.config.show_hidden != old_show_hidden {
                             self.sidebar.file_tree.set_show_hidden(self.config.show_hidden);
@@ -8293,6 +8295,8 @@ mod tests {
         zee_core::Config::set_custom_config_dir(Some(temp_dir.clone()));
 
         let mut app = App::new(vec![]).expect("Failed to init App");
+        app.config.sidebar = true;
+        app.sidebar.visible = true;
         app.config.sidebar_position = "left".to_string();
 
         // Open File menu (index 0)
@@ -8342,6 +8346,8 @@ mod tests {
         zee_core::Config::set_custom_config_dir(Some(temp_dir.clone()));
 
         let mut app = App::new(vec![]).expect("Failed to init App");
+        app.config.sidebar = true;
+        app.sidebar.visible = true;
         app.config.sidebar_position = "left".to_string();
 
         // Open settings via Ctrl+, shortcut

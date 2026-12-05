@@ -295,24 +295,19 @@ impl Dialog {
         }).detach();
     }
 
-    fn start_apply_update(&mut self, asset_url: String, cx: &mut Context<Self>) {
+    fn start_apply_update(&mut self, asset_url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.update_status = Some(UpdateStatus::Downloading);
         cx.notify();
 
-        // Save window state and multi-window session state so that all windows, bounds, tabs, pinned state, cursor positions, root folder, and sidebar state are preserved after relaunch
-        let active_win = cx.active_window();
-        let window_state = if let Some(aw) = active_win {
-            cx.update_window(aw, |_, window, _| {
-                crate::app::window_bounds_to_state(window.window_bounds())
-            }).ok()
-        } else {
-            None
-        }.or_else(zee_core::window_state::WindowState::load);
+        // Save window state and multi-window session state directly from `window` so that
+        // all windows, live bounds, tabs, pinned state, cursor positions, root folder,
+        // and sidebar state are preserved after relaunch without re-entering `update_window`.
+        let window_state = Some(crate::app::window_bounds_to_state(window.window_bounds()));
         if let Some(ref ws_state) = window_state {
             let _ = ws_state.save();
         }
 
-        let current_ws_ref = active_win.map(|aw| (aw, &self.workspace, window_state.clone()));
+        let current_ws_ref = Some((window.window_handle(), &self.workspace, window_state));
         let session = crate::app::capture_all_windows_session(current_ws_ref, cx);
         let _ = session.save();
 
@@ -1551,8 +1546,8 @@ impl Dialog {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .cursor_pointer()
                                                 .hover(|s| s.opacity(0.9))
-                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                    this.start_apply_update(url.clone(), cx);
+                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                                    this.start_apply_update(url.clone(), window, cx);
                                                 }))
                                                 .child(self.i18n.get("dialog.update.btn_update").to_string())
                                         } else {
@@ -2107,6 +2102,7 @@ impl Dialog {
                 let word_wrap = workspace.config.word_wrap;
                 let trim_trailing_whitespace = workspace.config.trim_trailing_whitespace;
                 let ensure_final_newline = workspace.config.ensure_final_newline;
+                let sidebar_visible = workspace.sidebar_visible;
                 let sidebar_position = workspace.config.sidebar_position.clone();
                 let startup_window = zee_core::config::normalize_startup_window(&workspace.config.startup_window);
                 let startup_folder = zee_core::config::normalize_startup_folder(&workspace.config.startup_folder);
@@ -2985,7 +2981,7 @@ impl Dialog {
                                      )
                              )
                      )
-                     // Sidebar Position Row
+                     // Side Panel Row (Hidden / Left / Right)
                      .child(
                          div()
                              .flex()
@@ -3005,7 +3001,34 @@ impl Dialog {
                                      .items_center()
                                      .gap_1p5()
                                      .child({
-                                         let is_left = sidebar_position == "left";
+                                         let is_hidden = !sidebar_visible;
+                                         div()
+                                             .h(px(24.0))
+                                             .px_3()
+                                             .flex()
+                                             .items_center()
+                                             .justify_center()
+                                             .rounded_md()
+                                             .border_1()
+                                             .border_color(if is_hidden { accent } else { chip_border })
+                                             .bg(if is_hidden { chip_active_bg } else { chip_bg })
+                                             .text_size(px(11.5))
+                                             .font_weight(if is_hidden { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                             .cursor_pointer()
+                                             .hover(|s| s.opacity(0.85))
+                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                 this.workspace.update(cx, |w, cx| {
+                                                     w.sidebar_visible = false;
+                                                     w.config.sidebar = false;
+                                                     let _ = zee_core::config::Config::write_key("sidebar", "false");
+                                                     cx.notify();
+                                                 });
+                                                 cx.notify();
+                                             }))
+                                             .child(self.i18n.get("dialog.settings.sidebar_hidden").to_string())
+                                     })
+                                     .child({
+                                         let is_left = sidebar_visible && sidebar_position == "left";
                                          div()
                                              .h(px(24.0))
                                              .px_3()
@@ -3022,7 +3045,10 @@ impl Dialog {
                                              .hover(|s| s.opacity(0.85))
                                              .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                  this.workspace.update(cx, |w, cx| {
+                                                     w.sidebar_visible = true;
+                                                     w.config.sidebar = true;
                                                      w.config.sidebar_position = "left".to_string();
+                                                     let _ = zee_core::config::Config::write_key("sidebar", "true");
                                                      let _ = zee_core::config::Config::write_key("sidebar_position", "left");
                                                      cx.notify();
                                                  });
@@ -3031,7 +3057,7 @@ impl Dialog {
                                              .child(self.i18n.get("dialog.settings.sidebar_left").to_string())
                                      })
                                      .child({
-                                         let is_right = sidebar_position != "left";
+                                         let is_right = sidebar_visible && sidebar_position != "left";
                                          div()
                                              .h(px(24.0))
                                              .px_3()
@@ -3048,7 +3074,10 @@ impl Dialog {
                                              .hover(|s| s.opacity(0.85))
                                              .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                  this.workspace.update(cx, |w, cx| {
+                                                     w.sidebar_visible = true;
+                                                     w.config.sidebar = true;
                                                      w.config.sidebar_position = "right".to_string();
+                                                     let _ = zee_core::config::Config::write_key("sidebar", "true");
                                                      let _ = zee_core::config::Config::write_key("sidebar_position", "right");
                                                      cx.notify();
                                                  });
@@ -3570,6 +3599,8 @@ impl Dialog {
                                             w.config.expand_tab = false;
                                             w.config.trim_trailing_whitespace = false;
                                             w.config.ensure_final_newline = false;
+                                            w.sidebar_visible = false;
+                                            w.config.sidebar = false;
                                             w.config.sidebar_position = "right".to_string();
                                             w.config.startup_window = zee_core::config::default_startup_window();
                                             w.config.startup_folder = zee_core::config::default_startup_folder();
@@ -3583,6 +3614,7 @@ impl Dialog {
                                             let _ = zee_core::config::Config::write_key("expand_tab", "false");
                                             let _ = zee_core::config::Config::write_key("trim_trailing_whitespace", "false");
                                             let _ = zee_core::config::Config::write_key("ensure_final_newline", "false");
+                                            let _ = zee_core::config::Config::write_key("sidebar", "false");
                                             let _ = zee_core::config::Config::write_key("sidebar_position", "right");
                                             let _ = zee_core::config::Config::write_key("startup_window", "new");
                                             let _ = zee_core::config::Config::write_key("startup_folder", "previous");

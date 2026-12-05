@@ -401,7 +401,8 @@ impl I18n {
         m.insert("dialog.settings.line_height".to_string(), "Line Height".to_string());
         m.insert("dialog.settings.ui_font_size".to_string(), "UI Font Size".to_string());
         m.insert("dialog.settings.tab_size".to_string(), "Tab Width".to_string());
-        m.insert("dialog.settings.sidebar_position".to_string(), "Sidebar Position".to_string());
+        m.insert("dialog.settings.sidebar_position".to_string(), "Side Panel".to_string());
+        m.insert("dialog.settings.sidebar_hidden".to_string(), "Hidden".to_string());
         m.insert("dialog.settings.sidebar_left".to_string(), "Left".to_string());
         m.insert("dialog.settings.sidebar_right".to_string(), "Right".to_string());
         m.insert("dialog.settings.startup_window".to_string(), "Startup Window".to_string());
@@ -727,7 +728,8 @@ impl I18n {
         m.insert("dialog.settings.line_height".to_string(), "行の高さ".to_string());
         m.insert("dialog.settings.ui_font_size".to_string(), "UIフォントサイズ".to_string());
         m.insert("dialog.settings.tab_size".to_string(), "タブ幅".to_string());
-        m.insert("dialog.settings.sidebar_position".to_string(), "サイドバーの位置".to_string());
+        m.insert("dialog.settings.sidebar_position".to_string(), "サイドパネル".to_string());
+        m.insert("dialog.settings.sidebar_hidden".to_string(), "非表示".to_string());
         m.insert("dialog.settings.sidebar_left".to_string(), "左側".to_string());
         m.insert("dialog.settings.sidebar_right".to_string(), "右側".to_string());
         m.insert("dialog.settings.startup_window".to_string(), "起動時のウィンドウ".to_string());

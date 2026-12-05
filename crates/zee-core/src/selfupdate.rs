@@ -516,11 +516,37 @@ fn apply_macos_gui_bundle(zip_bytes: &[u8], current_exe: &Path) -> Result<()> {
 
     let staging_dir = tempfile_staging_dir("zee-update")?;
     let new_app_path = extract_zip_app_bundle(zip_bytes, &staging_dir)?;
+
+    // Pre-strip quarantine attributes and ad-hoc sign the staged .app bundle BEFORE
+    // triggering graceful exit so the post-exit swap only needs an instant atomic `mv`
+    // + `open -a`, minimizing perceived restart latency.
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&new_app_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = Command::new("xattr")
+        .arg("-cr")
+        .arg(&new_app_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&new_app_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
     #[cfg(unix)]
     let pid = std::process::id();
 
     // Spawn detached helper script to wait for the running app process to exit,
-    // swap the .app bundle, remove quarantine attributes, and relaunch the new app.
+    // swap the pre-signed .app bundle, and relaunch the new app.
     let script = r#"APP="$1"
 NEW_APP="$2"
 STAGING="$3"
@@ -529,7 +555,7 @@ PID="$4"
 # Wait for the running app process to exit cleanly before swapping bundles.
 # Never force-kill ($PID) so the user can finish responding to Unsaved Changes / Save As dialogs.
 while kill -0 "$PID" 2>/dev/null; do
-    sleep 0.2
+    sleep 0.1
 done
 
 # Backup current application bundle in case replacement fails
@@ -539,10 +565,6 @@ SWAPPED=0
 
 if mv "$APP" "$BACKUP"; then
     if mv "$NEW_APP" "$APP"; then
-        # Strip quarantine and ad-hoc sign so Gatekeeper doesn't block relaunch
-        xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-        xattr -cr "$APP" 2>/dev/null || true
-        codesign --force --deep --sign - "$APP" 2>/dev/null || true
         SWAPPED=1
     else
         # Rollback to original bundle if moving new app failed
@@ -550,16 +572,13 @@ if mv "$APP" "$BACKUP"; then
     fi
 fi
 
-# If swap succeeded, remove the old backup
+# Clean up backup & staging in the background AFTER launching the new app
+open -a "$APP"
+
 if [ "$SWAPPED" -eq 1 ]; then
     rm -rf "$BACKUP"
 fi
-
-# Clean up staging directory
 rm -rf "$STAGING"
-
-# Automatically relaunch the application (new version if succeeded, original if rolled back)
-open -a "$APP"
 "#;
 
     let child = Command::new("/bin/sh")

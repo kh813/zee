@@ -3064,6 +3064,7 @@ pub struct SettingsDialog {
     pub i18n_theme: String,
     pub i18n_lang: String,
     pub i18n_sidebar_pos: String,
+    pub i18n_hidden: String,
     pub i18n_left: String,
     pub i18n_right: String,
     pub i18n_tab_size: String,
@@ -3109,6 +3110,7 @@ impl SettingsDialog {
             i18n_theme: i18n.get("dialog.settings.theme").to_string(),
             i18n_lang: i18n.get("dialog.settings.language").to_string(),
             i18n_sidebar_pos: i18n.get("dialog.settings.sidebar_position").to_string(),
+            i18n_hidden: i18n.get("dialog.settings.sidebar_hidden").to_string(),
             i18n_left: i18n.get("dialog.settings.sidebar_left").to_string(),
             i18n_right: i18n.get("dialog.settings.sidebar_right").to_string(),
             i18n_tab_size: i18n.get("dialog.settings.tab_size").to_string(),
@@ -3148,10 +3150,17 @@ impl SettingsDialog {
                 });
             }
             2 => {
-                let cur_idx = if self.config.sidebar_position == "right" { 1 } else { 0 };
+                let cur_idx = if !self.config.sidebar {
+                    0
+                } else if self.config.sidebar_position == "left" {
+                    1
+                } else {
+                    2
+                };
                 self.active_dropdown = Some(DropdownState {
                     row: 2,
                     items: vec![
+                        ("hidden".to_string(), self.i18n_hidden.clone()),
                         ("left".to_string(), self.i18n_left.clone()),
                         ("right".to_string(), self.i18n_right.clone()),
                     ],
@@ -3186,7 +3195,14 @@ impl SettingsDialog {
                 match drop.row {
                     0 => self.config.theme = id.clone(),
                     1 => self.config.language = id.clone(),
-                    2 => self.config.sidebar_position = id.clone(),
+                    2 => {
+                        if id == "hidden" {
+                            self.config.sidebar = false;
+                        } else {
+                            self.config.sidebar = true;
+                            self.config.sidebar_position = id.clone();
+                        }
+                    }
                     3 => {
                         if let Ok(sz) = id.parse::<usize>() {
                             self.config.tab_size = sz;
@@ -3234,11 +3250,25 @@ impl SettingsDialog {
         self.config.language = self.languages[next_idx].0.clone();
     }
 
-    fn cycle_sidebar_pos(&mut self) {
-        if self.config.sidebar_position == "left" {
-            self.config.sidebar_position = "right".to_string();
+    fn cycle_sidebar_pos(&mut self, next: bool) {
+        let cur_idx: usize = if !self.config.sidebar {
+            0
+        } else if self.config.sidebar_position == "left" {
+            1
         } else {
-            self.config.sidebar_position = "left".to_string();
+            2
+        };
+        let next_idx = if next { (cur_idx + 1) % 3 } else { (cur_idx + 2) % 3 };
+        match next_idx {
+            0 => self.config.sidebar = false,
+            1 => {
+                self.config.sidebar = true;
+                self.config.sidebar_position = "left".to_string();
+            }
+            _ => {
+                self.config.sidebar = true;
+                self.config.sidebar_position = "right".to_string();
+            }
         }
     }
 
@@ -3257,7 +3287,7 @@ impl SettingsDialog {
         match row {
             0 => self.cycle_theme(next),
             1 => self.cycle_lang(next),
-            2 => self.cycle_sidebar_pos(),
+            2 => self.cycle_sidebar_pos(next),
             3 => self.cycle_tab_size(next),
             4 => self.config.expand_tab = !self.config.expand_tab,
             5 => self.config.line_numbers = !self.config.line_numbers,
@@ -3292,7 +3322,13 @@ impl Dialog for SettingsDialog {
 
         let cur_theme_name = self.themes.iter().find(|(id, _)| id == &self.config.theme).map(|(_, n)| n.as_str()).unwrap_or(&self.config.theme);
         let cur_lang_name = self.languages.iter().find(|(id, _)| id == &self.config.language).map(|(_, n)| n.as_str()).unwrap_or(&self.config.language);
-        let cur_sidebar_pos = if self.config.sidebar_position == "left" { &self.i18n_left } else { &self.i18n_right };
+        let cur_sidebar_pos = if !self.config.sidebar {
+            &self.i18n_hidden
+        } else if self.config.sidebar_position == "left" {
+            &self.i18n_left
+        } else {
+            &self.i18n_right
+        };
 
         let format_dropdown_box = |val: &str, max_inner_w: usize| -> String {
             let mut truncated = String::new();
@@ -3430,7 +3466,15 @@ impl Dialog for SettingsDialog {
                 let cur_config_val = match drop.row {
                     0 => self.config.theme.as_str(),
                     1 => self.config.language.as_str(),
-                    2 => self.config.sidebar_position.as_str(),
+                    2 => {
+                        if !self.config.sidebar {
+                            "hidden"
+                        } else if self.config.sidebar_position == "left" {
+                            "left"
+                        } else {
+                            "right"
+                        }
+                    }
                     _ => "",
                 };
 
@@ -4644,21 +4688,33 @@ mod tests {
         let i18n = zee_core::I18n::load("en");
         let themes = zee_core::theme::Theme::load_all();
         let mut config = zee_core::Config::default();
+        config.sidebar = true;
         config.sidebar_position = "left".to_string();
         config.tab_size = 4;
 
         let mut dialog = SettingsDialog::new(config, &themes, &i18n);
         assert_eq!(dialog.selected_row, 0);
 
-        // Navigate Down to Sidebar Position (row 2)
+        // Navigate Down to Side Panel (row 2)
         dialog.handle_key(make_key(KeyCode::Down));
         assert_eq!(dialog.selected_row, 1);
         dialog.handle_key(make_key(KeyCode::Down));
         assert_eq!(dialog.selected_row, 2);
 
-        // Toggle Sidebar Position from left to right
+        // Cycle Side Panel: left -> right -> hidden -> left -> right
+        assert!(dialog.config.sidebar);
         assert_eq!(dialog.config.sidebar_position, "left");
         dialog.handle_key(make_key(KeyCode::Right));
+        assert!(dialog.config.sidebar);
+        assert_eq!(dialog.config.sidebar_position, "right");
+        dialog.handle_key(make_key(KeyCode::Right));
+        assert!(!dialog.config.sidebar);
+        assert_eq!(dialog.config.sidebar_position, "right"); // preserves last side for Cmd+B/Ctrl+B
+        dialog.handle_key(make_key(KeyCode::Right));
+        assert!(dialog.config.sidebar);
+        assert_eq!(dialog.config.sidebar_position, "left");
+        dialog.handle_key(make_key(KeyCode::Right));
+        assert!(dialog.config.sidebar);
         assert_eq!(dialog.config.sidebar_position, "right");
 
         // Navigate Down to Tab Size (row 3) and cycle tab size

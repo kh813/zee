@@ -4890,6 +4890,66 @@ mod tests {
             "editor_view.rs input handlers must use window.dispatch_action instead of cx.dispatch_action"
         );
     }
+
+    #[test]
+    fn test_update_presigning_empty_session_guard_and_side_panel_three_way_setting() {
+        // 1. macOS auto-updater pre-signs staged .app before spawning post-exit swap script
+        let selfupdate_src = include_str!("../../zee-core/src/selfupdate.rs").replace("\r\n", "\n");
+        let mac_fn_start = selfupdate_src
+            .find("fn apply_macos_gui_bundle(")
+            .expect("apply_macos_gui_bundle must exist");
+        let mac_fn_end = selfupdate_src[mac_fn_start..]
+            .find("fn extract_zip_app_bundle(")
+            .map(|o| mac_fn_start + o)
+            .expect("extract_zip_app_bundle must follow apply_macos_gui_bundle");
+        let mac_fn = &selfupdate_src[mac_fn_start..mac_fn_end];
+        let presign_pos = mac_fn
+            .find("Command::new(\"codesign\")")
+            .expect("apply_macos_gui_bundle must pre-sign staged .app before spawning swap script");
+        let script_pos = mac_fn
+            .find("let script = r#\"")
+            .expect("apply_macos_gui_bundle must define swap script");
+        assert!(
+            presign_pos < script_pos,
+            "codesign must run on staged .app before spawning the exit-waiting swap script"
+        );
+        let open_pos = mac_fn
+            .find("open -a \"$APP\"")
+            .expect("swap script must launch updated app");
+        let cleanup_pos = mac_fn
+            .find("rm -rf \"$STAGING\"")
+            .expect("swap script must clean up staging dir");
+        assert!(
+            open_pos < cleanup_pos,
+            "swap script should launch updated app before cleaning up staging/backup"
+        );
+
+        // 2. Empty session capture must never overwrite update_session.json or gui_session.json,
+        //    and start_apply_update must take `window: &mut Window` directly.
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(
+            app_src.contains("if captured_windows.is_empty() {\n        return;\n    }"),
+            "persist_session_on_exit_or_last_close must guard against overwriting sessions with 0 captured windows"
+        );
+
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(
+            dialog_src.contains("fn start_apply_update(&mut self, asset_url: String, window: &mut Window, cx: &mut Context<Self>)"),
+            "start_apply_update must accept `window: &mut Window` to capture live bounds without re-entering update_window"
+        );
+
+        // 3. Settings UI exposes 3-way Side Panel (Hidden / Left / Right) in both EN & JA
+        assert!(dialog_src.contains("dialog.settings.sidebar_hidden"));
+        assert!(dialog_src.contains("dialog.settings.sidebar_left"));
+        assert!(dialog_src.contains("dialog.settings.sidebar_right"));
+
+        let i18n_en = zee_core::I18n::load("en");
+        assert_eq!(i18n_en.get("dialog.settings.sidebar_position"), "Side Panel");
+        assert_eq!(i18n_en.get("dialog.settings.sidebar_hidden"), "Hidden");
+        let i18n_ja = zee_core::I18n::load("ja");
+        assert_eq!(i18n_ja.get("dialog.settings.sidebar_position"), "サイドパネル");
+        assert_eq!(i18n_ja.get("dialog.settings.sidebar_hidden"), "非表示");
+    }
 }
 
 

@@ -702,17 +702,17 @@ pub fn open_window_with_editor(
     .expect("Failed to open torn-off window");
 }
 
-/// Capture all open Zee windows into a single multi-window `UpdateSession`.
+/// Capture all open Zee windows into per-window session snapshots.
 /// Pass `current_window` when called from inside an active window update callback
 /// so that window is read directly without re-entering `update_window`.
-pub fn capture_all_windows_session(
+pub fn capture_all_windows_sessions(
     current_window: Option<(
         AnyWindowHandle,
         &Entity<Workspace>,
         Option<zee_core::window_state::WindowState>,
     )>,
     cx: &mut App,
-) -> zee_core::session::UpdateSession {
+) -> Vec<zee_core::session::WindowSession> {
     let handles = cx.window_stack().unwrap_or_else(|| cx.windows());
     let mut windows = Vec::with_capacity(handles.len());
 
@@ -741,7 +741,21 @@ pub fn capture_all_windows_session(
         }
     }
 
-    zee_core::session::UpdateSession::from_windows(windows)
+    windows
+}
+
+/// Capture all open Zee windows into a single multi-window `UpdateSession`.
+/// Pass `current_window` when called from inside an active window update callback
+/// so that window is read directly without re-entering `update_window`.
+pub fn capture_all_windows_session(
+    current_window: Option<(
+        AnyWindowHandle,
+        &Entity<Workspace>,
+        Option<zee_core::window_state::WindowState>,
+    )>,
+    cx: &mut App,
+) -> zee_core::session::UpdateSession {
+    zee_core::session::UpdateSession::from_windows(capture_all_windows_sessions(current_window, cx))
 }
 
 /// Tracks whether the current quit flow was initiated by an auto-update
@@ -958,7 +972,13 @@ pub fn persist_session_on_exit_or_last_close(
         save_first_window_state(cx);
     }
 
-    let full_session = capture_all_windows_session(current_window, cx);
+    let captured_windows = capture_all_windows_sessions(current_window, cx);
+    // Defensive guard: never overwrite an existing update_session.json or gui_session.json
+    // with an empty snapshot if no live windows could be inspected.
+    if captured_windows.is_empty() {
+        return;
+    }
+    let full_session = zee_core::session::UpdateSession::from_windows(captured_windows);
 
     let restart_kind = pending_restart_kind(cx);
     if restart_kind != PendingRestartKind::None || zee_core::session::UpdateSession::exists() {

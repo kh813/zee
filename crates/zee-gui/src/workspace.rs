@@ -3773,8 +3773,12 @@ mod tests {
             payload_md.snapshot_fingerprint,
             md_syntax,
         ));
-        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), md_text);
+        assert_eq!(
+            std::fs::read_to_string(&md_path).unwrap().replace("\r\n", "\n"),
+            md_text
+        );
         let md_editor = ws.editor_by_id(id_md).unwrap();
+        assert_eq!(md_editor.line_ending, zee_core::LineEnding::os_default());
         assert!(!md_editor.is_modified());
         assert!(md_editor.is_markdown(), "Saved untitled .md must now have Markdown syntax active");
 

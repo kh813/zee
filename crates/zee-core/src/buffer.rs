@@ -2621,12 +2621,9 @@ impl Editor {
         if ensure_final_newline && self.rope.len_chars() > 0 {
             let last_char = self.rope.char(self.rope.len_chars() - 1);
             if last_char != '\n' && last_char != '\r' {
-                let nl = match self.line_ending {
-                    LineEnding::Lf => "\n",
-                    LineEnding::Crlf => "\r\n",
-                    LineEnding::Cr => "\r",
-                };
-                self.rope.insert(self.rope.len_chars(), nl);
+                // Keep the in-memory Rope LF-normalized; `prepare_save_payload`
+                // converts `\n` to `self.line_ending` (CRLF/CR/LF) when writing to disk.
+                self.rope.insert(self.rope.len_chars(), "\n");
                 modified = true;
             }
         }
@@ -4763,6 +4760,17 @@ mod tests {
         editor4.insert(0, "abc");
         editor4.cleanup_on_save(false, true);
         assert_eq!(editor4.rope.to_string(), "abc\n");
+
+        // Regression test: CRLF editor keeps in-memory rope LF-normalized during cleanup_on_save
+        // while serializing CRLF bytes on disk via prepare_save_payload.
+        let mut crlf_editor = Editor::new();
+        crlf_editor.line_ending = LineEnding::Crlf;
+        crlf_editor.insert(0, "hello   \nworld\t ");
+        assert!(crlf_editor.cleanup_on_save(true, true));
+        assert_eq!(crlf_editor.rope.to_string(), "hello\nworld\n");
+        assert!(!crlf_editor.rope.to_string().contains('\r'));
+        let payload = crlf_editor.prepare_save_payload(std::path::PathBuf::from("test.txt"), false, false);
+        assert_eq!(std::str::from_utf8(&payload.bytes).unwrap(), "hello\r\nworld\r\n");
     }
 
     #[test]
@@ -5568,12 +5576,13 @@ mod tests {
         let md_path = temp_dir.join("memo.md");
         let md_text = "- aaaa\n- bbbb \n- ";
         let mut md_editor = Editor::new();
+        assert_eq!(md_editor.line_ending, LineEnding::os_default());
         md_editor.insert(0, md_text);
         let md_payload = md_editor.prepare_save_payload(md_path.clone(), true, true);
         assert!(md_payload.needs_syntax_detection);
         Editor::write_save_payload_to_disk(&md_payload).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&md_path).unwrap(),
+            std::fs::read_to_string(&md_path).unwrap().replace("\r\n", "\n"),
             md_text,
             "Two-phase Save As to .md must preserve '- ' and trailing spaces without final newline"
         );

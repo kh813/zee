@@ -1420,18 +1420,18 @@ impl I18n {
     }
 
     pub fn parse_locale_toml(content: &str) -> anyhow::Result<HashMap<String, String>> {
-        use toml_span::parse;
-        let value = parse(content).map_err(|e| anyhow::anyhow!("failed to parse locale TOML: {:?}", e))?;
+        let value: toml::Value = toml::from_str(content)
+            .map_err(|e| anyhow::anyhow!("failed to parse locale TOML: {}", e))?;
         let mut map = HashMap::new();
         if let Some(table) = value.as_table() {
             for (k, v) in table {
-                Self::flatten_toml_value(&k.to_string(), v, &mut map);
+                Self::flatten_toml_value(k, v, &mut map);
             }
         }
         Ok(map)
     }
 
-    fn flatten_toml_value(prefix: &str, value: &toml_span::Value, map: &mut HashMap<String, String>) {
+    fn flatten_toml_value(prefix: &str, value: &toml::Value, map: &mut HashMap<String, String>) {
         if let Some(s) = value.as_str() {
             map.insert(prefix.to_string(), s.to_string());
         } else if let Some(table) = value.as_table() {
@@ -1538,5 +1538,21 @@ mod tests {
             "The following keys lack Japanese translations: {:?}",
             missing_keys
         );
+    }
+
+    #[test]
+    fn test_parse_locale_toml_flattens_nested_tables() {
+        let sample = r#"
+[menu]
+file = "File"
+[menu.view]
+syntax = "Syntax"
+[dialog.settings]
+title = "Preferences"
+"#;
+        let map = I18n::parse_locale_toml(sample).expect("parse_locale_toml should succeed");
+        assert_eq!(map.get("menu.file").map(String::as_str), Some("File"));
+        assert_eq!(map.get("menu.view.syntax").map(String::as_str), Some("Syntax"));
+        assert_eq!(map.get("dialog.settings.title").map(String::as_str), Some("Preferences"));
     }
 }

@@ -11,7 +11,6 @@ repository.workspace = true
 anyhow        = { workspace = true }
 serde         = { workspace = true }
 toml          = "0.8"
-toml-span     = { workspace = true }
 regex         = { workspace = true }
 aho-corasick  = { workspace = true }
 unicode-width = { workspace = true }
@@ -20,7 +19,9 @@ encoding_rs   = { workspace = true }
 ropey         = { workspace = true }
 rayon         = { workspace = true }
 serde_json    = { workspace = true }
-ureq          = { version = "2.10", features = ["json"] }
+# Use OS native trust store (`native-certs`) so the bundled ~250 KB `webpki-roots`
+# certificate table is dead-code-eliminated by LTO and corporate/OS CAs are respected.
+ureq          = { version = "2.10", features = ["json", "native-certs"] }
 flate2        = "1.0"
 walkdir       = { workspace = true }
 tar           = "0.4"

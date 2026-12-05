@@ -10,7 +10,6 @@ repository = "https://github.com/kh813/zee"
 [workspace.dependencies]
 anyhow        = { version = "1.0", features = ["backtrace"] }
 serde         = { version = "1.0", features = ["derive"] }
-toml-span     = "0.6"
 regex         = "1.12"
 aho-corasick  = "1.1"
 unicode-width = "0.2"

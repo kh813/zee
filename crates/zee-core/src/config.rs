@@ -124,7 +124,7 @@ impl Config {
         if let Some(path) = Config::config_file_path() {
             if path.exists() {
                 if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(raw) = toml_span::parse(&content) {
+                    if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
                         if let Ok(loaded) = Config::deserialize_from_value(&raw) {
                             config = loaded;
                         }
@@ -135,11 +135,11 @@ impl Config {
         config
     }
 
-    fn deserialize_from_value(value: &toml_span::Value) -> Result<Self> {
+    fn deserialize_from_value(value: &toml::Value) -> Result<Self> {
         let mut config = Config::default();
         if let Some(table) = value.as_table() {
             for (k, v) in table {
-                let key_str = k.name.as_ref();
+                let key_str = k.as_str();
                 match key_str {
                     "language" => if let Some(s) = v.as_str() { config.language = s.to_string(); },
                     "theme" => if let Some(s) = v.as_str() { config.theme = s.to_string(); },
@@ -571,7 +571,7 @@ mod tests {
         ui_font_family = "Inter"
         ui_font_size = 13.5
         "#;
-        let value = toml_span::parse(toml_str).unwrap();
+        let value = toml::from_str::<toml::Value>(toml_str).unwrap();
         let config = Config::deserialize_from_value(&value).unwrap();
         assert_eq!(config.language, "ja");
         assert_eq!(config.theme, "catppuccin-mocha");
@@ -673,7 +673,7 @@ plugin_registries = [
     "https://github.com/other-user/zee-plugins"
 ]
 "#;
-        let raw = toml_span::parse(toml_content).unwrap();
+        let raw = toml::from_str::<toml::Value>(toml_content).unwrap();
         let mut config = Config::deserialize_from_value(&raw).unwrap();
         assert_eq!(config.plugin_registries.len(), 2);
         assert_eq!(config.plugin_registries[0], "https://github.com/kh813/zee-plugins");
@@ -719,7 +719,7 @@ plugin_registries = [
 
         // 2. Parse config.toml.default template and ensure its values match Config::default()
         let template = include_str!("../../../config.toml.default");
-        let raw = toml_span::parse(template).expect("Failed to parse config.toml.default");
+        let raw = toml::from_str::<toml::Value>(template).expect("Failed to parse config.toml.default");
         let parsed = Config::deserialize_from_value(&raw).expect("Failed to deserialize template");
 
         assert_eq!(parsed.language, default_cfg.language, "language mismatch between Config::default and config.toml.default");
@@ -740,7 +740,7 @@ plugin_registries = [
 
         // 3. Verify assets/config.toml.default matches config.toml.default
         let assets_template = include_str!("../../../assets/config.toml.default");
-        let raw_assets = toml_span::parse(assets_template).expect("Failed to parse assets/config.toml.default");
+        let raw_assets = toml::from_str::<toml::Value>(assets_template).expect("Failed to parse assets/config.toml.default");
         let parsed_assets = Config::deserialize_from_value(&raw_assets).expect("Failed to deserialize assets template");
 
         assert_eq!(parsed_assets.language, default_cfg.language);

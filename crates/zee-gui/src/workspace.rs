@@ -4674,7 +4674,6 @@ mod tests {
             "dialog.rs must never call std::process::exit after dispatching Quit, so Unsaved Changes dialogs can finish"
         );
         assert!(dialog_src.contains("PendingRestartKind::AfterUpdate"));
-        assert!(dialog_src.contains("PendingRestartKind::PluginRelaunch"));
 
         let app_src = include_str!("app.rs");
         // Auto-update session (UpdateSession::load_and_clear) must take precedence over normal GUI startup prefs
@@ -4690,16 +4689,11 @@ mod tests {
         );
         // Quit handler must refresh update_session.json after unsaved dialogs finish
         assert!(app_src.contains("let _ = full_session.save();"));
-        assert!(app_src.contains("PendingRestartKind::PluginRelaunch"));
 
         let window_view_src = include_str!("window_view.rs");
         assert!(
             window_view_src.contains("persist_session_on_exit_or_last_close"),
             "Closing the last window via OS close button must persist window state and GUI session"
-        );
-        assert!(
-            window_view_src.contains("cancel_plugin_pending_restart"),
-            "Dismissing Unsaved Changes must cancel any pending plugin restart"
         );
         assert!(
             window_view_src.contains("untitled_prompt"),
@@ -4834,6 +4828,66 @@ mod tests {
         assert!(
             !new_submenus_section.contains("render_menu_item("),
             "View submenu renderers must use render_submenu_item rather than render_menu_item"
+        );
+    }
+
+    #[test]
+    fn test_plugin_hot_reload_and_input_handlers_avoid_gpui_window_reentrancy() {
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(
+            !dialog_src.contains("plugin_restart_prompt")
+                && !dialog_src.contains("fn restart_zee(")
+                && !dialog_src.contains("dialog.plugin.restart_prompt"),
+            "Plugin install/uninstall must hot-reload without prompting the user to restart Zee"
+        );
+        assert!(
+            dialog_src.matches("crate::app::reload_plugins_all_windows(cx)").count() >= 3,
+            "Registry install, local file install, and uninstall in dialog.rs must all call reload_plugins_all_windows(cx)"
+        );
+
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        let reload_start = app_src
+            .find("pub fn reload_plugins_all_windows(")
+            .expect("reload_plugins_all_windows must exist in app.rs");
+        let reload_end = app_src[reload_start..]
+            .find("fn has_restorable_file(")
+            .map(|o| reload_start + o)
+            .expect("has_restorable_file must follow reload_plugins_all_windows");
+        let reload_fn = &app_src[reload_start..reload_end];
+        assert!(
+            reload_fn.contains("cx.defer(|cx|") && reload_fn.contains("reload_plugins_and_menus"),
+            "reload_plugins_all_windows must defer via cx.defer and refresh every window's plugins & menus"
+        );
+
+        let quit_action_start = app_src
+            .find("app.on_action(|_: &Quit, cx|")
+            .expect("Quit global action handler must exist in app.rs");
+        let quit_action_end = app_src[quit_action_start..]
+            .find("app.activate(true);")
+            .map(|o| quit_action_start + o)
+            .expect("app.activate(true) must follow Quit/Exit handlers");
+        let quit_handlers = &app_src[quit_action_start..quit_action_end];
+        assert!(
+            quit_handlers.matches("cx.defer(|cx|").count() >= 2,
+            "Global Quit and Exit handlers must defer handle_app_quit_action via cx.defer so the active window borrow is released before session capture"
+        );
+
+        let status_bar_src = include_str!("widgets/status_bar.rs").replace("\r\n", "\n");
+        assert!(
+            !status_bar_src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .any(|l| l.contains("cx.dispatch_action(")),
+            "status_bar.rs input handlers must use window.dispatch_action instead of cx.dispatch_action"
+        );
+
+        let editor_view_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        assert!(
+            !editor_view_src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .any(|l| l.contains("cx.dispatch_action(")),
+            "editor_view.rs input handlers must use window.dispatch_action instead of cx.dispatch_action"
         );
     }
 }

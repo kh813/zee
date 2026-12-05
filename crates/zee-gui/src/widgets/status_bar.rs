@@ -180,8 +180,8 @@ impl Render for StatusBar {
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_pill_bg))
                             .child(format!("Ln {}, Col {}", line + 1, col + 1))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
-                                cx.dispatch_action(&GoToLine {});
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                                window.dispatch_action(Box::new(GoToLine {}), cx);
                             }))
                     )
                     .child(

@@ -566,7 +566,6 @@ impl WindowView {
             match event {
                 DialogEvent::Close => {
                     this.dismiss_dialog(cx);
-                    crate::app::cancel_plugin_pending_restart(cx);
                     if this.workspace.read(cx).pending_alert.is_some() {
                         if let Some((title, message)) = this.workspace.update(cx, |w, _| w.take_pending_alert()) {
                             this.show_dialog(DialogType::Message { title, message }, None, cx);
@@ -632,9 +631,6 @@ impl WindowView {
                                 };
                                 let Some(path) = chosen_path else {
                                     // User cancelled Save As — abort follow-up close/quit intent.
-                                    let _ = cx.update(|cx| {
-                                        crate::app::cancel_plugin_pending_restart(cx);
-                                    });
                                     return;
                                 };
                                 this_weak
@@ -1974,7 +1970,7 @@ impl WindowView {
     /// frame, and delegates stale cache entries to [`Self::schedule_git_menu_refresh`] on
     /// `cx.background_executor()`.
     #[allow(unused_variables)]
-    fn update_native_menus(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn update_native_menus(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
             let (root_path, active_file_path, has_active_editor, has_active_file, can_undo, can_redo, has_selection, active_syntax) = {
@@ -2019,6 +2015,22 @@ impl WindowView {
         }
 
         self.schedule_git_menu_refresh(cx);
+    }
+
+    /// Hot-reloads plugins and outline for this window and optionally rebuilds the
+    /// macOS native menu bar (with full live `MenuContext`) without restarting Zee.
+    pub(crate) fn reload_plugins_and_menus(&mut self, refresh_native_menu: bool, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |w, cx| {
+            w.reload_plugins();
+            w.update_outline();
+            cx.notify();
+        });
+        let plugins_ver = self.workspace.read(cx).plugins_version;
+        self.plugins_version = plugins_ver;
+        if refresh_native_menu {
+            self.update_native_menus(cx);
+        }
+        cx.notify();
     }
 
     fn handle_toggle_line_numbers(&mut self, _: &ToggleLineNumbers, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2532,6 +2544,7 @@ impl WindowView {
                                         w.reload_plugins();
                                         cx.notify();
                                     });
+                                    crate::app::reload_plugins_all_windows(cx);
                                     let title = this.i18n.get("dialog.backup.import_title").to_string();
                                     let msg = this.i18n.get("dialog.backup.import_success")
                                         .replace("{count}", &report.total_files.to_string());

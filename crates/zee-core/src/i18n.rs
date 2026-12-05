@@ -454,9 +454,9 @@ impl I18n {
         m.insert("dialog.plugin.search_placeholder".to_string(), "Search plugins by name, description, ID…".to_string());
         m.insert("dialog.plugin.no_search_results".to_string(), "No plugins match the search criteria.".to_string());
         m.insert("dialog.plugin.clear_search".to_string(), "Clear search".to_string());
-        m.insert("dialog.plugin.restart_prompt".to_string(), "Plugin installed. Restart Zee to refresh the menu?".to_string());
-        m.insert("dialog.plugin.restart_now".to_string(), "Restart Now".to_string());
-        m.insert("dialog.plugin.restart_later".to_string(), "Later".to_string());
+        m.insert("dialog.plugin.installed_notice".to_string(), "Installed and reloaded plugin '{name}'.".to_string());
+        m.insert("dialog.plugin.installed_local_notice".to_string(), "Plugin installed and reloaded.".to_string());
+        m.insert("dialog.plugin.uninstalled_notice".to_string(), "Uninstalled plugin '{name}' and refreshed menus.".to_string());
 
         m.insert("menu.git".to_string(), "Git".to_string());
         m.insert("menu.git.snapshot".to_string(), "Take Snapshot".to_string());
@@ -780,9 +780,9 @@ impl I18n {
         m.insert("dialog.plugin.search_placeholder".to_string(), "プラグイン名、説明、IDで検索…".to_string());
         m.insert("dialog.plugin.no_search_results".to_string(), "検索条件に一致するプラグインは見つかりませんでした。".to_string());
         m.insert("dialog.plugin.clear_search".to_string(), "検索をクリア".to_string());
-        m.insert("dialog.plugin.restart_prompt".to_string(), "プラグインをインストールしました。メニューを反映するためにZeeを再起動しますか？".to_string());
-        m.insert("dialog.plugin.restart_now".to_string(), "今すぐ再起動".to_string());
-        m.insert("dialog.plugin.restart_later".to_string(), "後で".to_string());
+        m.insert("dialog.plugin.installed_notice".to_string(), "プラグイン「{name}」をインストールし、反映しました。".to_string());
+        m.insert("dialog.plugin.installed_local_notice".to_string(), "プラグインをインストールし、反映しました。".to_string());
+        m.insert("dialog.plugin.uninstalled_notice".to_string(), "プラグイン「{name}」をアンインストールし、反映しました。".to_string());
 
         m.insert("menu.git".to_string(), "Git".to_string());
         m.insert("menu.git.snapshot".to_string(), "📸 スナップショット (Snapshot)".to_string());

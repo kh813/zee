@@ -107,7 +107,7 @@ pub struct Dialog {
     project_search_selected_idx: usize,
     project_search_scroll_handle: ScrollHandle,
     cursor_blink_visible: bool,
-    plugin_restart_prompt: Option<String>,
+    plugin_status_notice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -205,7 +205,7 @@ impl Dialog {
             project_search_selected_idx: 0,
             project_search_scroll_handle: ScrollHandle::new(),
             cursor_blink_visible: true,
-            plugin_restart_prompt: None,
+            plugin_status_notice: None,
         };
         this.refresh_files();
         if is_update {
@@ -413,9 +413,9 @@ impl Dialog {
         }
         self.registry_loading = true;
         self.registry_error = None;
-        self.plugin_restart_prompt = None;
+        self.plugin_status_notice = None;
         self.plugin_installing_id = Some(plugin_id.clone());
-        self.plugin_installing_name = Some(plugin_name);
+        self.plugin_installing_name = Some(plugin_name.clone());
         self.plugin_install_anim_tick = 0;
         cx.notify();
 
@@ -449,6 +449,7 @@ impl Dialog {
             let cx = cx.clone();
             async move {
                 let id_clone = plugin_id.clone();
+                let name_clone = plugin_name.clone();
                 let plugin_id_for_install = id_clone.clone();
                 let res = std::thread::spawn(move || {
                     zee_core::plugin::PluginManager::install_from_registry(&plugin_id_for_install, None, Some(&sources))
@@ -459,16 +460,17 @@ impl Dialog {
                     this.plugin_installing_id = None;
                     this.plugin_installing_name = None;
                     if let Ok(()) = res {
-                        this.plugin_restart_prompt = Some(id_clone);
+                        let notice = this
+                            .i18n
+                            .get("dialog.plugin.installed_notice")
+                            .replace("{name}", &name_clone);
+                        this.plugin_status_notice = Some(notice);
                         workspace.update(cx, |w, cx| {
                             w.reload_plugins();
+                            w.update_outline();
                             cx.notify();
                         });
-                        #[cfg(target_os = "macos")]
-                        {
-                            let pm = &workspace.read(cx).plugin_manager;
-                            cx.set_menus(crate::app::build_native_menus(&this.i18n, &workspace.read(cx).config, Some(pm), None));
-                        }
+                        crate::app::reload_plugins_all_windows(cx);
                     } else if let Err(e) = res {
                         this.registry_error = Some(e.to_string());
                     }
@@ -476,29 +478,6 @@ impl Dialog {
                 });
             }
         }).detach();
-    }
-
-    pub fn restart_zee(&self, cx: &mut Context<Self>) {
-        let active_win = cx.active_window();
-        let window_state = if let Some(aw) = active_win {
-            cx.update_window(aw, |_, window, _| {
-                crate::app::window_bounds_to_state(window.window_bounds())
-            }).ok()
-        } else {
-            None
-        }.or_else(zee_core::window_state::WindowState::load);
-        if let Some(ref ws_state) = window_state {
-            let _ = ws_state.save();
-        }
-
-        let current_ws_ref = active_win.map(|aw| (aw, &self.workspace, window_state.clone()));
-        let session = crate::app::capture_all_windows_session(current_ws_ref, cx);
-        let _ = session.save();
-
-        // Mark plugin restart as pending and trigger graceful Quit so any Unsaved Changes
-        // dialogs complete before relaunch_gui is spawned and the process exits.
-        crate::app::set_pending_restart(crate::app::PendingRestartKind::PluginRelaunch, cx);
-        cx.dispatch_action(&crate::app::Quit {});
     }
 
     fn render_plugin_scrollbar(
@@ -3770,16 +3749,17 @@ impl Dialog {
                                     )
                             )
                     }))
-                    .children(self.plugin_restart_prompt.as_ref().map(|_p_id| {
+                    .children(self.plugin_status_notice.as_ref().map(|notice| {
+                        let ok_color = gpui::rgb(0x4caf50);
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .px_3()
                             .py_2()
-                            .bg(with_alpha(accent, 0.12))
+                            .bg(with_alpha(ok_color, 0.12))
                             .border_1()
-                            .border_color(with_alpha(accent, 0.35))
+                            .border_color(with_alpha(ok_color, 0.35))
                             .rounded_md()
                             .child(
                                 div()
@@ -3788,54 +3768,34 @@ impl Dialog {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
-                                            .child("💡")
+                                            .text_size(px(13.0))
+                                            .text_color(ok_color)
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("✓")
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(fg)
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(self.i18n.get("dialog.plugin.restart_prompt").to_string())
+                                            .child(notice.clone())
                                     )
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(accent)
-                                            .text_color(gpui::rgb(0xffffff))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.85))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                this.restart_zee(cx);
-                                            }))
-                                            .child(self.i18n.get("dialog.plugin.restart_now").to_string())
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(with_alpha(fg, 0.08))
-                                            .text_color(with_alpha(fg, 0.75))
-                                            .text_size(px(11.5))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(with_alpha(fg, 0.15)))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                this.plugin_restart_prompt = None;
-                                                cx.notify();
-                                            }))
-                                            .child(self.i18n.get("dialog.plugin.restart_later").to_string())
-                                    )
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_color(with_alpha(fg, 0.65))
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.plugin_status_notice = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×")
                             )
                     }))
                     .child(
@@ -3958,7 +3918,7 @@ impl Dialog {
                                             .hover(|s| s.opacity(0.9))
                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                 let workspace = this.workspace.clone();
-                                                cx.spawn(|_, cx: &mut AsyncApp| {
+                                                cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
                                                     let cx = cx.clone();
                                                     async move {
                                                         let file = rfd::AsyncFileDialog::new()
@@ -3968,12 +3928,26 @@ impl Dialog {
 
                                                         if let Some(file) = file {
                                                             let path = file.path().to_path_buf();
-                                                            let _ = zee_core::plugin::PluginManager::install_plugin_from_path(&path);
-                                                            cx.update(|cx| {
-                                                                workspace.update(cx, |w, cx| {
-                                                                    w.reload_plugins();
-                                                                    cx.notify();
-                                                                });
+                                                            let res = zee_core::plugin::PluginManager::install_plugin_from_path(&path);
+                                                            let _ = this.update(&mut cx.clone(), |this, cx| {
+                                                                match res {
+                                                                    Ok(_) => {
+                                                                        this.registry_error = None;
+                                                                        this.plugin_status_notice = Some(
+                                                                            this.i18n.get("dialog.plugin.installed_local_notice").to_string()
+                                                                        );
+                                                                        workspace.update(cx, |w, cx| {
+                                                                            w.reload_plugins();
+                                                                            w.update_outline();
+                                                                            cx.notify();
+                                                                        });
+                                                                        crate::app::reload_plugins_all_windows(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.registry_error = Some(e.to_string());
+                                                                    }
+                                                                }
+                                                                cx.notify();
                                                             });
                                                         }
                                                     }
@@ -4078,6 +4052,7 @@ impl Dialog {
                                                     .children(filtered_plugins.into_iter().map(|manifest| {
 
                                                 let plugin_id = manifest.id.clone();
+                                                let plugin_display_name = manifest.name.clone();
                                                 let has_commands = !manifest.capabilities.commands.is_empty();
                                                 let has_outline = manifest.capabilities.outline_provider;
                                                 let type_label = match manifest.plugin_type {
@@ -4171,12 +4146,20 @@ impl Dialog {
                                                                     .cursor_pointer()
                                                                     .hover(|s| s.opacity(0.8))
                                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
                                                                         let id = plugin_id.clone();
                                                                         let _ = zee_core::plugin::PluginManager::uninstall_plugin_by_id(&id);
+                                                                        this.plugin_status_notice = Some(
+                                                                            this.i18n
+                                                                                .get("dialog.plugin.uninstalled_notice")
+                                                                                .replace("{name}", &plugin_display_name)
+                                                                        );
                                                                         this.workspace.update(cx, |w, cx| {
                                                                             w.reload_plugins();
+                                                                            w.update_outline();
                                                                             cx.notify();
                                                                         });
+                                                                        crate::app::reload_plugins_all_windows(cx);
                                                                         cx.notify();
                                                                     }))
                                                                     .child(u_label)

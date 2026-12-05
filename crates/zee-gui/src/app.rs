@@ -357,11 +357,17 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     });
 
     app.on_action(|_: &Quit, cx| {
-        handle_app_quit_action(cx);
+        // Defer so the active Window borrow from `dispatch_action_on_node` is released
+        // before `handle_app_quit_action` inspects and persists all open windows.
+        cx.defer(|cx| {
+            handle_app_quit_action(cx);
+        });
     });
 
     app.on_action(|_: &Exit, cx| {
-        handle_app_quit_action(cx);
+        cx.defer(|cx| {
+            handle_app_quit_action(cx);
+        });
     });
 
     #[cfg(not(target_os = "macos"))]
@@ -738,14 +744,13 @@ pub fn capture_all_windows_session(
     zee_core::session::UpdateSession::from_windows(windows)
 }
 
-/// Tracks whether the current quit flow was initiated by an auto-update or plugin restart
-/// so session snapshots and relaunch happen ONLY after every Unsaved Changes dialog completes.
+/// Tracks whether the current quit flow was initiated by an auto-update
+/// so session snapshots refresh ONLY after every Unsaved Changes dialog completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PendingRestartKind {
     #[default]
     None,
     AfterUpdate,
-    PluginRelaunch,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -765,11 +770,41 @@ pub fn pending_restart_kind(cx: &App) -> PendingRestartKind {
         .unwrap_or(PendingRestartKind::None)
 }
 
-/// Cancels a pending plugin relaunch if the user dismisses/cancels an Unsaved Changes dialog.
-pub fn cancel_plugin_pending_restart(cx: &mut App) {
-    if pending_restart_kind(cx) == PendingRestartKind::PluginRelaunch {
-        set_pending_restart(PendingRestartKind::None, cx);
-    }
+/// Hot-reloads installed plugins across every open window and refreshes
+/// native/custom menus without restarting Zee.
+///
+/// Defers via `cx.defer` so calling this from inside a window input handler
+/// (e.g. `on_mouse_down` or `on_key_down`) never hits GPUI window re-entrancy.
+pub fn reload_plugins_all_windows(cx: &mut App) {
+    cx.defer(|cx| {
+        let active = cx.active_window();
+        let windows = cx.windows();
+        let mut active_updated = false;
+        for hw in windows {
+            let is_active = Some(hw) == active;
+            let _ = cx.update_window(hw, |any_view, _window, cx| {
+                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                    view_handle.update(cx, |view, cx| {
+                        view.reload_plugins_and_menus(is_active, cx);
+                    });
+                    if is_active {
+                        active_updated = true;
+                    }
+                }
+            });
+        }
+        if !active_updated {
+            if let Some(hw) = cx.windows().into_iter().next() {
+                let _ = cx.update_window(hw, |any_view, _window, cx| {
+                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                        view_handle.update(cx, |view, cx| {
+                            view.update_native_menus(cx);
+                        });
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn has_restorable_file(file: &zee_core::session::SessionEditorState) -> bool {
@@ -965,12 +1000,6 @@ fn handle_app_quit_action(cx: &mut App) {
     }
 
     persist_session_on_exit_or_last_close(None, cx);
-
-    if pending_restart_kind(cx) == PendingRestartKind::PluginRelaunch {
-        set_pending_restart(PendingRestartKind::None, cx);
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("zee"));
-        let _ = zee_core::selfupdate::relaunch_gui(&exe);
-    }
 
     cx.quit();
 }

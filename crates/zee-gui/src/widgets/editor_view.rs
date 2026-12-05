@@ -434,6 +434,7 @@ impl EditorView {
                 });
             }
             zee_core::ExCommand::Plugin { subcmd, arg, extra } => {
+                let mut plugins_changed = false;
                 workspace.update(cx, |w, cx| {
                     match subcmd.as_str() {
                         "list" => {
@@ -492,6 +493,7 @@ impl EditorView {
                                 match zee_core::plugin::PluginManager::install_from_registry(&id, None, Some(&w.config.plugin_registries)) {
                                     Ok(_) => {
                                         w.reload_plugins();
+                                        plugins_changed = true;
                                         w.vi_message = Some((format!("Plugin '{}' installed successfully", id), false));
                                     }
                                     Err(e) => {
@@ -507,6 +509,7 @@ impl EditorView {
                                 match zee_core::plugin::PluginManager::uninstall_plugin_by_id(&id) {
                                     Ok(true) => {
                                         w.reload_plugins();
+                                        plugins_changed = true;
                                         w.vi_message = Some((format!("Plugin '{}' uninstalled successfully", id), false));
                                     }
                                     Ok(false) => {
@@ -522,6 +525,7 @@ impl EditorView {
                         }
                         "reload" => {
                             w.reload_plugins();
+                            plugins_changed = true;
                             w.vi_message = Some(("Plugins reloaded successfully".to_string(), false));
                         }
                         _ => {
@@ -530,6 +534,9 @@ impl EditorView {
                     }
                     cx.notify();
                 });
+                if plugins_changed {
+                    crate::app::reload_plugins_all_windows(cx);
+                }
             }
             zee_core::ExCommand::ReadFile(path_str) => {
                 workspace.update(cx, |w, cx| {
@@ -957,7 +964,7 @@ impl EditorView {
             if let Some(vi_mode) = current_vi_mode {
                 match vi_mode {
                     zee_core::ViMode::Normal => {
-                        self.handle_vi_normal_key(key, shift, cx);
+                        self.handle_vi_normal_key(key, shift, window, cx);
                         self.workspace.update(cx, |w, cx| {
                             w.ensure_active_editor_cursor_visible(false);
                             cx.notify();
@@ -1092,11 +1099,11 @@ impl EditorView {
         if key == "escape" {
             self.preedit_text = None;
             self.preedit_range = None;
-            cx.dispatch_action(&crate::app::CloseFind {});
+            window.dispatch_action(Box::new(crate::app::CloseFind {}), cx);
         }
     }
 
-    fn handle_vi_normal_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+    fn handle_vi_normal_key(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pending_r && !self.pending_f && !self.pending_capital_f && !self.pending_t && !self.pending_capital_t
             && !self.pending_m && !self.pending_single_quote && !self.pending_backtick && !self.pending_indent && !self.pending_unindent
             && !self.pending_g
@@ -2085,7 +2092,7 @@ impl EditorView {
             }
             "/" | "?" => {
                 self.ignore_next_text_input = true;
-                cx.dispatch_action(&crate::app::Find {});
+                window.dispatch_action(Box::new(crate::app::Find {}), cx);
             }
             "n" => {
                 self.workspace.update(cx, |w, cx| {
@@ -2358,7 +2365,7 @@ impl EditorView {
                 self.pending_backtick = false;
 
                 if !had_pending && !had_selection {
-                    cx.dispatch_action(&crate::app::CloseFind {});
+                    window.dispatch_action(Box::new(crate::app::CloseFind {}), cx);
                 }
             }
             "enter" => {

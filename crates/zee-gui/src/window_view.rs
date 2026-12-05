@@ -464,6 +464,14 @@ impl WindowView {
                 crate::widgets::sidebar_view::SidebarEvent::NewFolder(parent) => {
                     this.show_dialog(DialogType::NewFolder { parent_dir: parent.clone() }, None, cx);
                 }
+                crate::widgets::sidebar_view::SidebarEvent::OpenAsRoot(dir) => {
+                    this.git_menu_cache.invalidate();
+                    this.workspace.update(cx, |w, cx| {
+                        w.set_root_path(dir.clone());
+                        cx.notify();
+                    });
+                    this.update_native_menus(cx);
+                }
                 crate::widgets::sidebar_view::SidebarEvent::Rename(target) => {
                     this.show_dialog(DialogType::Rename { target_path: target.clone() }, None, cx);
                 }
@@ -2680,6 +2688,23 @@ impl WindowView {
 
         match command {
             "git_easy_snapshot" => {
+                let (has_custom_root, is_git_repo) = {
+                    let w = self.workspace.read(cx);
+                    (w.has_custom_root, w.is_git_repo)
+                };
+                // Safety guard: never accidentally `git init` the default home directory
+                // when no explicit project folder has been opened.
+                if !has_custom_root && !is_git_repo && !zee_core::git::is_git_repo(&root_path) {
+                    self.show_dialog(
+                        DialogType::Message {
+                            title: self.i18n.get("sidebar.git_init_btn").to_string(),
+                            message: self.i18n.get("sidebar.git_open_folder_first").to_string(),
+                        },
+                        None,
+                        cx,
+                    );
+                    return;
+                }
                 match zee_core::git::git_snapshot(&root_path, None) {
                     Ok(msg) => {
                         self.git_menu_cache.invalidate();

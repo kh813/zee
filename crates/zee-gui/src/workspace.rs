@@ -5183,6 +5183,54 @@ mod tests {
             "WindowView must handle SidebarEvent::GitCommitClick asynchronously via git_commit_details"
         );
     }
+
+    #[test]
+    fn test_sidebar_tab_order_and_safe_git_init_context_menu_rules() {
+        use crate::widgets::sidebar_view::resolve_sidebar_context_git_capabilities;
+
+        // 1. Only an uninitialized custom workspace root folder may run `git init`
+        let root_uninit_custom = resolve_sidebar_context_git_capabilities(true, true, false);
+        assert!(root_uninit_custom.can_init);
+        assert!(!root_uninit_custom.can_repo_actions);
+        assert!(!root_uninit_custom.can_path_actions);
+
+        // 2. Default home directory (!has_custom_root) must NEVER allow accidental `git init`
+        let root_uninit_home = resolve_sidebar_context_git_capabilities(true, false, false);
+        assert!(!root_uninit_home.can_init);
+        assert!(!root_uninit_home.can_repo_actions);
+
+        // 3. Already-initialized repo root must NEVER allow nested `git init`, but allows repo actions
+        let root_repo = resolve_sidebar_context_git_capabilities(true, true, true);
+        assert!(!root_repo.can_init);
+        assert!(root_repo.can_repo_actions);
+        assert!(!root_repo.can_path_actions);
+
+        // 4. Subfolders / files must NEVER allow `git init` (neither uninitialized nor nested!)
+        let sub_uninit = resolve_sidebar_context_git_capabilities(false, true, false);
+        assert!(!sub_uninit.can_init);
+        assert!(!sub_uninit.can_repo_actions);
+        let sub_repo = resolve_sidebar_context_git_capabilities(false, true, true);
+        assert!(!sub_repo.can_init);
+        assert!(sub_repo.can_repo_actions);
+        assert!(sub_repo.can_path_actions);
+
+        // 5. Tab order in SidebarView must be Files -> History (git-easy) -> Outline
+        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+        let files_pos = sidebar_src.find(".child(\"Files\")").expect("Files tab exists");
+        let history_pos = sidebar_src
+            .find(".child(self.i18n.get(\"sidebar.git_tab\").to_string())")
+            .expect("History tab exists");
+        let outline_pos = sidebar_src.find(".child(\"Outline\")").expect("Outline tab exists");
+        assert!(
+            files_pos < history_pos && history_pos < outline_pos,
+            "Sidebar tabs must be ordered Files -> History -> Outline"
+        );
+
+        let i18n_en = zee_core::I18n::load("en");
+        let i18n_ja = zee_core::I18n::load("ja");
+        assert_eq!(i18n_en.get("sidebar.git_tab"), "History");
+        assert_eq!(i18n_ja.get("sidebar.git_tab"), "History");
+    }
 }
 
 

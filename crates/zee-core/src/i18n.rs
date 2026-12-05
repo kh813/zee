@@ -473,9 +473,11 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "Git History".to_string());
         m.insert("menu.git.status".to_string(), "Git Status".to_string());
 
-        m.insert("sidebar.git_tab".to_string(), "Git".to_string());
+        m.insert("sidebar.git_tab".to_string(), "History".to_string());
+        m.insert("sidebar.open_as_root".to_string(), "Open Folder as Workspace".to_string());
         m.insert("sidebar.git_init_btn".to_string(), "Initialize Git (git init)".to_string());
-        m.insert("sidebar.git_init_hint".to_string(), "Initialize a Git repository and save the first snapshot.".to_string());
+        m.insert("sidebar.git_init_hint".to_string(), "Initializes a Git repository and saves the first snapshot.".to_string());
+        m.insert("sidebar.git_open_folder_first".to_string(), "Open a project folder first (File > Open Folder) to initialize Git safely.".to_string());
         m.insert("sidebar.git_new_draft".to_string(), "New Draft".to_string());
         m.insert("sidebar.git_switch_draft".to_string(), "Switch Draft".to_string());
         m.insert("sidebar.git_merge_draft".to_string(), "Merge Draft".to_string());
@@ -811,9 +813,11 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "📜 変更履歴 (History)".to_string());
         m.insert("menu.git.status".to_string(), "📊 状態確認 (Status)".to_string());
 
-        m.insert("sidebar.git_tab".to_string(), "Git".to_string());
+        m.insert("sidebar.git_tab".to_string(), "History".to_string());
+        m.insert("sidebar.open_as_root".to_string(), "このフォルダを開く".to_string());
         m.insert("sidebar.git_init_btn".to_string(), "Git管理を開始 (git init)".to_string());
         m.insert("sidebar.git_init_hint".to_string(), "Gitリポジトリを作成し、初回スナップショットを保存します。".to_string());
+        m.insert("sidebar.git_open_folder_first".to_string(), "誤初期化を防ぐため、先にプロジェクトフォルダを開いてから Git 管理を開始してください。".to_string());
         m.insert("sidebar.git_new_draft".to_string(), "ドラフト作成".to_string());
         m.insert("sidebar.git_switch_draft".to_string(), "ドラフト切替".to_string());
         m.insert("sidebar.git_merge_draft".to_string(), "mainにマージ".to_string());

@@ -1185,10 +1185,8 @@ impl Action for SetLanguage {
 
 #[derive(Debug, Clone, Default)]
 pub struct MenuContext {
-    pub is_git_repo: bool,
     pub has_active_editor: bool,
     pub has_active_file: bool,
-    pub active_file_ignored: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub has_selection: bool,
@@ -1205,10 +1203,8 @@ pub fn build_native_menus(
     menu_ctx: Option<&MenuContext>,
 ) -> Vec<Menu> {
     let default_ctx = MenuContext {
-        is_git_repo: true,
         has_active_editor: true,
         has_active_file: true,
-        active_file_ignored: false,
         can_undo: true,
         can_redo: true,
         has_selection: true,
@@ -1295,12 +1291,12 @@ pub fn build_native_menus(
     } else {
         for manifest in manifests {
             let menu_commands = manifest.gui_plugins_menu_commands();
-            if manifest.is_git_easy() {
-                // Clicking Git Easy in Plugins opens the sidebar Git panel directly
+            if manifest.is_vcs_provider() {
+                // Clicking a VCS provider plugin in Plugins opens the sidebar History tab directly
                 // (especially handy when the side panel is currently hidden).
                 plugin_menu_items.push(MenuItem::action(
                     format!("✓ {}", manifest.name),
-                    ExecutePluginCommand { command: "git_easy_history".to_string() },
+                    OpenVcsHistory {},
                 ));
             } else if menu_commands.is_empty() {
                 plugin_menu_items.push(MenuItem::action(format!("✓ {}", manifest.name), NoOp {}));
@@ -1543,7 +1539,7 @@ actions!(zee, [
     // Tabs
     NextTab, PrevTab, ReopenClosedTab,
     // View
-    ToggleSidebar, ToggleOutline, ToggleFiles, RefreshFileTree,
+    ToggleSidebar, ToggleOutline, ToggleFiles, OpenVcsHistory, RefreshFileTree,
     GoToLine, ZoomIn, ZoomOut, ResetZoom, ToggleLineNumbers, ToggleWordWrap, ToggleViMode,
     SetEncodingUtf8, SetEncodingUtf8Bom, SetEncodingUtf16Le, SetEncodingUtf16Be,
     SetEncodingShiftJis, SetEncodingEucJp, SetEncodingIso2022Jp, SetEncodingLatin1,

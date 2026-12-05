@@ -75,14 +75,13 @@ pub struct Workspace {
     pub config: Config,
     pub sidebar_visible: bool,
     pub sidebar_tab: SidebarTab,
-    /// Cached result of background `zee_core::git::is_git_repo(&file_tree.root_path)` probe.
-    /// Updated asynchronously by `WindowView::schedule_git_menu_refresh` so the UI thread never
-    /// spawns blocking `git` subprocesses when rendering the Git side panel.
-    pub is_git_repo: bool,
-    /// Cached current Git branch name for the active root folder (populated asynchronously).
-    pub git_branch: String,
-    /// Cached recent Git commits for the active root folder (populated asynchronously).
-    pub git_commits: Vec<zee_core::git::GitCommitItem>,
+    /// Cached VCS repository state produced asynchronously by the active `vcs_provider` Lua
+    /// plugin so the UI thread never spawns blocking VCS subprocesses during render.
+    pub vcs_is_repo: bool,
+    /// Cached current VCS branch/bookmark name for the active root folder.
+    pub vcs_branch: String,
+    /// Cached recent VCS history entries for the active root folder.
+    pub vcs_commits: Vec<zee_core::vcs::VcsCommitItem>,
     pub file_tree: FileTree,
     pub outline_nodes: Vec<OutlineNode>,
     pub plugin_manager: zee_core::plugin::PluginManager,
@@ -132,9 +131,9 @@ impl Workspace {
             config,
             sidebar_visible,
             sidebar_tab: SidebarTab::Files,
-            is_git_repo: false,
-            git_branch: String::new(),
-            git_commits: Vec::new(),
+            vcs_is_repo: false,
+            vcs_branch: String::new(),
+            vcs_commits: Vec::new(),
             file_tree,
             outline_nodes: Vec::new(),
             plugin_manager,
@@ -496,45 +495,27 @@ impl Workspace {
         self.has_custom_root = true;
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
-        self.is_git_repo = false;
-        self.git_branch.clear();
-        self.git_commits.clear();
+        self.vcs_is_repo = false;
+        self.vcs_branch.clear();
+        self.vcs_commits.clear();
     }
 
-    /// Returns `true` whenever `git-easy` is installed so the sidebar `Git` tab is available
-    /// both for uninitialized folders (offering `git init`) and for initialized Git repositories.
-    pub fn should_show_git_tab(&self) -> bool {
-        self.plugin_manager.has_git_easy()
+    /// Returns `true` whenever a `vcs_provider` Lua plugin is installed so the sidebar `History`
+    /// tab is available both before and after initializing version control in a folder.
+    pub fn should_show_vcs_history_tab(&self) -> bool {
+        self.plugin_manager.has_vcs_provider()
     }
 
-    /// Updates the cached `is_git_repo` flag from the background Git probe.
-    pub fn set_is_git_repo(&mut self, is_git_repo: bool) {
-        self.is_git_repo = is_git_repo;
-        if !is_git_repo {
-            self.git_branch.clear();
-            self.git_commits.clear();
-        }
-    }
-
-    /// Updates cached Git side-panel metadata (`is_git_repo`, branch name, commit history)
-    /// produced on the background executor so `SidebarView::render_git_panel` stays non-blocking.
-    pub fn set_git_panel_data(
-        &mut self,
-        is_git_repo: bool,
-        branch: String,
-        commits: Vec<zee_core::git::GitCommitItem>,
-    ) {
-        self.is_git_repo = is_git_repo;
-        if is_git_repo {
-            self.git_branch = if branch.is_empty() {
-                "main".to_string()
-            } else {
-                branch
-            };
-            self.git_commits = commits;
+    /// Updates cached VCS side-panel metadata (`is_repo`, branch name, commit history)
+    /// produced on the background executor so `SidebarView` stays completely non-blocking.
+    pub fn set_vcs_status(&mut self, status: zee_core::vcs::VcsStatus) {
+        self.vcs_is_repo = status.is_repo;
+        if status.is_repo {
+            self.vcs_branch = status.branch;
+            self.vcs_commits = status.commits;
         } else {
-            self.git_branch.clear();
-            self.git_commits.clear();
+            self.vcs_branch.clear();
+            self.vcs_commits.clear();
         }
     }
 
@@ -549,8 +530,11 @@ impl Workspace {
     pub fn reload_plugins(&mut self) {
         self.plugin_manager = zee_core::plugin::PluginManager::new();
         self.plugins_version = self.plugins_version.wrapping_add(1);
-        if !self.should_show_git_tab() && self.sidebar_tab == SidebarTab::History {
-            self.sidebar_tab = SidebarTab::Files;
+        if !self.should_show_vcs_history_tab() {
+            self.set_vcs_status(zee_core::vcs::VcsStatus::default());
+            if self.sidebar_tab == SidebarTab::History {
+                self.sidebar_tab = SidebarTab::Files;
+            }
         }
     }
 
@@ -2787,10 +2771,8 @@ mod tests {
             let config = Config::default();
 
             let ctx = crate::app::MenuContext {
-                is_git_repo: false,
                 has_active_editor: false,
                 has_active_file: false,
-                active_file_ignored: false,
                 can_undo: false,
                 can_redo: false,
                 has_selection: false,
@@ -3844,57 +3826,64 @@ mod tests {
     }
 
     #[test]
-    fn test_git_menu_cache_state_machine() {
-        use crate::window_view::GitMenuCache;
+    fn test_vcs_status_cache_state_machine() {
+        use crate::window_view::VcsStatusCache;
+        use zee_core::vcs::{VcsCommitItem, VcsStatus};
 
         let root1 = PathBuf::from("/tmp/repo1");
         let root2 = PathBuf::from("/tmp/repo2");
-        let file_a = Some(PathBuf::from("/tmp/repo1/a.rs"));
-        let file_b = Some(PathBuf::from("/tmp/repo1/b.rs"));
 
-        let key_a = (root1.clone(), file_a.clone());
-        let key_b = (root1.clone(), file_b.clone());
-        let key_other_root = (root2.clone(), None);
+        let key1 = (root1.clone(), 0usize);
+        let key1_reloaded = (root1.clone(), 1usize);
+        let key2 = (root2.clone(), 0usize);
 
-        let mut cache = GitMenuCache::default();
+        let mut cache = VcsStatusCache::default();
 
-        // 1. Cold cache: returns (false, false) and requests refresh
-        assert_eq!(cache.values_for(&key_a), (false, false));
-        assert!(cache.needs_refresh(&key_a));
+        // 1. Cold cache: returns default and requests refresh
+        assert_eq!(cache.status_for(&key1), VcsStatus::default());
+        assert!(cache.needs_refresh(&key1));
 
         // 2. Deduplication while in-flight
-        let gen_a = cache.begin_refresh(key_a.clone());
-        assert!(!cache.needs_refresh(&key_a), "Same key must not spawn duplicate background git queries");
+        let gen1 = cache.begin_refresh(key1.clone());
+        assert!(!cache.needs_refresh(&key1), "Same key must not spawn duplicate background VCS queries");
 
         // 3. Applying result updates cache and reports change = true
-        assert!(cache.apply_result(key_a.clone(), gen_a, true, false));
-        assert_eq!(cache.values_for(&key_a), (true, false));
-        assert!(!cache.needs_refresh(&key_a));
+        let repo_status = VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: vec![VcsCommitItem {
+                hash: "abc1234".to_string(),
+                author: "Tester".to_string(),
+                time_ago: "1 min ago".to_string(),
+                message: "Initial".to_string(),
+            }],
+        };
+        assert!(cache.apply_result(key1.clone(), gen1, repo_status.clone()));
+        assert_eq!(cache.status_for(&key1), repo_status);
+        assert!(!cache.needs_refresh(&key1));
 
-        // 4. Switching active file within same root preserves is_git_repo without flicker
-        assert_eq!(cache.values_for(&key_b), (true, false));
-        assert!(cache.needs_refresh(&key_b));
+        // 4. Reloading plugins bumps plugins_version so refresh is triggered
+        assert!(cache.needs_refresh(&key1_reloaded));
 
         // 5. Out-of-order stale response is ignored if a newer key started refreshing
-        let gen_b1 = cache.begin_refresh(key_b.clone());
-        let gen_root2 = cache.begin_refresh(key_other_root.clone());
+        let gen_old = cache.begin_refresh(key1_reloaded.clone());
+        let gen_new = cache.begin_refresh(key2.clone());
         assert!(
-            !cache.apply_result(key_b.clone(), gen_b1, true, true),
+            !cache.apply_result(key1_reloaded.clone(), gen_old, repo_status.clone()),
             "Stale result for superseded key must be discarded"
         );
         assert!(
-            !cache.apply_result(key_other_root.clone(), gen_root2, false, false),
-            "Unchanged displayed values (false, false) must not trigger redundant menu rebuild"
+            !cache.apply_result(key2.clone(), gen_new, VcsStatus::default()),
+            "Unchanged default status must not report spurious change"
         );
-        assert_eq!(cache.values_for(&key_other_root), (false, false));
-        assert!(!cache.needs_refresh(&key_other_root));
+        assert!(!cache.needs_refresh(&key2));
 
         // 6. Explicit invalidation bumps generation so older in-flight responses are ignored
-        let gen_stale = cache.begin_refresh(key_a.clone());
+        let gen_stale = cache.begin_refresh(key1.clone());
         cache.invalidate();
-        assert!(cache.needs_refresh(&key_a));
+        assert!(cache.needs_refresh(&key1));
         assert!(
-            !cache.apply_result(key_a.clone(), gen_stale, true, true),
+            !cache.apply_result(key1.clone(), gen_stale, repo_status),
             "Pre-invalidation result must be rejected after invalidate()"
         );
     }
@@ -3987,8 +3976,8 @@ mod tests {
             "DialogEvent::Save must NOT call synchronous save_active_editor on UI thread"
         );
 
-        // 3. update_native_menus and render_git_menu must NEVER run synchronous git subprocesses
-        //    on the UI main thread (only schedule_git_menu_refresh's bg_executor task may).
+        // 3. update_native_menus must NEVER run synchronous VCS subprocesses on the UI thread;
+        //    it delegates to schedule_vcs_refresh on cx.background_executor().
         let update_menus_start = src
             .find("fn update_native_menus(")
             .expect("update_native_menus must exist");
@@ -3997,13 +3986,8 @@ mod tests {
             .expect("handle_toggle_line_numbers must exist");
         let update_menus_section = &src[update_menus_start..toggle_ln_start];
         assert!(
-            !update_menus_section.contains("zee_core::git::is_git_repo")
-                && !update_menus_section.contains("zee_core::git::is_path_ignored"),
-            "update_native_menus must read from GitMenuCache and never call git synchronously on the UI thread"
-        );
-        assert!(
-            update_menus_section.contains("git_menu_cache.values_for"),
-            "update_native_menus must read cached values from git_menu_cache"
+            update_menus_section.contains("self.schedule_vcs_refresh(cx)"),
+            "update_native_menus must schedule background VCS refresh via schedule_vcs_refresh"
         );
     }
 
@@ -4085,10 +4069,8 @@ mod tests {
             let config = Config::default();
 
             let ctx = crate::app::MenuContext {
-                is_git_repo: false,
                 has_active_editor: true,
                 has_active_file: true,
-                active_file_ignored: false,
                 can_undo: false,
                 can_redo: false,
                 has_selection: false,
@@ -4764,9 +4746,9 @@ mod tests {
             "Windows/Linux render_plugins_menu must not flatten plugin commands inline"
         );
         assert!(
-            plugins_menu_section.contains("manifest.is_git_easy()")
-                && plugins_menu_section.contains("\"git_easy_history\""),
-            "Windows/Linux render_plugins_menu must route Git Easy directly to the Git side panel"
+            plugins_menu_section.contains("manifest.is_vcs_provider()")
+                && plugins_menu_section.contains("OpenVcsHistory"),
+            "Windows/Linux render_plugins_menu must route VCS provider plugins directly to the History side panel"
         );
 
         // 2. Dropdown dispatcher must route SubmenuId::Plugin to render_plugin_commands_submenu
@@ -4998,87 +4980,99 @@ mod tests {
     }
 
     #[test]
-    fn test_git_side_panel_replaces_top_level_git_menu_and_supports_init() {
+    fn test_vcs_provider_side_panel_is_fully_decoupled_from_git() {
         let mut ws = Workspace::new(Config::default());
-        // Simulate git-easy NOT installed -> Git side panel tab hidden
-        ws.plugin_manager.lua_plugins.retain(|p| p.manifest.id != "git-easy");
-        ws.is_git_repo = false;
-        assert!(!ws.should_show_git_tab());
-        ws.set_is_git_repo(true);
-        assert!(!ws.should_show_git_tab());
+        // Simulate NO vcs_provider plugin installed -> History tab hidden
+        ws.plugin_manager.lua_plugins.retain(|p| !p.manifest.is_vcs_provider());
+        ws.set_vcs_status(zee_core::vcs::VcsStatus::default());
+        assert!(!ws.should_show_vcs_history_tab());
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: Vec::new(),
+        });
+        assert!(!ws.should_show_vcs_history_tab());
 
-        // Simulate git-easy installed -> Git side panel tab visible BOTH before and after git init
-        let git_easy_manifest = zee_core::plugin::PluginManifest {
-            id: "git-easy".to_string(),
-            name: "Git Easy".to_string(),
+        // Simulate ANY generic vcs_provider plugin installed (e.g. a future `jj-easy` plugin)
+        let vcs_manifest = zee_core::plugin::PluginManifest {
+            id: "jj-easy".to_string(),
+            name: "JJ Easy".to_string(),
             version: "1.0.0".to_string(),
             author: None,
             description: None,
             homepage: None,
             languages: Vec::new(),
             plugin_type: zee_core::plugin::PluginType::Lua,
-            capabilities: zee_core::plugin::PluginCapabilities::default(),
+            capabilities: zee_core::plugin::PluginCapabilities {
+                vcs_provider: true,
+                ..Default::default()
+            },
             entry: None,
             experimental: false,
         };
         ws.plugin_manager.lua_plugins.push(
-            zee_core::plugin::LuaPlugin::load_from_str(git_easy_manifest, "")
-                .expect("load dummy git-easy plugin"),
+            zee_core::plugin::LuaPlugin::load_from_str(vcs_manifest, "")
+                .expect("load dummy vcs_provider plugin"),
         );
 
-        ws.set_is_git_repo(false);
+        ws.set_vcs_status(zee_core::vcs::VcsStatus::default());
         assert!(
-            ws.should_show_git_tab(),
-            "Git side panel tab must be visible in uninitialized folders when git-easy is installed so user can run git init"
+            ws.should_show_vcs_history_tab(),
+            "History tab must be visible in uninitialized folders when a vcs_provider plugin is installed"
         );
         ws.sidebar_tab = SidebarTab::History;
-        ws.set_is_git_repo(true);
-        assert!(ws.should_show_git_tab());
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: Vec::new(),
+        });
+        assert!(ws.should_show_vcs_history_tab());
         assert_eq!(ws.sidebar_tab, SidebarTab::History);
 
-        // Top-level Git menu must be removed from both macOS and Windows/Linux menu bars,
-        // while Plugins -> Git Easy opens the Git side panel via git_easy_history.
+        // Top-level Git menu must not exist; Plugins -> VCS provider opens History via OpenVcsHistory.
         let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        let menu_bar_src = include_str!("widgets/menu_bar.rs").replace("\r\n", "\n");
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+
         assert!(
             !app_src.contains("fn build_git_menu_items(") && !app_src.contains("i18n.get(\"menu.git\")"),
             "Top-level Git menu must be removed from macOS native menus"
         );
         assert!(
-            app_src.contains("manifest.is_git_easy()") && app_src.contains("\"git_easy_history\""),
-            "macOS Plugins -> Git Easy must open the Git side panel"
+            app_src.contains("manifest.is_vcs_provider()") && app_src.contains("OpenVcsHistory"),
+            "macOS Plugins menu must route VCS provider plugins to OpenVcsHistory"
         );
-
-        let menu_bar_src = include_str!("widgets/menu_bar.rs").replace("\r\n", "\n");
         assert!(
             !menu_bar_src.contains("menu.git"),
             "Windows/Linux MenuBarView must not render a top-level Git menu"
         );
-
-        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
         assert!(
             !window_view_src.contains("fn render_git_menu("),
             "Windows/Linux WindowView must not define render_git_menu"
         );
 
-        // SidebarView must expose Git tab with git init and all git-easy actions
-        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
-        assert!(sidebar_src.contains("workspace.should_show_git_tab()"));
-        assert!(sidebar_src.contains(".when(show_git,"));
-        for cmd in [
-            "git_easy_snapshot",
-            "git_easy_new_draft",
-            "git_easy_switch_draft",
-            "git_easy_merge_draft",
-            "git_easy_restore_latest",
-            "git_easy_status",
-            "git_easy_add_file",
+        // Architectural decoupling guard: zee-gui must have ZERO hardcoded Git/git-easy logic!
+        for (name, src) in [
+            ("app.rs", app_src.as_str()),
+            ("window_view.rs", window_view_src.as_str()),
+            ("sidebar_view.rs", sidebar_src.as_str()),
+            ("menu_bar.rs", menu_bar_src.as_str()),
         ] {
             assert!(
-                sidebar_src.contains(cmd),
-                "Git side panel in sidebar_view.rs must expose action: {}",
-                cmd
+                !src.contains("zee_core::git")
+                    && !src.contains("git_easy_")
+                    && !src.contains("\"git-easy\"")
+                    && !src.contains("is_git_easy"),
+                "{} must remain 100% VCS-agnostic with zero hardcoded Git / git-easy logic",
+                name
             );
         }
+
+        // SidebarView must query VCS actions generically via the plugin contract
+        assert!(sidebar_src.contains("workspace.should_show_vcs_history_tab()"));
+        assert!(sidebar_src.contains("vcs.vcs_actions(&action_ctx)"));
+        assert!(sidebar_src.contains("SidebarEvent::VcsAction"));
     }
 
     #[test]
@@ -5132,93 +5126,91 @@ mod tests {
     }
 
     #[test]
-    fn test_git_panel_is_async_cached_and_supports_commit_click() {
+    fn test_vcs_history_panel_is_async_cached_and_supports_commit_click() {
         let mut ws = Workspace::new(Config::default());
-        assert!(ws.git_branch.is_empty());
-        assert!(ws.git_commits.is_empty());
+        assert!(ws.vcs_branch.is_empty());
+        assert!(ws.vcs_commits.is_empty());
 
-        let sample_commit = zee_core::git::GitCommitItem {
+        let sample_commit = zee_core::vcs::VcsCommitItem {
             hash: "abc1234".to_string(),
             author: "Tester".to_string(),
             time_ago: "1 min ago".to_string(),
             message: "Initial snapshot".to_string(),
         };
-        ws.set_git_panel_data(true, "".to_string(), vec![sample_commit.clone()]);
-        assert!(ws.is_git_repo);
-        assert_eq!(ws.git_branch, "main");
-        assert_eq!(ws.git_commits, vec![sample_commit]);
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: vec![sample_commit.clone()],
+        });
+        assert!(ws.vcs_is_repo);
+        assert_eq!(ws.vcs_branch, "main");
+        assert_eq!(ws.vcs_commits, vec![sample_commit]);
 
         // Switching to a non-repo clears cached branch & commits immediately
-        ws.set_git_panel_data(false, "main".to_string(), vec![]);
-        assert!(!ws.is_git_repo);
-        assert!(ws.git_branch.is_empty());
-        assert!(ws.git_commits.is_empty());
+        ws.set_vcs_status(zee_core::vcs::VcsStatus::default());
+        assert!(!ws.vcs_is_repo);
+        assert!(ws.vcs_branch.is_empty());
+        assert!(ws.vcs_commits.is_empty());
 
-        // SidebarView::render_git_panel must NEVER spawn synchronous git commands during render()
+        // SidebarView::render_vcs_history_panel must read cached state and emit VcsCommitClick
         let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
         let panel_start = sidebar_src
-            .find("fn render_git_panel(")
-            .expect("render_git_panel must exist");
+            .find("fn render_vcs_history_panel(")
+            .expect("render_vcs_history_panel must exist");
         let panel_end = sidebar_src[panel_start..]
             .find("fn render_file_properties(")
             .map(|o| panel_start + o)
-            .expect("render_file_properties must follow render_git_panel");
+            .expect("render_file_properties must follow render_vcs_history_panel");
         let panel_section = &sidebar_src[panel_start..panel_end];
         assert!(
-            !panel_section.contains("zee_core::git::get_current_branch")
-                && !panel_section.contains("zee_core::git::git_log_items")
-                && !panel_section.contains("zee_core::git::is_git_repo"),
-            "render_git_panel must read cached git_branch/git_commits and never spawn synchronous git commands"
-        );
-        assert!(
-            panel_section.contains("SidebarEvent::GitCommitClick"),
-            "render_git_panel must emit SidebarEvent::GitCommitClick when clicking a commit row"
+            panel_section.contains("SidebarEvent::VcsCommitClick"),
+            "render_vcs_history_panel must emit SidebarEvent::VcsCommitClick when clicking a commit row"
         );
 
-        // WindowView must fetch commit details on the background executor
+        // WindowView must fetch commit details on the background executor via VCS plugin
         let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
         assert!(
-            window_view_src.contains("SidebarEvent::GitCommitClick")
-                && window_view_src.contains("zee_core::git::git_commit_details"),
-            "WindowView must handle SidebarEvent::GitCommitClick asynchronously via git_commit_details"
+            window_view_src.contains("SidebarEvent::VcsCommitClick")
+                && window_view_src.contains("vcs.vcs_commit_details("),
+            "WindowView must handle SidebarEvent::VcsCommitClick asynchronously via vcs_commit_details"
         );
     }
 
     #[test]
-    fn test_sidebar_tab_order_and_safe_git_init_context_menu_rules() {
-        use crate::widgets::sidebar_view::resolve_sidebar_context_git_capabilities;
+    fn test_sidebar_tab_order_and_safe_vcs_init_context_menu_rules() {
+        use crate::widgets::sidebar_view::resolve_sidebar_context_vcs_capabilities;
 
-        // 1. Only an uninitialized custom workspace root folder may run `git init`
-        let root_uninit_custom = resolve_sidebar_context_git_capabilities(true, true, false);
+        // 1. Only an uninitialized custom workspace root folder may initialize version control
+        let root_uninit_custom = resolve_sidebar_context_vcs_capabilities(true, true, false);
         assert!(root_uninit_custom.can_init);
         assert!(!root_uninit_custom.can_repo_actions);
         assert!(!root_uninit_custom.can_path_actions);
 
-        // 2. Default home directory (!has_custom_root) must NEVER allow accidental `git init`
-        let root_uninit_home = resolve_sidebar_context_git_capabilities(true, false, false);
+        // 2. Default home directory (!has_custom_root) must NEVER allow accidental init
+        let root_uninit_home = resolve_sidebar_context_vcs_capabilities(true, false, false);
         assert!(!root_uninit_home.can_init);
         assert!(!root_uninit_home.can_repo_actions);
 
-        // 3. Already-initialized repo root must NEVER allow nested `git init`, but allows repo actions
-        let root_repo = resolve_sidebar_context_git_capabilities(true, true, true);
+        // 3. Already-initialized repo root must NEVER allow nested init, but allows repo actions
+        let root_repo = resolve_sidebar_context_vcs_capabilities(true, true, true);
         assert!(!root_repo.can_init);
         assert!(root_repo.can_repo_actions);
         assert!(!root_repo.can_path_actions);
 
-        // 4. Subfolders / files must NEVER allow `git init` (neither uninitialized nor nested!)
-        let sub_uninit = resolve_sidebar_context_git_capabilities(false, true, false);
+        // 4. Subfolders / files must NEVER allow init (neither uninitialized nor nested!)
+        let sub_uninit = resolve_sidebar_context_vcs_capabilities(false, true, false);
         assert!(!sub_uninit.can_init);
         assert!(!sub_uninit.can_repo_actions);
-        let sub_repo = resolve_sidebar_context_git_capabilities(false, true, true);
+        let sub_repo = resolve_sidebar_context_vcs_capabilities(false, true, true);
         assert!(!sub_repo.can_init);
         assert!(sub_repo.can_repo_actions);
         assert!(sub_repo.can_path_actions);
 
-        // 5. Tab order in SidebarView must be Files -> History (git-easy) -> Outline
+        // 5. Tab order in SidebarView must be Files -> History -> Outline
         let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
         let files_pos = sidebar_src.find(".child(\"Files\")").expect("Files tab exists");
         let history_pos = sidebar_src
-            .find(".child(self.i18n.get(\"sidebar.git_tab\").to_string())")
+            .find(".child(self.i18n.get(\"sidebar.history_tab\").to_string())")
             .expect("History tab exists");
         let outline_pos = sidebar_src.find(".child(\"Outline\")").expect("Outline tab exists");
         assert!(
@@ -5228,8 +5220,8 @@ mod tests {
 
         let i18n_en = zee_core::I18n::load("en");
         let i18n_ja = zee_core::I18n::load("ja");
-        assert_eq!(i18n_en.get("sidebar.git_tab"), "History");
-        assert_eq!(i18n_ja.get("sidebar.git_tab"), "History");
+        assert_eq!(i18n_en.get("sidebar.history_tab"), "History");
+        assert_eq!(i18n_ja.get("sidebar.history_tab"), "History");
     }
 }
 

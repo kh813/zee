@@ -15,7 +15,7 @@ pub mod template;
 pub mod gdrive;
 pub mod single_instance;
 pub mod fuzzy;
-pub mod git;
+pub mod vcs;
 pub mod window_state;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

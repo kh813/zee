@@ -473,26 +473,15 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "Git History".to_string());
         m.insert("menu.git.status".to_string(), "Git Status".to_string());
 
-        m.insert("sidebar.git_tab".to_string(), "History".to_string());
+        m.insert("sidebar.history_tab".to_string(), "History".to_string());
         m.insert("sidebar.open_as_root".to_string(), "Open Folder as Workspace".to_string());
-        m.insert("sidebar.git_init_btn".to_string(), "Initialize Git (git init)".to_string());
-        m.insert("sidebar.git_init_hint".to_string(), "Initializes a Git repository and saves the first snapshot.".to_string());
-        m.insert("sidebar.git_open_folder_first".to_string(), "Open a project folder first (File > Open Folder) to initialize Git safely.".to_string());
-        m.insert("sidebar.git_new_draft".to_string(), "New Draft".to_string());
-        m.insert("sidebar.git_switch_draft".to_string(), "Switch Draft".to_string());
-        m.insert("sidebar.git_merge_draft".to_string(), "Merge Draft".to_string());
-        m.insert("sidebar.git_restore_latest".to_string(), "Restore Latest".to_string());
-        m.insert("sidebar.git_status".to_string(), "Status".to_string());
-        m.insert("sidebar.git_history_heading".to_string(), "History".to_string());
-        m.insert("sidebar.git_snapshot".to_string(), "Snapshot (Commit)".to_string());
-        m.insert("sidebar.git_add".to_string(), "Add to Git".to_string());
-        m.insert("sidebar.git_ignore".to_string(), "Add to .gitignore".to_string());
-        m.insert("sidebar.git_unignore".to_string(), "Remove from .gitignore".to_string());
-        m.insert("sidebar.git_history".to_string(), "Git History".to_string());
+        m.insert("sidebar.vcs_init_btn".to_string(), "Initialize Version Control".to_string());
+        m.insert("sidebar.vcs_init_hint".to_string(), "Initializes version control in this folder and saves the first snapshot.".to_string());
+        m.insert("sidebar.vcs_open_folder_first".to_string(), "Open a project folder first (File > Open Folder) to initialize version control safely.".to_string());
+        m.insert("sidebar.vcs_not_repo".to_string(), "Version control is not initialized".to_string());
+        m.insert("sidebar.vcs_loading".to_string(), "Loading…".to_string());
         m.insert("sidebar.history_empty".to_string(), "No snapshot history yet".to_string());
-        m.insert("sidebar.history_not_repo".to_string(), "Folder is not a Git repository".to_string());
         m.insert("sidebar.history_take_snapshot".to_string(), "Take Snapshot".to_string());
-        m.insert("sidebar.history_init_repo".to_string(), "Initialize & Take Snapshot".to_string());
         m.insert("sidebar.history_branch".to_string(), "Branch".to_string());
 
         m.insert("dialog.git.status_title".to_string(), "Git Status".to_string());
@@ -813,26 +802,15 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "📜 変更履歴 (History)".to_string());
         m.insert("menu.git.status".to_string(), "📊 状態確認 (Status)".to_string());
 
-        m.insert("sidebar.git_tab".to_string(), "History".to_string());
+        m.insert("sidebar.history_tab".to_string(), "History".to_string());
         m.insert("sidebar.open_as_root".to_string(), "このフォルダを開く".to_string());
-        m.insert("sidebar.git_init_btn".to_string(), "Git管理を開始 (git init)".to_string());
-        m.insert("sidebar.git_init_hint".to_string(), "Gitリポジトリを作成し、初回スナップショットを保存します。".to_string());
-        m.insert("sidebar.git_open_folder_first".to_string(), "誤初期化を防ぐため、先にプロジェクトフォルダを開いてから Git 管理を開始してください。".to_string());
-        m.insert("sidebar.git_new_draft".to_string(), "ドラフト作成".to_string());
-        m.insert("sidebar.git_switch_draft".to_string(), "ドラフト切替".to_string());
-        m.insert("sidebar.git_merge_draft".to_string(), "mainにマージ".to_string());
-        m.insert("sidebar.git_restore_latest".to_string(), "最新に復元".to_string());
-        m.insert("sidebar.git_status".to_string(), "状態確認".to_string());
-        m.insert("sidebar.git_history_heading".to_string(), "履歴".to_string());
-        m.insert("sidebar.git_snapshot".to_string(), "📸 スナップショット (Commit)".to_string());
-        m.insert("sidebar.git_add".to_string(), "➕ Gitに追加 (Add File)".to_string());
-        m.insert("sidebar.git_ignore".to_string(), "🚫 .gitignoreに追加 (Ignore File)".to_string());
-        m.insert("sidebar.git_unignore".to_string(), "✅ .gitignoreから除外 (Unignore File)".to_string());
-        m.insert("sidebar.git_history".to_string(), "📜 変更履歴 (History)".to_string());
+        m.insert("sidebar.vcs_init_btn".to_string(), "バージョン管理を開始".to_string());
+        m.insert("sidebar.vcs_init_hint".to_string(), "このフォルダでバージョン管理を開始し、初回スナップショットを保存します。".to_string());
+        m.insert("sidebar.vcs_open_folder_first".to_string(), "誤初期化を防ぐため、先にプロジェクトフォルダを開いてからバージョン管理を開始してください。".to_string());
+        m.insert("sidebar.vcs_not_repo".to_string(), "バージョン管理が開始されていません。".to_string());
+        m.insert("sidebar.vcs_loading".to_string(), "読み込み中…".to_string());
         m.insert("sidebar.history_empty".to_string(), "まだスナップショット履歴がありません。".to_string());
-        m.insert("sidebar.history_not_repo".to_string(), "Gitリポジトリではありません。".to_string());
         m.insert("sidebar.history_take_snapshot".to_string(), "📸 スナップショット作成".to_string());
-        m.insert("sidebar.history_init_repo".to_string(), "初期スナップショットを作成".to_string());
         m.insert("sidebar.history_branch".to_string(), "ブランチ".to_string());
 
         m.insert("dialog.git.status_title".to_string(), "Git 状態確認 (Status)".to_string());

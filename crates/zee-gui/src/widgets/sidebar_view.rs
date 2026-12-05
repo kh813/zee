@@ -28,28 +28,28 @@ fn format_file_size(bytes: usize) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SidebarContextGitCapabilities {
+pub struct SidebarContextVcsCapabilities {
     /// True only when right-clicking an uninitialized custom workspace root folder
-    /// (never on subfolders, never inside an existing Git repo, never on default home dir).
+    /// (never on subfolders, never inside an existing repository, never on default home dir).
     pub can_init: bool,
-    /// True when the workspace is an initialized Git repository.
+    /// True when the workspace is an initialized repository.
     pub can_repo_actions: bool,
-    /// True when right-clicking a non-root file or subfolder inside an initialized Git repo.
+    /// True when right-clicking a non-root file or subfolder inside an initialized repository.
     pub can_path_actions: bool,
 }
 
-/// Determines which Git actions are legal for a sidebar context menu target.
-/// Prevents nested `git init` inside an existing repository, disallows `git init` on subfolders,
-/// and protects the default home directory from accidental initialization.
-pub fn resolve_sidebar_context_git_capabilities(
+/// Determines which VCS actions are legal for a sidebar context menu target.
+/// Prevents nested initialization inside an existing repository, disallows initialization on
+/// subfolders, and protects the default home directory from accidental initialization.
+pub fn resolve_sidebar_context_vcs_capabilities(
     is_root: bool,
     has_custom_root: bool,
-    is_git_repo: bool,
-) -> SidebarContextGitCapabilities {
-    SidebarContextGitCapabilities {
-        can_init: is_root && has_custom_root && !is_git_repo,
-        can_repo_actions: is_git_repo,
-        can_path_actions: !is_root && is_git_repo,
+    is_repo: bool,
+) -> SidebarContextVcsCapabilities {
+    SidebarContextVcsCapabilities {
+        can_init: is_root && has_custom_root && !is_repo,
+        can_repo_actions: is_repo,
+        can_path_actions: !is_root && is_repo,
     }
 }
 
@@ -61,11 +61,26 @@ pub enum SidebarEvent {
     Delete(std::path::PathBuf),
     Refresh,
     ToggleShowHidden,
-    GitAction { command: String, path: std::path::PathBuf },
-    GitCommitClick { hash: String },
+    VcsAction {
+        action_id: String,
+        path: std::path::PathBuf,
+        is_root: bool,
+        is_dir: bool,
+    },
+    VcsCommitClick { hash: String },
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
+
+pub struct SidebarContextMenu {
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub is_root: bool,
+    pub position: Point<Pixels>,
+    pub vcs_actions: Vec<zee_core::vcs::VcsActionItem>,
+    pub vcs_loading: bool,
+    pub generation: u64,
+}
 
 pub struct SidebarView {
     pub workspace: Entity<Workspace>,
@@ -73,7 +88,8 @@ pub struct SidebarView {
     pub focus_handle: FocusHandle,
     pub show_properties: bool,
     pub is_hidden_hovered: bool,
-    pub context_menu: Option<(std::path::PathBuf, bool, Point<Pixels>)>,
+    pub context_menu: Option<SidebarContextMenu>,
+    context_menu_generation: u64,
 }
 
 impl SidebarView {
@@ -89,6 +105,85 @@ impl SidebarView {
             show_properties: true,
             is_hidden_hovered: false,
             context_menu: None,
+            context_menu_generation: 0,
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        path: std::path::PathBuf,
+        is_dir: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu_generation = self.context_menu_generation.wrapping_add(1);
+        let gen = self.context_menu_generation;
+
+        let (root_path, has_custom_root, is_repo, vcs_source, lang) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.file_tree.root_path.clone(),
+                ws.has_custom_root,
+                ws.vcs_is_repo,
+                ws.plugin_manager.vcs_plugin_source(),
+                I18n::resolve_lang(&ws.config.language),
+            )
+        };
+        let is_root = path == root_path;
+        let caps = resolve_sidebar_context_vcs_capabilities(is_root, has_custom_root, is_repo);
+        let should_query_vcs = vcs_source.is_some() && (caps.can_init || caps.can_repo_actions);
+
+        self.context_menu = Some(SidebarContextMenu {
+            path: path.clone(),
+            is_dir,
+            is_root,
+            position,
+            vcs_actions: Vec::new(),
+            vcs_loading: should_query_vcs,
+            generation: gen,
+        });
+        cx.notify();
+
+        if let Some(vcs) = vcs_source {
+            if should_query_vcs {
+                let action_ctx = zee_core::vcs::VcsActionContext {
+                    root: root_path.to_string_lossy().into_owned(),
+                    target_path: path.to_string_lossy().into_owned(),
+                    is_root,
+                    is_dir,
+                    has_custom_root,
+                    is_repo,
+                    lang,
+                };
+                let bg_executor = cx.background_executor().clone();
+                let allow_init = caps.can_init;
+                cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let mut cx = cx.clone();
+                    async move {
+                        let actions = bg_executor
+                            .spawn(async move {
+                                vcs.vcs_actions(&action_ctx).unwrap_or_default()
+                            })
+                            .await;
+                        // Host-side safety guard: never expose `init_snapshot` outside an
+                        // uninitialized custom workspace root even if a third-party plugin returns it.
+                        let filtered: Vec<_> = actions
+                            .into_iter()
+                            .filter(|item| allow_init || item.id != "init_snapshot")
+                            .collect();
+                        let _ = this_weak.update(&mut cx, |view, cx| {
+                            if let Some(menu) = view.context_menu.as_mut() {
+                                if menu.generation == gen {
+                                    menu.vcs_actions = filtered;
+                                    menu.vcs_loading = false;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
         }
     }
 
@@ -108,7 +203,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, show_git, is_git_repo, has_custom_root, git_branch, git_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
+        let (active_tab, show_vcs, vcs_is_repo, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
             let workspace = self.workspace.read(cx);
             let theme = &workspace.theme;
 
@@ -120,12 +215,12 @@ impl Render for SidebarView {
             let hover_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.5);
             let sel_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.85);
 
-            let show_git = workspace.should_show_git_tab();
-            let is_git_repo = workspace.is_git_repo;
+            let show_vcs = workspace.should_show_vcs_history_tab();
+            let vcs_is_repo = workspace.vcs_is_repo;
             let has_custom_root = workspace.has_custom_root;
-            let git_branch = workspace.git_branch.clone();
-            let git_commits = workspace.git_commits.clone();
-            let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_git {
+            let vcs_branch = workspace.vcs_branch.clone();
+            let vcs_commits = workspace.vcs_commits.clone();
+            let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_vcs {
                 SidebarTab::Files
             } else {
                 workspace.sidebar_tab
@@ -159,7 +254,7 @@ impl Render for SidebarView {
 
             let root_path = workspace.file_tree.root_path.clone();
 
-            (active_tab, show_git, is_git_repo, has_custom_root, git_branch, git_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
+            (active_tab, show_vcs, vcs_is_repo, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
         };
 
         // Render header tabs
@@ -202,7 +297,7 @@ impl Render for SidebarView {
                             }))
                             .child("Files")
                     )
-                    .when(show_git, |el| {
+                    .when(show_vcs, |el| {
                         el.child(
                             div()
                                 .px_2()
@@ -220,7 +315,7 @@ impl Render for SidebarView {
                                         cx.notify();
                                     });
                                 }))
-                                .child(self.i18n.get("sidebar.git_tab").to_string())
+                                .child(self.i18n.get("sidebar.history_tab").to_string())
                         )
                     })
                     .child(
@@ -297,9 +392,9 @@ impl Render for SidebarView {
             );
 
         let content = match active_tab {
-            SidebarTab::Files => self.render_files(&root_path, is_git_repo, &git_branch, file_items, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, cx).into_any_element(),
+            SidebarTab::Files => self.render_files(&root_path, vcs_is_repo, &vcs_branch, file_items, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, cx).into_any_element(),
             SidebarTab::Outline => self.render_outline(&outline_nodes, text_color, active_fg, muted_fg, hover_bg, cx).into_any_element(),
-            SidebarTab::History => self.render_git_panel(&root_path, is_git_repo, has_custom_root, &git_branch, &git_commits, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
+            SidebarTab::History => self.render_vcs_history_panel(&root_path, vcs_is_repo, has_custom_root, &vcs_branch, &vcs_commits, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
         };
 
         let mut container = div()
@@ -348,22 +443,18 @@ impl Render for SidebarView {
             )
             .child(properties_panel);
 
-        if let Some((ctx_path, is_dir, click_pos)) = &self.context_menu {
+        if let Some(ctx_menu) = &self.context_menu {
+            let ctx_path = ctx_menu.path.clone();
             let p_open_root = ctx_path.clone();
             let p_new_file = ctx_path.clone();
             let p_new_folder = ctx_path.clone();
             let p_rename = ctx_path.clone();
             let p_delete = ctx_path.clone();
-            let is_dir = *is_dir;
-            let is_root = *ctx_path == root_path;
-
-            let has_git = show_git;
-            let git_caps = resolve_sidebar_context_git_capabilities(is_root, has_custom_root, is_git_repo);
-            let is_ignored = if git_caps.can_path_actions {
-                zee_core::git::is_path_ignored_in_repo(&root_path, ctx_path, true)
-            } else {
-                false
-            };
+            let is_dir = ctx_menu.is_dir;
+            let is_root = ctx_menu.is_root;
+            let click_pos = ctx_menu.position;
+            let vcs_actions = ctx_menu.vcs_actions.clone();
+            let vcs_loading = ctx_menu.vcs_loading;
 
             // Clamped coordinates relative to sidebar
             // Sidebar width is 240px, context menu width is up to 220px.
@@ -372,23 +463,7 @@ impl Render for SidebarView {
             let pos_x = click_pos.x.clamp(px(4.0), (sidebar_width - menu_width - px(4.0)).max(px(4.0)));
             let pos_y = click_pos.y.max(px(32.0));
 
-            let make_git_item = |label: String, cmd: &'static str, p: std::path::PathBuf| {
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.emit(SidebarEvent::GitAction {
-                            command: cmd.to_string(),
-                            path: p.clone(),
-                        });
-                    }))
-                    .child(label)
-            };
+            let has_vcs_section = show_vcs && (vcs_loading || !vcs_actions.is_empty());
 
             let menu = div()
                 .absolute()
@@ -484,45 +559,41 @@ impl Render for SidebarView {
                             .child(format!("🗑️ {}", self.i18n.get("sidebar.delete")))
                     )
                 })
-                .when(has_git && (git_caps.can_init || git_caps.can_repo_actions), |m| {
-                    let p_ctx = ctx_path.clone();
-                    let p_root = root_path.clone();
+                .when(has_vcs_section, |m| {
                     let mut m = m.child(div().h(px(1.0)).my_1().bg(border_color));
-                    if git_caps.can_init {
-                        m = m.child(make_git_item(
-                            format!("📸 {}", self.i18n.get("sidebar.git_init_btn")),
-                            "git_easy_snapshot",
-                            p_root,
-                        ));
-                    } else if git_caps.can_repo_actions {
-                        m = m.child(make_git_item(
-                            self.i18n.get("sidebar.git_snapshot").to_string(),
-                            "git_easy_snapshot",
-                            p_root.clone(),
-                        ));
-                        if git_caps.can_path_actions {
-                            let (ign_label, ign_cmd) = if is_ignored {
-                                (self.i18n.get("sidebar.git_unignore").to_string(), "git_easy_unignore_file")
-                            } else {
-                                (self.i18n.get("sidebar.git_ignore").to_string(), "git_easy_ignore_file")
-                            };
-                            m = m
-                                .child(make_git_item(self.i18n.get("sidebar.git_add").to_string(), "git_easy_add_file", p_ctx.clone()))
-                                .child(make_git_item(ign_label, ign_cmd, p_ctx));
-                        } else {
-                            // Root folder right-click exposes full repository Git actions
-                            m = m
-                                .child(make_git_item(format!("📝 {}", self.i18n.get("sidebar.git_new_draft")), "git_easy_new_draft", p_root.clone()))
-                                .child(make_git_item(format!("🔄 {}", self.i18n.get("sidebar.git_switch_draft")), "git_easy_switch_draft", p_root.clone()))
-                                .child(make_git_item(format!("🔀 {}", self.i18n.get("sidebar.git_merge_draft")), "git_easy_merge_draft", p_root.clone()))
-                                .child(make_git_item(format!("⏪ {}", self.i18n.get("sidebar.git_restore_latest")), "git_easy_restore_latest", p_root.clone()))
-                                .child(make_git_item(format!("📊 {}", self.i18n.get("sidebar.git_status")), "git_easy_status", p_root.clone()));
+                    if vcs_loading {
+                        m = m.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(11.0))
+                                .text_color(muted_fg)
+                                .child(self.i18n.get("sidebar.vcs_loading").to_string())
+                        );
+                    } else {
+                        for item in vcs_actions {
+                            let action_id = item.id;
+                            let p = ctx_path.clone();
+                            m = m.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(SidebarEvent::VcsAction {
+                                            action_id: action_id.clone(),
+                                            path: p.clone(),
+                                            is_root,
+                                            is_dir,
+                                        });
+                                    }))
+                                    .child(item.label)
+                            );
                         }
-                        m = m.child(make_git_item(
-                            self.i18n.get("sidebar.git_history").to_string(),
-                            "git_easy_history",
-                            p_root,
-                        ));
                     }
                     m
                 });
@@ -564,8 +635,8 @@ impl SidebarView {
     fn render_files(
         &self,
         root_path: &std::path::Path,
-        is_git_repo: bool,
-        git_branch: &str,
+        vcs_is_repo: bool,
+        vcs_branch: &str,
         items: Vec<FlatFileItem>,
         active_path: Option<&std::path::PathBuf>,
         text_color: Rgba,
@@ -581,9 +652,8 @@ impl SidebarView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root_path.to_string_lossy().into_owned());
         let root_for_right_click = root_path.to_path_buf();
-        let branch_badge = if is_git_repo {
-            let b = if git_branch.is_empty() { "main" } else { git_branch };
-            Some(format!("🌿 {}", b))
+        let branch_badge = if vcs_is_repo && !vcs_branch.is_empty() {
+            Some(format!("🌿 {}", vcs_branch))
         } else {
             None
         };
@@ -602,8 +672,7 @@ impl SidebarView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.context_menu = Some((root_for_right_click.clone(), true, event.position));
-                cx.notify();
+                this.open_context_menu(root_for_right_click.clone(), true, event.position, cx);
             }))
             .child(
                 div()
@@ -715,8 +784,7 @@ impl SidebarView {
                             }
                         }))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.context_menu = Some((path_for_right_click.clone(), is_dir, event.position));
-                            cx.notify();
+                            this.open_context_menu(path_for_right_click.clone(), is_dir, event.position, cx);
                         }))
                         .child(
                             div()
@@ -836,13 +904,14 @@ impl SidebarView {
             .into_any_element()
     }
 
-    fn render_git_panel(
+    #[allow(clippy::too_many_arguments)]
+    fn render_vcs_history_panel(
         &self,
         root_path: &std::path::Path,
-        is_git_repo: bool,
+        vcs_is_repo: bool,
         has_custom_root: bool,
         cached_branch: &str,
-        commits: &[zee_core::git::GitCommitItem],
+        commits: &[zee_core::vcs::VcsCommitItem],
         text_color: Rgba,
         active_fg: Rgba,
         muted_fg: Rgba,
@@ -873,7 +942,7 @@ impl SidebarView {
                     .child(root_name.clone())
             );
 
-        if !is_git_repo {
+        if !vcs_is_repo {
             let p_init = root_path.to_path_buf();
             return div()
                 .w_full()
@@ -894,7 +963,7 @@ impl SidebarView {
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_color)
-                                .child(self.i18n.get("sidebar.history_not_repo").to_string())
+                                .child(self.i18n.get("sidebar.vcs_not_repo").to_string())
                         )
                         .child(
                             div()
@@ -902,9 +971,9 @@ impl SidebarView {
                                 .text_color(muted_fg)
                                 .text_center()
                                 .child(if has_custom_root {
-                                    self.i18n.get("sidebar.git_init_hint").to_string()
+                                    self.i18n.get("sidebar.vcs_init_hint").to_string()
                                 } else {
-                                    self.i18n.get("sidebar.git_open_folder_first").to_string()
+                                    self.i18n.get("sidebar.vcs_open_folder_first").to_string()
                                 })
                         )
                         .when(has_custom_root, |el| {
@@ -926,12 +995,14 @@ impl SidebarView {
                                     .text_color(active_fg)
                                     .hover(move |s| s.bg(with_alpha(active_fg, 0.26)))
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
-                                        cx.emit(SidebarEvent::GitAction {
-                                            command: "git_easy_snapshot".to_string(),
+                                        cx.emit(SidebarEvent::VcsAction {
+                                            action_id: "init_snapshot".to_string(),
                                             path: p_init.clone(),
+                                            is_root: true,
+                                            is_dir: true,
                                         });
                                     }))
-                                    .child(format!("📸 {}", self.i18n.get("sidebar.git_init_btn")))
+                                    .child(format!("📸 {}", self.i18n.get("sidebar.vcs_init_btn")))
                             )
                         })
                 )
@@ -989,9 +1060,11 @@ impl SidebarView {
                     .font_weight(FontWeight::MEDIUM)
                     .hover(move |s| s.bg(with_alpha(active_fg, 0.24)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
-                        cx.emit(SidebarEvent::GitAction {
-                            command: "git_easy_snapshot".to_string(),
+                        cx.emit(SidebarEvent::VcsAction {
+                            action_id: "snapshot".to_string(),
                             path: p_snap.clone(),
+                            is_root: true,
+                            is_dir: true,
                         });
                     }))
                     .child(self.i18n.get("sidebar.history_take_snapshot").to_string())
@@ -1035,7 +1108,7 @@ impl SidebarView {
                         .when(has_hash, |d| {
                             d.on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
                                 cx.stop_propagation();
-                                cx.emit(SidebarEvent::GitCommitClick {
+                                cx.emit(SidebarEvent::VcsCommitClick {
                                     hash: hash_for_click.clone(),
                                 });
                             }))

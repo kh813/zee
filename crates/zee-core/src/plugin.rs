@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use crate::outline::OutlineNode;
+use crate::vcs::{VcsActionContext, VcsActionItem, VcsActionResult, VcsCommitItem, VcsStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,25 +64,21 @@ impl PluginManifest {
         self.experimental
             || self.name.to_lowercase().contains("experimental")
             || self.description.as_ref().map(|d| d.to_lowercase().contains("experimental")).unwrap_or(false)
-            || self.id == "git-easy"
     }
 
-    /// Returns true if this manifest represents the Git Easy plugin (which receives a
-    /// dedicated localized top-level `Git` menu in the GUI).
-    pub fn is_git_easy(&self) -> bool {
-        self.id == "git-easy"
-            || self.name == "Git Easy"
-            || self.name.starts_with("Git Easy")
-            || self.capabilities.commands.iter().any(|c| c.starts_with("git_easy_"))
+    /// Returns true if this plugin supplies VCS integration (`capabilities.vcs_provider = true`),
+    /// such as the sidebar `History` tab and `Files` context-menu actions.
+    pub fn is_vcs_provider(&self) -> bool {
+        self.capabilities.vcs_provider
     }
 
     /// Returns the commands to display in the generic GUI `Plugins` menu submenu.
     ///
-    /// Returns an empty slice for `git-easy` because the GUI already exposes all of its
-    /// commands with localized labels and repository/file context guards under the dedicated
-    /// top-level `Git` menu; the `Plugins` menu instead shows a simple `✓ Git Easy` status entry.
+    /// Returns an empty slice for `vcs_provider` plugins because the GUI integrates their
+    /// actions into the sidebar `Files` context menu and `History` tab; the `Plugins` menu
+    /// instead shows a single `✓ <Name>` entry that opens the sidebar `History` tab directly.
     pub fn gui_plugins_menu_commands(&self) -> &[String] {
-        if self.is_git_easy() {
+        if self.is_vcs_provider() {
             &[]
         } else {
             &self.capabilities.commands
@@ -94,11 +91,45 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub outline_provider: bool,
     #[serde(default)]
+    pub vcs_provider: bool,
+    #[serde(default)]
     pub commands: Vec<String>,
+}
+
+/// `Send + Sync + Clone` snapshot of a Lua VCS provider plugin's manifest and script source,
+/// allowing frontends to execute VCS queries/actions on background worker threads without
+/// sharing `!Send` `mlua::Lua` instances across threads.
+#[derive(Debug, Clone)]
+pub struct VcsPluginSource {
+    pub manifest: PluginManifest,
+    pub script: String,
+}
+
+impl VcsPluginSource {
+    pub fn vcs_status(&self, root: &Path, max_commits: usize) -> Result<VcsStatus> {
+        let plugin = LuaPlugin::load_from_str(self.manifest.clone(), &self.script)?;
+        plugin.vcs_status(root, max_commits)
+    }
+
+    pub fn vcs_commit_details(&self, root: &Path, hash: &str) -> Result<String> {
+        let plugin = LuaPlugin::load_from_str(self.manifest.clone(), &self.script)?;
+        plugin.vcs_commit_details(root, hash)
+    }
+
+    pub fn vcs_actions(&self, ctx: &VcsActionContext) -> Result<Vec<VcsActionItem>> {
+        let plugin = LuaPlugin::load_from_str(self.manifest.clone(), &self.script)?;
+        plugin.vcs_actions(ctx)
+    }
+
+    pub fn vcs_run(&self, action_id: &str, ctx: &VcsActionContext) -> Result<VcsActionResult> {
+        let plugin = LuaPlugin::load_from_str(self.manifest.clone(), &self.script)?;
+        plugin.vcs_run(action_id, ctx)
+    }
 }
 
 pub struct LuaPlugin {
     pub manifest: PluginManifest,
+    pub script: String,
     lua: mlua::Lua,
 }
 
@@ -106,7 +137,7 @@ impl LuaPlugin {
     pub fn load_from_str(manifest: PluginManifest, script: &str) -> Result<Self> {
         let lua = mlua::Lua::new();
 
-        // Host environment exposed to Lua (`zee.version`, `zee.log`, `zee.format_json`, `zee.minify_json`)
+        // Host environment exposed to Lua (`zee.*` safe cross-platform helpers)
         let zee_table = lua.create_table()?;
         zee_table.set("version", env!("CARGO_PKG_VERSION"))?;
         let log_fn = lua.create_function(|_, msg: String| {
@@ -130,6 +161,93 @@ impl LuaPlugin {
             Ok(minified)
         })?;
         zee_table.set("minify_json", minify_json_fn)?;
+
+        // Safe subprocess runner (no shell interpolation, CREATE_NO_WINDOW on Windows)
+        let exec_fn = lua.create_function(
+            |lua_ctx, (program, args, cwd): (String, Vec<String>, Option<String>)| {
+                let mut cmd = std::process::Command::new(&program);
+                cmd.args(&args);
+                if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+                    cmd.current_dir(dir);
+                }
+                cmd.stdin(std::process::Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let tbl = lua_ctx.create_table()?;
+                match cmd.output() {
+                    Ok(output) => {
+                        tbl.set("ok", output.status.success())?;
+                        tbl.set("code", output.status.code().unwrap_or(-1))?;
+                        tbl.set("stdout", String::from_utf8_lossy(&output.stdout).into_owned())?;
+                        tbl.set("stderr", String::from_utf8_lossy(&output.stderr).into_owned())?;
+                    }
+                    Err(e) => {
+                        tbl.set("ok", false)?;
+                        tbl.set("code", -1)?;
+                        tbl.set("stdout", "")?;
+                        tbl.set("stderr", e.to_string())?;
+                    }
+                }
+                Ok(tbl)
+            },
+        )?;
+        zee_table.set("exec", exec_fn)?;
+
+        let read_file_fn = lua.create_function(|_, path: String| {
+            Ok(fs::read_to_string(path).ok())
+        })?;
+        zee_table.set("read_file", read_file_fn)?;
+
+        let write_file_fn = lua.create_function(|_, (path, content): (String, String)| {
+            match fs::write(&path, content) {
+                Ok(()) => Ok((true, None::<String>)),
+                Err(e) => Ok((false, Some(e.to_string()))),
+            }
+        })?;
+        zee_table.set("write_file", write_file_fn)?;
+
+        let path_exists_fn = lua.create_function(|_, path: String| {
+            Ok(Path::new(&path).exists())
+        })?;
+        zee_table.set("path_exists", path_exists_fn)?;
+
+        let join_path_fn = lua.create_function(|_, (base, child): (String, String)| {
+            Ok(Path::new(&base).join(child).to_string_lossy().into_owned())
+        })?;
+        zee_table.set("join_path", join_path_fn)?;
+
+        let rel_path_fn = lua.create_function(|_, (root, target): (String, String)| {
+            let root_p = Path::new(&root);
+            let target_p = Path::new(&target);
+            let rel_buf = if let Ok(r) = target_p.strip_prefix(root_p) {
+                r.to_path_buf()
+            } else if let (Ok(cr), Ok(ct)) = (root_p.canonicalize(), target_p.canonicalize()) {
+                ct.strip_prefix(&cr).unwrap_or(target_p).to_path_buf()
+            } else {
+                target_p.to_path_buf()
+            };
+            Ok(rel_buf.to_string_lossy().replace('\\', "/"))
+        })?;
+        zee_table.set("rel_path", rel_path_fn)?;
+
+        let basename_fn = lua.create_function(|_, path: String| {
+            let name = Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(path);
+            Ok(name)
+        })?;
+        zee_table.set("basename", basename_fn)?;
+
+        let now_fn = lua.create_function(|_, ()| {
+            Ok(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string())
+        })?;
+        zee_table.set("now_formatted", now_fn)?;
+
         lua.globals().set("zee", zee_table)?;
 
         // Execute plugin script
@@ -140,7 +258,105 @@ impl LuaPlugin {
             }
         }
 
-        Ok(Self { manifest, lua })
+        Ok(Self {
+            manifest,
+            script: script.to_string(),
+            lua,
+        })
+    }
+
+    fn resolve_plugin_fn(&self, name: &str) -> Result<mlua::Function<'_>> {
+        let globals = self.lua.globals();
+        if let Ok(tbl) = globals.get::<_, mlua::Table>("__plugin_table") {
+            if let Ok(func) = tbl.get::<_, mlua::Function>(name) {
+                return Ok(func);
+            }
+        }
+        if let Ok(func) = globals.get::<_, mlua::Function>(name) {
+            return Ok(func);
+        }
+        anyhow::bail!("Function '{}' not defined in Lua plugin '{}'", name, self.manifest.id)
+    }
+
+    fn build_vcs_ctx_table(&self, ctx: &VcsActionContext) -> Result<mlua::Table<'_>> {
+        let tbl = self.lua.create_table()?;
+        tbl.set("root", ctx.root.as_str())?;
+        tbl.set("target_path", ctx.target_path.as_str())?;
+        tbl.set("is_root", ctx.is_root)?;
+        tbl.set("is_dir", ctx.is_dir)?;
+        tbl.set("has_custom_root", ctx.has_custom_root)?;
+        tbl.set("is_repo", ctx.is_repo)?;
+        tbl.set("lang", ctx.lang.as_str())?;
+        Ok(tbl)
+    }
+
+    pub fn vcs_status(&self, root: &Path, max_commits: usize) -> Result<VcsStatus> {
+        let func = self.resolve_plugin_fn("vcs_status")?;
+        let root_str = root.to_string_lossy().into_owned();
+        let res: mlua::Table = func.call((root_str, max_commits))?;
+        let is_repo: bool = res.get("is_repo").unwrap_or(false);
+        let branch: String = res.get("branch").unwrap_or_default();
+        let mut commits = Vec::new();
+        if let Ok(commits_tbl) = res.get::<_, mlua::Table>("commits") {
+            for pair in commits_tbl.sequence_values::<mlua::Table>() {
+                if let Ok(item) = pair {
+                    commits.push(VcsCommitItem {
+                        hash: item.get("hash").unwrap_or_default(),
+                        author: item.get("author").unwrap_or_default(),
+                        time_ago: item.get("time_ago").unwrap_or_default(),
+                        message: item.get("message").unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        Ok(VcsStatus {
+            is_repo,
+            branch,
+            commits,
+        })
+    }
+
+    pub fn vcs_commit_details(&self, root: &Path, hash: &str) -> Result<String> {
+        let func = self.resolve_plugin_fn("vcs_commit_details")?;
+        let root_str = root.to_string_lossy().into_owned();
+        let (details, err): (Option<String>, Option<String>) = func.call((root_str, hash))?;
+        if let Some(e) = err {
+            anyhow::bail!("{}", e);
+        }
+        Ok(details.unwrap_or_default())
+    }
+
+    pub fn vcs_actions(&self, ctx: &VcsActionContext) -> Result<Vec<VcsActionItem>> {
+        let func = self.resolve_plugin_fn("vcs_actions")?;
+        let ctx_tbl = self.build_vcs_ctx_table(ctx)?;
+        let res: mlua::Table = func.call(ctx_tbl)?;
+        let mut items = Vec::new();
+        for pair in res.sequence_values::<mlua::Table>() {
+            if let Ok(item) = pair {
+                let id: String = item.get("id").unwrap_or_default();
+                let label: String = item.get("label").unwrap_or_default();
+                if !id.is_empty() && !label.is_empty() {
+                    items.push(VcsActionItem { id, label });
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn vcs_run(&self, action_id: &str, ctx: &VcsActionContext) -> Result<VcsActionResult> {
+        let func = self.resolve_plugin_fn("vcs_run")?;
+        let ctx_tbl = self.build_vcs_ctx_table(ctx)?;
+        let res: mlua::Table = func.call((action_id, ctx_tbl))?;
+        if let Ok(Some(err)) = res.get::<_, Option<String>>("error") {
+            anyhow::bail!("{}", err);
+        }
+        Ok(VcsActionResult {
+            title: res.get("title").unwrap_or_default(),
+            message: res.get("message").unwrap_or_default(),
+            refresh_tree: res.get("refresh_tree").unwrap_or(false),
+            reload_buffers: res.get("reload_buffers").unwrap_or(false),
+            open_history: res.get("open_history").unwrap_or(false),
+        })
     }
 
     pub fn execute_command(&mut self, command: &str, args: &str) -> Result<String> {
@@ -270,25 +486,16 @@ impl RegistryPlugin {
         self.experimental
             || self.name.to_lowercase().contains("experimental")
             || self.description.as_ref().map(|d| d.to_lowercase().contains("experimental")).unwrap_or(false)
-            || self.id == "git-easy"
     }
 
-    /// Returns true if this manifest represents the Git Easy plugin (which receives a
-    /// dedicated localized top-level `Git` menu in the GUI).
-    pub fn is_git_easy(&self) -> bool {
-        self.id == "git-easy"
-            || self.name == "Git Easy"
-            || self.name.starts_with("Git Easy")
-            || self.capabilities.commands.iter().any(|c| c.starts_with("git_easy_"))
+    /// Returns true if this plugin supplies VCS integration (`capabilities.vcs_provider = true`).
+    pub fn is_vcs_provider(&self) -> bool {
+        self.capabilities.vcs_provider
     }
 
     /// Returns the commands to display in the generic GUI `Plugins` menu submenu.
-    ///
-    /// Returns an empty slice for `git-easy` because the GUI already exposes all of its
-    /// commands with localized labels and repository/file context guards under the dedicated
-    /// top-level `Git` menu; the `Plugins` menu instead shows a simple `✓ Git Easy` status entry.
     pub fn gui_plugins_menu_commands(&self) -> &[String] {
-        if self.is_git_easy() {
+        if self.is_vcs_provider() {
             &[]
         } else {
             &self.capabilities.commands
@@ -493,9 +700,21 @@ impl PluginManager {
         list
     }
 
-    /// Check if Git Easy plugin is installed and loaded
-    pub fn has_git_easy(&self) -> bool {
-        self.all_manifests().iter().any(|m| m.is_git_easy())
+    /// Returns true if any installed Lua plugin provides VCS integration (`vcs_provider = true`).
+    pub fn has_vcs_provider(&self) -> bool {
+        self.lua_plugins.iter().any(|p| p.manifest.is_vcs_provider())
+    }
+
+    /// Returns a `Send + Sync` clone of the first active VCS provider plugin's source so
+    /// frontends can run VCS queries/actions on background worker threads.
+    pub fn vcs_plugin_source(&self) -> Option<VcsPluginSource> {
+        self.lua_plugins
+            .iter()
+            .find(|p| p.manifest.is_vcs_provider())
+            .map(|p| VcsPluginSource {
+                manifest: p.manifest.clone(),
+                script: p.script.clone(),
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -542,6 +761,7 @@ impl PluginManager {
                 languages: Vec::new(),
                 capabilities: PluginCapabilities {
                     outline_provider: true,
+                    vcs_provider: false,
                     commands: Vec::new(),
                 },
                 ..Default::default()
@@ -585,6 +805,7 @@ impl PluginManager {
             languages: Vec::new(),
             capabilities: PluginCapabilities {
                 outline_provider: false,
+                vcs_provider: false,
                 commands: Vec::new(),
             },
             ..Default::default()
@@ -1399,6 +1620,7 @@ return M
             languages: vec!["*".to_string()],
             capabilities: PluginCapabilities {
                 outline_provider: false,
+                vcs_provider: false,
                 commands: vec!["custom_reverse".to_string(), "custom_shout".to_string()],
             },
             ..Default::default()
@@ -1690,65 +1912,114 @@ new = "Nova"
     }
 
     #[test]
-    fn test_git_easy_plugin_real_load() {
-        let mut pm = PluginManager::new();
-        let plugin_dir = PathBuf::from("/Users/hiroshi/dev/zee-plugins/plugins/git-easy");
-        if plugin_dir.exists() {
-            pm.load_plugin_dir(&plugin_dir).expect("Failed to load git-easy plugin");
-            let manifests = pm.all_manifests();
-            let ge = manifests.iter().find(|m| m.id == "git-easy").expect("git-easy manifest not found");
-            assert!(ge.name.starts_with("Git Easy"));
-            assert!(!ge.version.is_empty());
-            assert!(ge.capabilities.commands.len() >= 9);
-            assert!(pm.has_git_easy());
-            assert!(ge.capabilities.commands.contains(&"git_easy_snapshot".to_string()));
-        } else {
-            // Self-contained test for CI / environments without local dev checkout
-            let temp_dir = std::env::temp_dir().join(format!("zee_test_git_easy_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&temp_dir);
-            fs::create_dir_all(&temp_dir).unwrap();
+    fn test_vcs_provider_plugin_contract_and_host_helpers() {
+        let mut pm = PluginManager::empty();
+        let manifest = PluginManifest {
+            id: "mock-vcs".to_string(),
+            name: "Mock VCS".to_string(),
+            version: "1.0.0".to_string(),
+            description: Some("Generic VCS provider test".to_string()),
+            plugin_type: PluginType::Lua,
+            entry: Some("init.lua".to_string()),
+            author: None,
+            homepage: None,
+            languages: vec!["*".to_string()],
+            capabilities: PluginCapabilities {
+                outline_provider: false,
+                vcs_provider: true,
+                commands: vec!["vcs_snapshot".to_string()],
+            },
+            experimental: false,
+        };
+        let script = r#"
+            local M = {}
+            function M.vcs_status(root, max_commits)
+                return {
+                    is_repo = zee.path_exists(zee.join_path(root, ".mockvcs")),
+                    branch = "main",
+                    commits = {
+                        { hash = "deadbeef", author = "Dev", time_ago = "now", message = "First (" .. tostring(max_commits) .. ")" }
+                    }
+                }
+            end
+            function M.vcs_commit_details(root, hash)
+                if not hash:match("^[0-9a-fA-F]+$") then
+                    return nil, "invalid hash"
+                end
+                return "Commit " .. hash .. " in " .. zee.basename(root), nil
+            end
+            function M.vcs_actions(ctx)
+                if ctx.is_root and ctx.has_custom_root and not ctx.is_repo then
+                    return { { id = "init", label = "Init Repo" } }
+                end
+                if ctx.is_repo then
+                    return { { id = "snapshot", label = "Snapshot" } }
+                end
+                return {}
+            end
+            function M.vcs_run(action_id, ctx)
+                if action_id == "init" then
+                    zee.write_file(zee.join_path(ctx.root, ".mockvcs"), "ok")
+                    return { title = "Init", message = "Initialized " .. zee.basename(ctx.root), refresh_tree = true }
+                end
+                return { error = "unknown action: " .. tostring(action_id) }
+            end
+            return M
+        "#;
 
-            let plugin_toml = r#"
-id = "git-easy"
-name = "Git Easy"
-version = "20261025.1"
-description = "Git operations for markdown notes"
-type = "lua"
+        pm.lua_plugins.push(LuaPlugin::load_from_str(manifest, script).unwrap());
+        assert!(pm.has_vcs_provider());
+        let vcs = pm.vcs_plugin_source().expect("vcs source available");
 
-[capabilities]
-commands = [
-    "git_easy_snapshot",
-    "git_easy_new_draft",
-    "git_easy_merge_draft",
-    "git_easy_switch_draft",
-    "git_easy_restore_latest",
-    "git_easy_add_file",
-    "git_easy_ignore_file",
-    "git_easy_history",
-    "git_easy_status"
-]
-"#;
-            fs::write(temp_dir.join("plugin.toml"), plugin_toml).unwrap();
-            fs::write(temp_dir.join("init.lua"), "local M = {}\nreturn M").unwrap();
-            pm.load_plugin_dir(&temp_dir).expect("Failed to load mock git-easy plugin");
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_vcs_contract_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
 
-            let manifests = pm.all_manifests();
-            let ge = manifests.iter().find(|m| m.id == "git-easy").expect("git-easy manifest not found");
-            assert!(ge.name.starts_with("Git Easy"));
-            assert!(!ge.version.is_empty());
-            assert!(ge.capabilities.commands.len() >= 9);
-            assert!(pm.has_git_easy());
-            assert!(ge.capabilities.commands.contains(&"git_easy_snapshot".to_string()));
+        // Initially not a repo
+        let status_before = vcs.vcs_status(&temp_dir, 10).unwrap();
+        assert!(!status_before.is_repo);
 
-            let _ = fs::remove_dir_all(&temp_dir);
-        }
+        // Actions: root + custom + uninit -> init offered; subfolder -> empty
+        let root_ctx = VcsActionContext {
+            root: temp_dir.to_string_lossy().into_owned(),
+            target_path: temp_dir.to_string_lossy().into_owned(),
+            is_root: true,
+            is_dir: true,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "en".to_string(),
+        };
+        let actions = vcs.vcs_actions(&root_ctx).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "init");
+
+        let sub_ctx = VcsActionContext { is_root: false, ..root_ctx.clone() };
+        assert!(vcs.vcs_actions(&sub_ctx).unwrap().is_empty());
+
+        // Run init action -> creates .mockvcs marker and reports refresh_tree = true
+        let res = vcs.vcs_run("init", &root_ctx).unwrap();
+        assert!(res.refresh_tree);
+        assert!(res.message.contains("Initialized"));
+
+        let status_after = vcs.vcs_status(&temp_dir, 10).unwrap();
+        assert!(status_after.is_repo);
+        assert_eq!(status_after.branch, "main");
+        assert_eq!(status_after.commits.len(), 1);
+        assert_eq!(status_after.commits[0].hash, "deadbeef");
+
+        // Commit details validation
+        assert!(vcs.vcs_commit_details(&temp_dir, "--bad").is_err());
+        let details = vcs.vcs_commit_details(&temp_dir, "deadbeef").unwrap();
+        assert!(details.contains("deadbeef"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
-    fn test_git_easy_omits_gui_plugins_submenu_while_other_plugins_keep_commands() {
-        let git_easy = PluginManifest {
-            id: "git-easy".to_string(),
-            name: "Git Easy".to_string(),
+    fn test_vcs_provider_omits_gui_plugins_submenu_while_other_plugins_keep_commands() {
+        let vcs_plugin = PluginManifest {
+            id: "any-vcs".to_string(),
+            name: "Any VCS".to_string(),
             version: "1.0.0".to_string(),
             description: None,
             plugin_type: PluginType::Lua,
@@ -1758,14 +2029,15 @@ commands = [
             languages: vec!["*".to_string()],
             capabilities: PluginCapabilities {
                 outline_provider: false,
-                commands: vec!["git_easy_snapshot".to_string(), "git_easy_status".to_string()],
+                vcs_provider: true,
+                commands: vec!["vcs_snapshot".to_string(), "vcs_status".to_string()],
             },
-            experimental: true,
+            experimental: false,
         };
-        assert!(git_easy.is_git_easy());
+        assert!(vcs_plugin.is_vcs_provider());
         assert!(
-            git_easy.gui_plugins_menu_commands().is_empty(),
-            "git-easy should render as a simple status item in GUI Plugins menu (dedicated Git menu owns its commands)"
+            vcs_plugin.gui_plugins_menu_commands().is_empty(),
+            "VCS provider plugins should render as a single entry in GUI Plugins menu that opens History"
         );
 
         let text_tools = PluginManifest {
@@ -1780,15 +2052,159 @@ commands = [
             languages: vec!["*".to_string()],
             capabilities: PluginCapabilities {
                 outline_provider: false,
+                vcs_provider: false,
                 commands: vec!["to_uppercase".to_string(), "format_json".to_string()],
             },
             experimental: false,
         };
-        assert!(!text_tools.is_git_easy());
+        assert!(!text_tools.is_vcs_provider());
         assert_eq!(
             text_tools.gui_plugins_menu_commands(),
             &["to_uppercase".to_string(), "format_json".to_string()]
         );
+    }
+
+    #[test]
+    fn test_real_git_easy_plugin_end_to_end_when_sibling_repo_present() {
+        let plugin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../zee-plugins/plugins/git-easy");
+        if !plugin_dir.join("plugin.toml").is_file() || !plugin_dir.join("init.lua").is_file() {
+            // Skip in standalone CI environments without sibling `zee-plugins` checkout
+            return;
+        }
+        // Ensure `git` binary is available on PATH
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !git_ok {
+            return;
+        }
+
+        let mut pm = PluginManager::empty();
+        pm.load_plugin_dir(&plugin_dir)
+            .expect("load real git-easy plugin dir");
+        assert!(pm.has_vcs_provider());
+        let vcs = pm.vcs_plugin_source().expect("vcs_plugin_source present");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_real_git_easy_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("sub")).unwrap();
+        let note_path = temp_dir.join("sub").join("note.md");
+        fs::write(&note_path, "# Hello\n").unwrap();
+
+        let root_str = temp_dir.to_string_lossy().into_owned();
+        let sub_str = temp_dir.join("sub").to_string_lossy().into_owned();
+        let note_str = note_path.to_string_lossy().into_owned();
+
+        // 1. Uninitialized folder status
+        let st0 = vcs.vcs_status(&temp_dir, 20).unwrap();
+        assert!(!st0.is_repo);
+        assert!(st0.commits.is_empty());
+
+        // 2. Context menu safety rules before init
+        let root_uninit_custom = VcsActionContext {
+            root: root_str.clone(),
+            target_path: root_str.clone(),
+            is_root: true,
+            is_dir: true,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "ja".to_string(),
+        };
+        let a_root = vcs.vcs_actions(&root_uninit_custom).unwrap();
+        assert_eq!(a_root.len(), 1);
+        assert_eq!(a_root[0].id, "init_snapshot");
+
+        let root_uninit_home = VcsActionContext {
+            has_custom_root: false,
+            ..root_uninit_custom.clone()
+        };
+        assert!(
+            vcs.vcs_actions(&root_uninit_home).unwrap().is_empty(),
+            "Default home directory must never be offered init_snapshot"
+        );
+
+        let sub_uninit = VcsActionContext {
+            target_path: sub_str.clone(),
+            is_root: false,
+            ..root_uninit_custom.clone()
+        };
+        assert!(
+            vcs.vcs_actions(&sub_uninit).unwrap().is_empty(),
+            "Subfolder must never be offered init_snapshot"
+        );
+
+        // 3. Running init_snapshot on uninitialized custom root succeeds & creates .gitignore + initial commit
+        let init_res = vcs.vcs_run("init_snapshot", &root_uninit_custom).unwrap();
+        assert!(init_res.refresh_tree);
+        assert!(init_res.open_history);
+        assert!(temp_dir.join(".gitignore").is_file());
+
+        let st1 = vcs.vcs_status(&temp_dir, 20).unwrap();
+        assert!(st1.is_repo);
+        assert_eq!(st1.branch, "main");
+        assert_eq!(st1.commits.len(), 1);
+
+        // 4. Commit details work for real hash and reject malicious non-hex input
+        let details = vcs.vcs_commit_details(&temp_dir, &st1.commits[0].hash).unwrap();
+        assert!(details.contains("Initial snapshot:"));
+        let bad_details = vcs.vcs_commit_details(&temp_dir, "--exec=echo").unwrap();
+        assert!(bad_details.contains("Invalid commit hash"));
+
+        // 5. After init: root menu has repo actions & NO init_snapshot; file menu toggles ignore/unignore
+        let root_repo = VcsActionContext {
+            is_repo: true,
+            ..root_uninit_custom.clone()
+        };
+        let a_repo_root = vcs.vcs_actions(&root_repo).unwrap();
+        assert!(!a_repo_root.iter().any(|a| a.id == "init_snapshot"));
+        assert!(a_repo_root.iter().any(|a| a.id == "snapshot"));
+        assert!(a_repo_root.iter().any(|a| a.id == "new_draft"));
+        assert!(a_repo_root.iter().any(|a| a.id == "status"));
+
+        let file_repo = VcsActionContext {
+            root: root_str.clone(),
+            target_path: note_str.clone(),
+            is_root: false,
+            is_dir: false,
+            has_custom_root: true,
+            is_repo: true,
+            lang: "ja".to_string(),
+        };
+        let a_file_before = vcs.vcs_actions(&file_repo).unwrap();
+        assert!(!a_file_before.iter().any(|a| a.id == "init_snapshot"));
+        assert!(a_file_before.iter().any(|a| a.id == "ignore_file"));
+
+        let ign_res = vcs.vcs_run("ignore_file", &file_repo).unwrap();
+        assert!(ign_res.refresh_tree);
+        let a_file_ignored = vcs.vcs_actions(&file_repo).unwrap();
+        assert!(a_file_ignored.iter().any(|a| a.id == "unignore_file"));
+
+        let unign_res = vcs.vcs_run("unignore_file", &file_repo).unwrap();
+        assert!(unign_res.refresh_tree);
+        let a_file_after = vcs.vcs_actions(&file_repo).unwrap();
+        assert!(a_file_after.iter().any(|a| a.id == "ignore_file"));
+
+        // 6. Draft workflow: new_draft -> merge_draft
+        let draft_res = vcs.vcs_run("new_draft", &root_repo).unwrap();
+        assert!(draft_res.refresh_tree);
+        let st_draft = vcs.vcs_status(&temp_dir, 20).unwrap();
+        assert!(st_draft.branch.starts_with("draft/"));
+
+        fs::write(&note_path, "# Hello Draft\n").unwrap();
+        let merge_res = vcs.vcs_run("merge_draft", &root_repo).unwrap();
+        assert!(merge_res.refresh_tree);
+        assert!(merge_res.reload_buffers);
+        let st_merged = vcs.vcs_status(&temp_dir, 20).unwrap();
+        assert_eq!(st_merged.branch, "main");
+        assert!(st_merged.commits.len() >= 2);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 

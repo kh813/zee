@@ -17,9 +17,10 @@
 //!    metadata detection (`GDriveManager::is_gdrive_path`) on `cx.background_executor()`, and
 //!    acknowledges completion on the UI thread via `Workspace::complete_editor_save` matched by
 //!    unique `Editor::id` and `(snapshot_undo_len, snapshot_fingerprint)`.
-//! 3. **Background-refreshed native menu Git cache**: `update_native_menus` never spawns
-//!    synchronous `git` subprocesses on the UI thread; instead it reads immediately from
-//!    [`GitMenuCache`] and refreshes stale entries asynchronously on `cx.background_executor()`.
+//! 3. **Background-refreshed VCS status cache**: `update_native_menus` and `SidebarView` never
+//!    spawn synchronous VCS subprocesses on the UI thread; instead [`VcsStatusCache`] refreshes
+//!    stale entries asynchronously on `cx.background_executor()` through the active `vcs_provider`
+//!    Lua plugin.
 
 use std::path::{Path, PathBuf};
 use gpui::*;
@@ -46,78 +47,65 @@ use crate::widgets::menu_bar::{MenuBar, SubmenuId};
 
 use crate::widgets::dialog::{Dialog, DialogType, DialogEvent, UnsavedChangesIntent};
 
-/// Caches Git repository/ignore status used by the macOS native menu bar so
-/// [`WindowView::update_native_menus`] never blocks the UI main thread on `git` subprocesses.
+/// Caches VCS repository status (`is_repo`, branch, recent commits) keyed by
+/// `(root_path, plugins_version)` so the UI main thread never blocks on VCS plugin probes.
 ///
 /// # Design & Concurrency Invariants
-/// - `cached_key`: `(root_path, active_file_path)` for which `(is_git_repo, active_file_ignored)`
-///   were computed.
-/// - `in_flight_key`: prevents spawning duplicate concurrent `git` queries when rapid workspace
-///   updates fire while a background query is already running for the same key.
-/// - `generation`: incremented by [`Self::invalidate`] (e.g. after Git actions, `.gitignore`
-///   saves, or file-tree refreshes) so older in-flight results are discarded instead of clobbering
+/// - `cached_key`: `(root_path, plugins_version)` for which `status` was computed.
+/// - `in_flight_key`: prevents spawning duplicate concurrent VCS queries while a background
+///   query is already running for the same key.
+/// - `generation`: incremented by [`Self::invalidate`] (e.g. after VCS actions, plugin reloads,
+///   or file-tree refreshes) so older in-flight results are discarded instead of clobbering
 ///   newer state.
-/// - `values_for` preserves `is_git_repo` when switching between files inside the same root
-///   directory so repo-level Git menu items do not flicker while the per-file ignore check runs.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct GitMenuCache {
-    cached_key: Option<(PathBuf, Option<PathBuf>)>,
-    is_git_repo: bool,
-    active_file_ignored: bool,
-    in_flight_key: Option<(PathBuf, Option<PathBuf>)>,
+pub(crate) struct VcsStatusCache {
+    cached_key: Option<(PathBuf, usize)>,
+    status: zee_core::vcs::VcsStatus,
+    in_flight_key: Option<(PathBuf, usize)>,
     generation: u64,
 }
 
 #[allow(dead_code)]
-impl GitMenuCache {
-    /// Returns the best currently known `(is_git_repo, active_file_ignored)` for `key` without
-    /// doing any I/O.
-    pub(crate) fn values_for(&self, key: &(PathBuf, Option<PathBuf>)) -> (bool, bool) {
+impl VcsStatusCache {
+    /// Returns the cached [`zee_core::vcs::VcsStatus`] if `key` matches, otherwise default.
+    pub(crate) fn status_for(&self, key: &(PathBuf, usize)) -> zee_core::vcs::VcsStatus {
         if self.cached_key.as_ref() == Some(key) {
-            return (self.is_git_repo, self.active_file_ignored);
+            return self.status.clone();
         }
-        if self.cached_key.as_ref().map(|(root, _)| root) == Some(&key.0) {
-            // Same workspace root, different active file: keep repo status immediately while
-            // per-file ignore status refreshes in the background.
-            return (self.is_git_repo, false);
-        }
-        (false, false)
+        zee_core::vcs::VcsStatus::default()
     }
 
     /// Returns `true` if `key` is neither cached nor currently being refreshed in the background.
-    pub(crate) fn needs_refresh(&self, key: &(PathBuf, Option<PathBuf>)) -> bool {
+    pub(crate) fn needs_refresh(&self, key: &(PathBuf, usize)) -> bool {
         self.cached_key.as_ref() != Some(key) && self.in_flight_key.as_ref() != Some(key)
     }
 
     /// Marks `key` as in-flight and returns the current cache generation token to pass back to
     /// [`Self::apply_result`].
-    pub(crate) fn begin_refresh(&mut self, key: (PathBuf, Option<PathBuf>)) -> u64 {
+    pub(crate) fn begin_refresh(&mut self, key: (PathBuf, usize)) -> u64 {
         self.in_flight_key = Some(key);
         self.generation
     }
 
-    /// Applies the result of a background Git query if it still matches the latest in-flight key
-    /// and generation. Returns `true` if the displayed menu state changed and native menus should
-    /// be rebuilt.
+    /// Applies the result of a background VCS status query if it still matches the latest
+    /// in-flight key and generation. Returns `true` if the status changed.
     pub(crate) fn apply_result(
         &mut self,
-        key: (PathBuf, Option<PathBuf>),
+        key: (PathBuf, usize),
         generation: u64,
-        is_git_repo: bool,
-        active_file_ignored: bool,
+        status: zee_core::vcs::VcsStatus,
     ) -> bool {
         if generation != self.generation || self.in_flight_key.as_ref() != Some(&key) {
             return false;
         }
-        let prev_displayed = self.values_for(&key);
+        let prev = self.status_for(&key);
         self.in_flight_key = None;
         self.cached_key = Some(key);
-        self.is_git_repo = is_git_repo;
-        self.active_file_ignored = active_file_ignored;
-        prev_displayed != (is_git_repo, active_file_ignored)
+        self.status = status;
+        prev != self.status
     }
 
-    /// Invalidates cached and in-flight state so the next menu refresh re-queries Git status.
+    /// Invalidates cached and in-flight state so the next refresh re-queries VCS status.
     pub(crate) fn invalidate(&mut self) {
         self.cached_key = None;
         self.in_flight_key = None;
@@ -176,8 +164,8 @@ pub struct WindowView {
     focus_handle: FocusHandle,
     plugins_version: usize,
     last_menu_state: (usize, usize, usize, bool),
-    /// Asynchronous cache of Git menu state so `update_native_menus` never blocks the UI thread.
-    git_menu_cache: GitMenuCache,
+    /// Asynchronous cache of VCS repository status so the UI thread never blocks on plugin I/O.
+    vcs_status_cache: VcsStatusCache,
     /// Reentrancy guard preventing overlapping native Save / Save As dialogs on the same window.
     save_dialog_in_flight: bool,
 }
@@ -465,7 +453,7 @@ impl WindowView {
                     this.show_dialog(DialogType::NewFolder { parent_dir: parent.clone() }, None, cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::OpenAsRoot(dir) => {
-                    this.git_menu_cache.invalidate();
+                    this.vcs_status_cache.invalidate();
                     this.workspace.update(cx, |w, cx| {
                         w.set_root_path(dir.clone());
                         cx.notify();
@@ -479,7 +467,7 @@ impl WindowView {
                     this.show_dialog(DialogType::ConfirmDelete { target_path: target.clone() }, None, cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::Refresh => {
-                    this.git_menu_cache.invalidate();
+                    this.vcs_status_cache.invalidate();
                     this.workspace.update(cx, |w, cx| {
                         w.file_tree.refresh();
                         w.update_outline();
@@ -495,11 +483,20 @@ impl WindowView {
                         cx.notify();
                     });
                 }
-                crate::widgets::sidebar_view::SidebarEvent::GitAction { command, path } => {
-                    this.execute_git_easy_command(command, Some(path.clone()), cx);
+                crate::widgets::sidebar_view::SidebarEvent::VcsAction { action_id, path, is_root, is_dir } => {
+                    this.execute_vcs_action(action_id.clone(), path.clone(), *is_root, *is_dir, cx);
                 }
-                crate::widgets::sidebar_view::SidebarEvent::GitCommitClick { hash } => {
-                    let root_path = this.workspace.read(cx).file_tree.root_path.clone();
+                crate::widgets::sidebar_view::SidebarEvent::VcsCommitClick { hash } => {
+                    let (root_path, vcs_source) = {
+                        let ws = this.workspace.read(cx);
+                        (
+                            ws.file_tree.root_path.clone(),
+                            ws.plugin_manager.vcs_plugin_source(),
+                        )
+                    };
+                    let Some(vcs) = vcs_source else {
+                        return;
+                    };
                     let hash_owned = hash.clone();
                     let bg_executor = cx.background_executor().clone();
                     cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -508,7 +505,7 @@ impl WindowView {
                             let hash_bg = hash_owned.clone();
                             let details_res = bg_executor
                                 .spawn(async move {
-                                    zee_core::git::git_commit_details(&root_path, &hash_bg)
+                                    vcs.vcs_commit_details(&root_path, &hash_bg)
                                 })
                                 .await;
                             let _ = this_weak.update(&mut cx, |view, cx| {
@@ -516,7 +513,7 @@ impl WindowView {
                                     Ok(details) => {
                                         view.show_dialog(
                                             DialogType::Message {
-                                                title: format!("Git Commit {}", hash_owned),
+                                                title: format!("Commit {}", hash_owned),
                                                 message: details,
                                             },
                                             None,
@@ -526,7 +523,7 @@ impl WindowView {
                                     Err(err) => {
                                         view.show_dialog(
                                             DialogType::Message {
-                                                title: format!("Git Commit {}", hash_owned),
+                                                title: format!("Commit {}", hash_owned),
                                                 message: format!("{:#}", err),
                                             },
                                             None,
@@ -586,12 +583,11 @@ impl WindowView {
             focus_handle,
             plugins_version,
             last_menu_state: (0, 0, 0, false),
-            git_menu_cache: GitMenuCache::default(),
+            vcs_status_cache: VcsStatusCache::default(),
             save_dialog_in_flight: false,
         };
-        // Prime Git menu cache asynchronously on startup so both macOS native menus and
-        // Windows/Linux dropdown Git menus are ready without blocking the UI thread.
-        view.schedule_git_menu_refresh(cx);
+        // Prime VCS status cache asynchronously on startup without blocking the UI thread.
+        view.schedule_vcs_refresh(cx);
         // Surface any alert queued before window creation (e.g. binary file passed via CLI/Finder)
         if view.workspace.read(cx).pending_alert.is_some() {
             if let Some((title, message)) = view.workspace.update(cx, |w, _| w.take_pending_alert()) {
@@ -759,9 +755,6 @@ impl WindowView {
                                             }
                                             cx.notify();
                                         });
-                                        if target_path.file_name().and_then(|n| n.to_str()) == Some(".gitignore") {
-                                            view.git_menu_cache.invalidate();
-                                        }
                                         view.update_native_menus(cx);
                                     });
                                 }
@@ -1072,7 +1065,7 @@ impl WindowView {
     ///   path belongs to Google Drive (`GDriveManager::is_gdrive_path`) to trigger background sync.
     /// - Phase 3 (UI thread): calls [`Workspace::complete_editor_save`] matched by `editor_id` so
     ///   tab switching/reordering/closing during disk I/O cannot affect another buffer, and
-    ///   refreshes native menus (invalidating [`GitMenuCache`] if `.gitignore` was saved).
+    ///   refreshes native menus asynchronously.
     fn spawn_async_save(&mut self, target_path: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some((editor_id, payload)) = self.workspace.update(cx, |w, _| {
             w.prepare_active_editor_save_payload(target_path)
@@ -1119,9 +1112,6 @@ impl WindowView {
                                 );
                                 cx.notify();
                             });
-                            if target_path.file_name().and_then(|n| n.to_str()) == Some(".gitignore") {
-                                view.git_menu_cache.invalidate();
-                            }
                             view.update_native_menus(cx);
                         });
                     }
@@ -1973,7 +1963,7 @@ impl WindowView {
     }
 
     fn handle_refresh_file_tree(&mut self, _: &RefreshFileTree, _window: &mut Window, cx: &mut Context<Self>) {
-        self.git_menu_cache.invalidate();
+        self.vcs_status_cache.invalidate();
         self.workspace.update(cx, |w, cx| {
             w.file_tree.refresh();
             w.update_outline();
@@ -1983,77 +1973,69 @@ impl WindowView {
         cx.notify();
     }
 
-    /// Schedules a background refresh of [`Self::git_menu_cache`] whenever the workspace root
-    /// or active file path has changed (or the cache was invalidated).
-    ///
-    /// Runs on all desktop platforms (macOS native menu bar and Windows/Linux in-window menu bar)
-    /// so neither `update_native_menus` nor `render_git_menu` ever spawns synchronous `git`
-    /// subprocesses on the UI main thread.
-    fn schedule_git_menu_refresh(&mut self, cx: &mut Context<Self>) {
-        let (root_path, active_file_path) = {
+    /// Schedules a background refresh of [`Self::vcs_status_cache`] via the active `vcs_provider`
+    /// Lua plugin whenever the workspace root or loaded plugins changed (or cache was invalidated).
+    fn schedule_vcs_refresh(&mut self, cx: &mut Context<Self>) {
+        let (root_path, plugins_version, vcs_source) = {
             let ws = self.workspace.read(cx);
             (
                 ws.file_tree.root_path.clone(),
-                ws.active_editor().and_then(|e| e.path.clone()),
+                ws.plugins_version,
+                ws.plugin_manager.vcs_plugin_source(),
             )
         };
-        let cache_key = (root_path.clone(), active_file_path.clone());
-        if !self.git_menu_cache.needs_refresh(&cache_key) {
+        let Some(vcs) = vcs_source else {
+            let needs_clear = {
+                let ws = self.workspace.read(cx);
+                ws.vcs_is_repo || !ws.vcs_branch.is_empty() || !ws.vcs_commits.is_empty()
+            };
+            if needs_clear {
+                self.workspace.update(cx, |w, cx| {
+                    w.set_vcs_status(zee_core::vcs::VcsStatus::default());
+                    cx.notify();
+                });
+            }
+            return;
+        };
+
+        let cache_key = (root_path.clone(), plugins_version);
+        if !self.vcs_status_cache.needs_refresh(&cache_key) {
             return;
         }
 
-        let generation = self.git_menu_cache.begin_refresh(cache_key.clone());
+        let generation = self.vcs_status_cache.begin_refresh(cache_key.clone());
         let bg_executor = cx.background_executor().clone();
         let bg_root = root_path;
-        let bg_file = active_file_path;
 
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let (is_repo, is_ignored, branch, commits) = bg_executor
+                let status = bg_executor
                     .spawn(async move {
-                        let is_repo = zee_core::git::is_git_repo(&bg_root);
-                        let is_ignored = bg_file
-                            .as_deref()
-                            .map(|p| zee_core::git::is_path_ignored_in_repo(&bg_root, p, is_repo))
-                            .unwrap_or(false);
-                        let (branch, commits) = if is_repo {
-                            let b = zee_core::git::get_current_branch(&bg_root);
-                            let c = zee_core::git::git_log_items(&bg_root, 50).unwrap_or_default();
-                            (b, c)
-                        } else {
-                            (String::new(), Vec::new())
-                        };
-                        (is_repo, is_ignored, branch, commits)
+                        vcs.vcs_status(&bg_root, 50).unwrap_or_default()
                     })
                     .await;
 
                 let _ = this.update(&mut cx, |view, cx| {
-                    let menu_changed = view.git_menu_cache.apply_result(cache_key.clone(), generation, is_repo, is_ignored);
+                    let cache_changed = view.vcs_status_cache.apply_result(cache_key.clone(), generation, status.clone());
                     let current_root = view.workspace.read(cx).file_tree.root_path.clone();
                     let mut panel_changed = false;
                     if current_root == cache_key.0 {
-                        let normalized_branch = if is_repo {
-                            if branch.is_empty() { "main".to_string() } else { branch }
-                        } else {
-                            String::new()
-                        };
                         let needs_update = {
                             let w = view.workspace.read(cx);
-                            w.is_git_repo != is_repo
-                                || w.git_branch != normalized_branch
-                                || w.git_commits != commits
+                            w.vcs_is_repo != status.is_repo
+                                || w.vcs_branch != status.branch
+                                || w.vcs_commits != status.commits
                         };
                         if needs_update {
                             panel_changed = true;
                             view.workspace.update(cx, |w, cx| {
-                                w.set_git_panel_data(is_repo, normalized_branch, commits);
+                                w.set_vcs_status(status);
                                 cx.notify();
                             });
                         }
                     }
-                    if menu_changed || panel_changed {
-                        view.update_native_menus(cx);
+                    if cache_changed || panel_changed {
                         cx.notify();
                     }
                 });
@@ -2061,28 +2043,16 @@ impl WindowView {
         }).detach();
     }
 
-    /// Rebuilds the macOS native menu bar (and refreshes the cross-platform [`GitMenuCache`] in
-    /// the background) without ever performing synchronous Git subprocess calls on the UI thread.
-    ///
-    /// # Design Note
-    /// `WindowView::new` calls this method from `cx.observe(&workspace, ...)` whenever edits,
-    /// selections, tab switches, or saves occur. Previously it invoked `git::is_git_repo` and
-    /// `git::is_path_ignored` synchronously (spawning up to 3 `git` processes on the main thread
-    /// with no timeout), which could stall AppKit and trigger a macOS beachball cursor.
-    ///
-    /// Now it reads immediately from [`GitMenuCache::values_for`] to update menus on the current
-    /// frame, and delegates stale cache entries to [`Self::schedule_git_menu_refresh`] on
-    /// `cx.background_executor()`.
+    /// Rebuilds the macOS native menu bar (and schedules a background VCS refresh if stale)
+    /// without ever performing synchronous subprocess calls on the UI thread.
     #[allow(unused_variables)]
     pub(crate) fn update_native_menus(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
-            let (root_path, active_file_path, has_active_editor, has_active_file, can_undo, can_redo, has_selection, active_syntax) = {
+            let (has_active_editor, has_active_file, can_undo, can_redo, has_selection, active_syntax) = {
                 let ws = self.workspace.read(cx);
                 let active_editor = ws.active_editor();
                 (
-                    ws.file_tree.root_path.clone(),
-                    active_editor.and_then(|e| e.path.clone()),
                     active_editor.is_some(),
                     active_editor.and_then(|e| e.path.as_ref()).is_some(),
                     active_editor.map(|e| !e.undo_stack.is_empty()).unwrap_or(false),
@@ -2093,14 +2063,9 @@ impl WindowView {
                 )
             };
 
-            let cache_key = (root_path, active_file_path);
-            let (is_git_repo, active_file_ignored) = self.git_menu_cache.values_for(&cache_key);
-
             let ctx = crate::app::MenuContext {
-                is_git_repo,
                 has_active_editor,
                 has_active_file,
-                active_file_ignored,
                 can_undo,
                 can_redo,
                 has_selection,
@@ -2118,12 +2083,13 @@ impl WindowView {
             }
         }
 
-        self.schedule_git_menu_refresh(cx);
+        self.schedule_vcs_refresh(cx);
     }
 
     /// Hot-reloads plugins and outline for this window and optionally rebuilds the
     /// macOS native menu bar (with full live `MenuContext`) without restarting Zee.
     pub(crate) fn reload_plugins_and_menus(&mut self, refresh_native_menu: bool, cx: &mut Context<Self>) {
+        self.vcs_status_cache.invalidate();
         self.workspace.update(cx, |w, cx| {
             w.reload_plugins();
             w.update_outline();
@@ -2133,6 +2099,8 @@ impl WindowView {
         self.plugins_version = plugins_ver;
         if refresh_native_menu {
             self.update_native_menus(cx);
+        } else {
+            self.schedule_vcs_refresh(cx);
         }
         cx.notify();
     }
@@ -2669,286 +2637,152 @@ impl WindowView {
 
     fn handle_execute_plugin_command(&mut self, action: &ExecutePluginCommand, _window: &mut Window, cx: &mut Context<Self>) {
         let cmd = action.command.clone();
-        if cmd.starts_with("git_easy_") {
-            self.execute_git_easy_command(&cmd, None, cx);
-        } else {
-            self.workspace.update(cx, |w, cx| {
-                w.apply_plugin_transform(&cmd);
-                cx.notify();
-            });
-        }
+        self.workspace.update(cx, |w, cx| {
+            w.apply_plugin_transform(&cmd);
+            cx.notify();
+        });
     }
 
-    fn execute_git_easy_command(&mut self, command: &str, target_path: Option<PathBuf>, cx: &mut Context<Self>) {
-        let root_path = self.workspace.read(cx).file_tree.root_path.clone();
-        let target_file = target_path.or_else(|| {
-            self.workspace.read(cx).active_editor().and_then(|e| e.path.clone())
+    fn handle_open_vcs_history(&mut self, _: &OpenVcsHistory, _window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |w, cx| {
+            w.sidebar_visible = true;
+            if w.should_show_vcs_history_tab() {
+                w.sidebar_tab = crate::workspace::SidebarTab::History;
+            }
+            cx.notify();
         });
-        std::env::set_var("ZEE_WORKSPACE_ROOT", &root_path);
+        self.vcs_status_cache.invalidate();
+        self.schedule_vcs_refresh(cx);
+    }
 
-        match command {
-            "git_easy_snapshot" => {
-                let (has_custom_root, is_git_repo) = {
-                    let w = self.workspace.read(cx);
-                    (w.has_custom_root, w.is_git_repo)
-                };
-                // Safety guard: never accidentally `git init` the default home directory
-                // when no explicit project folder has been opened.
-                if !has_custom_root && !is_git_repo && !zee_core::git::is_git_repo(&root_path) {
-                    self.show_dialog(
-                        DialogType::Message {
-                            title: self.i18n.get("sidebar.git_init_btn").to_string(),
-                            message: self.i18n.get("sidebar.git_open_folder_first").to_string(),
-                        },
-                        None,
-                        cx,
-                    );
-                    return;
-                }
-                match zee_core::git::git_snapshot(&root_path, None) {
-                    Ok(msg) => {
-                        self.git_menu_cache.invalidate();
-                        self.workspace.update(cx, |w, cx| {
-                            w.set_is_git_repo(true);
-                            w.file_tree.refresh();
-                            cx.notify();
-                        });
-                        self.schedule_git_menu_refresh(cx);
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("dialog.git.snapshot_success").to_string(),
-                            message: msg,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Snapshot Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_new_draft" => {
-                match zee_core::git::git_new_draft(&root_path, None) {
-                    Ok(msg) => {
-                        self.git_menu_cache.invalidate();
-                        self.workspace.update(cx, |w, cx| {
-                            w.file_tree.refresh();
-                            cx.notify();
-                        });
-                        self.update_native_menus(cx);
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("menu.git.new_draft").to_string(),
-                            message: msg,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Draft Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_merge_draft" => {
-                match zee_core::git::git_merge_draft(&root_path) {
-                    Ok(msg) => {
-                        self.git_menu_cache.invalidate();
-                        self.workspace.update(cx, |w, cx| {
-                            w.file_tree.refresh();
-                            if let Some(editor) = w.active_editor_mut() {
-                                if let Some(path) = &editor.path {
-                                    if let Ok(new_buf) = Editor::from_file(path) {
-                                        *editor = new_buf;
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                        self.update_native_menus(cx);
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("menu.git.merge_draft").to_string(),
-                            message: msg,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Merge Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_switch_draft" => {
-                match zee_core::git::git_switch_draft(&root_path) {
-                    Ok(msg) => {
-                        self.git_menu_cache.invalidate();
-                        self.workspace.update(cx, |w, cx| {
-                            w.file_tree.refresh();
-                            if let Some(editor) = w.active_editor_mut() {
-                                if let Some(path) = &editor.path {
-                                    if let Ok(new_buf) = Editor::from_file(path) {
-                                        *editor = new_buf;
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                        self.update_native_menus(cx);
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("menu.git.switch_draft").to_string(),
-                            message: msg,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Switch Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_restore_latest" => {
-                match zee_core::git::git_restore_latest(&root_path, target_file.as_deref()) {
-                    Ok(msg) => {
-                        self.workspace.update(cx, |w, cx| {
-                            w.file_tree.refresh();
-                            if let Some(editor) = w.active_editor_mut() {
-                                if let Some(path) = &editor.path {
-                                    if let Ok(new_buf) = Editor::from_file(path) {
-                                        *editor = new_buf;
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("dialog.git.restore_success").to_string(),
-                            message: msg,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Restore Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_add_file" => {
-                match zee_core::git::git_add(&root_path, target_file.as_deref()) {
-                    Ok(()) => {
-                        let name = target_file
-                            .as_ref()
-                            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
-                            .unwrap_or_else(|| "All files".to_string());
-                        self.workspace.update(cx, |w, cx| {
-                            w.file_tree.refresh();
-                            cx.notify();
-                        });
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("menu.git.add_file").to_string(),
-                            message: format!("'{}' を Git の管理対象に追加しました。", name),
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Add Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            "git_easy_ignore_file" => {
-                if let Some(ref target) = target_file {
-                    match zee_core::git::add_to_gitignore(&root_path, target) {
-                        Ok(()) => {
-                            let name = target.file_name().unwrap_or_default().to_string_lossy().to_string();
-                            self.git_menu_cache.invalidate();
-                            self.workspace.update(cx, |w, cx| {
-                                w.file_tree.refresh();
-                                cx.notify();
-                            });
-                            self.update_native_menus(cx);
-                            self.show_dialog(DialogType::Message {
-                                title: self.i18n.get("menu.git.ignore_file").to_string(),
-                                message: format!("'{}' を .gitignore に追加しました。", name),
-                            }, None, cx);
-                        }
-                        Err(err) => {
-                            self.show_dialog(DialogType::Message {
-                                title: "Git Ignore Error".to_string(),
-                                message: format!("{:#}", err),
-                            }, None, cx);
-                        }
-                    }
-                } else {
-                    self.show_dialog(DialogType::Message {
-                        title: self.i18n.get("menu.git.ignore_file").to_string(),
-                        message: "対象のファイルが選択されていません。".to_string(),
-                    }, None, cx);
-                }
-            }
-            "git_easy_unignore_file" => {
-                if let Some(ref target) = target_file {
-                    match zee_core::git::remove_from_gitignore(&root_path, target) {
-                        Ok(()) => {
-                            let name = target.file_name().unwrap_or_default().to_string_lossy().to_string();
-                            self.git_menu_cache.invalidate();
-                            self.workspace.update(cx, |w, cx| {
-                                w.file_tree.refresh();
-                                cx.notify();
-                            });
-                            self.update_native_menus(cx);
-                            self.show_dialog(DialogType::Message {
-                                title: self.i18n.get("menu.git.unignore_file").to_string(),
-                                message: format!("'{}' を .gitignore から除外しました。", name),
-                            }, None, cx);
-                        }
-                        Err(err) => {
-                            self.show_dialog(DialogType::Message {
-                                title: "Git Unignore Error".to_string(),
-                                message: format!("{:#}", err),
-                            }, None, cx);
-                        }
-                    }
-                } else {
-                    self.show_dialog(DialogType::Message {
-                        title: self.i18n.get("menu.git.unignore_file").to_string(),
-                        message: "対象のファイルが選択されていません。".to_string(),
-                    }, None, cx);
-                }
-            }
-            "git_easy_history" => {
-                self.workspace.update(cx, |w, cx| {
-                    w.sidebar_visible = true;
-                    w.sidebar_tab = crate::workspace::SidebarTab::History;
-                    cx.notify();
-                });
-                self.schedule_git_menu_refresh(cx);
-            }
-            "git_easy_status" => {
-                match zee_core::git::git_status(&root_path) {
-                    Ok(st) => {
-                        self.show_dialog(DialogType::Message {
-                            title: self.i18n.get("dialog.git.status_title").to_string(),
-                            message: st,
-                        }, None, cx);
-                    }
-                    Err(err) => {
-                        self.show_dialog(DialogType::Message {
-                            title: "Git Status Error".to_string(),
-                            message: format!("{:#}", err),
-                        }, None, cx);
-                    }
-                }
-            }
-            _ => {
-                self.workspace.update(cx, |w, cx| {
-                    w.apply_plugin_transform(command);
-                    cx.notify();
-                });
-            }
+    fn execute_vcs_action(
+        &mut self,
+        action_id: String,
+        target_path: PathBuf,
+        is_root: bool,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (root_path, has_custom_root, is_repo, vcs_source, lang) = {
+            let w = self.workspace.read(cx);
+            (
+                w.file_tree.root_path.clone(),
+                w.has_custom_root,
+                w.vcs_is_repo,
+                w.plugin_manager.vcs_plugin_source(),
+                I18n::resolve_lang(&w.config.language),
+            )
+        };
+        let Some(vcs) = vcs_source else {
+            return;
+        };
+
+        // Host-side safety guard: never allow initializing version control on a subfolder,
+        // inside an existing repository, or on the default home directory.
+        if action_id == "init_snapshot" && (!is_root || !has_custom_root || is_repo) {
+            self.show_dialog(
+                DialogType::Message {
+                    title: self.i18n.get("sidebar.vcs_init_btn").to_string(),
+                    message: self.i18n.get("sidebar.vcs_open_folder_first").to_string(),
+                },
+                None,
+                cx,
+            );
+            return;
         }
+
+        let action_ctx = zee_core::vcs::VcsActionContext {
+            root: root_path.to_string_lossy().into_owned(),
+            target_path: target_path.to_string_lossy().into_owned(),
+            is_root,
+            is_dir,
+            has_custom_root,
+            is_repo,
+            lang,
+        };
+        let action_id_for_ui = action_id.clone();
+        let target_path_for_reload = target_path;
+        let bg_executor = cx.background_executor().clone();
+
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let run_res = bg_executor
+                    .spawn(async move {
+                        vcs.vcs_run(&action_id, &action_ctx)
+                    })
+                    .await;
+
+                let _ = this_weak.update(&mut cx, |view, cx| {
+                    match run_res {
+                        Ok(res) => {
+                            if res.refresh_tree || res.reload_buffers || res.open_history {
+                                if res.refresh_tree || res.open_history {
+                                    view.vcs_status_cache.invalidate();
+                                }
+                                view.workspace.update(cx, |w, cx| {
+                                    if res.refresh_tree {
+                                        w.file_tree.refresh();
+                                    }
+                                    if res.reload_buffers {
+                                        let active_idx = w.active_editor_index;
+                                        for (idx, editor) in w.editors.iter_mut().enumerate() {
+                                            if let Some(path) = editor.path.clone() {
+                                                let should_reload = !editor.is_modified()
+                                                    || idx == active_idx
+                                                    || path == target_path_for_reload;
+                                                if should_reload {
+                                                    if let Ok(new_buf) = Editor::from_file(&path) {
+                                                        *editor = new_buf;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        w.update_outline();
+                                    }
+                                    if res.open_history {
+                                        w.sidebar_visible = true;
+                                        if w.should_show_vcs_history_tab() {
+                                            w.sidebar_tab = crate::workspace::SidebarTab::History;
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                                if res.refresh_tree || res.open_history {
+                                    view.schedule_vcs_refresh(cx);
+                                }
+                            }
+                            if !res.message.is_empty() {
+                                let title = if res.title.is_empty() {
+                                    action_id_for_ui
+                                } else {
+                                    res.title
+                                };
+                                view.show_dialog(
+                                    DialogType::Message {
+                                        title,
+                                        message: res.message,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            view.show_dialog(
+                                DialogType::Message {
+                                    title: "VCS Error".to_string(),
+                                    message: format!("{:#}", err),
+                                },
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn handle_reopen_with_encoding(&mut self, action: &ReopenWithEncoding, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3125,6 +2959,7 @@ impl Render for WindowView {
             .on_action(cx.listener(Self::handle_import_config))
             .on_action(cx.listener(Self::handle_manage_plugins))
             .on_action(cx.listener(Self::handle_open_plugins_folder))
+            .on_action(cx.listener(Self::handle_open_vcs_history))
             .on_action(cx.listener(Self::handle_execute_plugin_command))
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
@@ -4441,15 +4276,15 @@ impl WindowView {
             menu = menu.child(self.render_menu_item(self.i18n.get("menu.plugins.no_plugins").to_string(), None, false, true, NoOp {}, fg, hover_bg, muted_fg, cx));
         } else {
             // Group each plugin's commands under a nested submenu matching macOS native menus;
-            // clicking Git Easy opens the sidebar Git panel directly.
+            // clicking a VCS provider plugin opens the sidebar History tab directly.
             for (idx, manifest) in plugins.into_iter().enumerate() {
-                if manifest.is_git_easy() {
+                if manifest.is_vcs_provider() {
                     menu = menu.child(self.render_menu_item(
                         format!("✓ {}", manifest.name),
                         None,
                         false,
                         false,
-                        ExecutePluginCommand { command: "git_easy_history".to_string() },
+                        OpenVcsHistory {},
                         fg,
                         hover_bg,
                         muted_fg,

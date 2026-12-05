@@ -2106,7 +2106,7 @@ new = "Nova"
         assert!(!st0.is_repo);
         assert!(st0.commits.is_empty());
 
-        // 2. Context menu safety rules before init
+        // 2. Context menu & execution safety rules before init
         let root_uninit_custom = VcsActionContext {
             root: root_str.clone(),
             target_path: root_str.clone(),
@@ -2128,6 +2128,9 @@ new = "Nova"
             vcs.vcs_actions(&root_uninit_home).unwrap().is_empty(),
             "Default home directory must never be offered init_snapshot"
         );
+        let refused_home = vcs.vcs_run("init_snapshot", &root_uninit_home).unwrap();
+        assert!(!refused_home.refresh_tree);
+        assert!(!temp_dir.join(".git").exists(), "init_snapshot must NOT create .git when has_custom_root is false");
 
         let sub_uninit = VcsActionContext {
             target_path: sub_str.clone(),
@@ -2138,6 +2141,9 @@ new = "Nova"
             vcs.vcs_actions(&sub_uninit).unwrap().is_empty(),
             "Subfolder must never be offered init_snapshot"
         );
+        let refused_sub = vcs.vcs_run("init_snapshot", &sub_uninit).unwrap();
+        assert!(!refused_sub.refresh_tree);
+        assert!(!temp_dir.join("sub").join(".git").exists(), "init_snapshot must NOT create nested .git in subfolder");
 
         // 3. Running init_snapshot on uninitialized custom root succeeds & creates .gitignore + initial commit
         let init_res = vcs.vcs_run("init_snapshot", &root_uninit_custom).unwrap();
@@ -2150,6 +2156,14 @@ new = "Nova"
         assert_eq!(st1.branch, "main");
         assert_eq!(st1.commits.len(), 1);
 
+        // 3b. Re-running init_snapshot inside an already-initialized repo must be refused
+        let root_repo = VcsActionContext {
+            is_repo: true,
+            ..root_uninit_custom.clone()
+        };
+        let refused_nested = vcs.vcs_run("init_snapshot", &root_repo).unwrap();
+        assert!(!refused_nested.refresh_tree);
+
         // 4. Commit details work for real hash and reject malicious non-hex input
         let details = vcs.vcs_commit_details(&temp_dir, &st1.commits[0].hash).unwrap();
         assert!(details.contains("Initial snapshot:"));
@@ -2157,15 +2171,15 @@ new = "Nova"
         assert!(bad_details.contains("Invalid commit hash"));
 
         // 5. After init: root menu has repo actions & NO init_snapshot; file menu toggles ignore/unignore
-        let root_repo = VcsActionContext {
-            is_repo: true,
-            ..root_uninit_custom.clone()
-        };
         let a_repo_root = vcs.vcs_actions(&root_repo).unwrap();
         assert!(!a_repo_root.iter().any(|a| a.id == "init_snapshot"));
         assert!(a_repo_root.iter().any(|a| a.id == "snapshot"));
         assert!(a_repo_root.iter().any(|a| a.id == "new_draft"));
+        assert!(a_repo_root.iter().any(|a| a.id == "switch_draft"));
+        assert!(a_repo_root.iter().any(|a| a.id == "merge_draft"));
+        assert!(a_repo_root.iter().any(|a| a.id == "restore_latest"));
         assert!(a_repo_root.iter().any(|a| a.id == "status"));
+        assert!(a_repo_root.iter().any(|a| a.id == "history"));
 
         let file_repo = VcsActionContext {
             root: root_str.clone(),
@@ -2178,6 +2192,7 @@ new = "Nova"
         };
         let a_file_before = vcs.vcs_actions(&file_repo).unwrap();
         assert!(!a_file_before.iter().any(|a| a.id == "init_snapshot"));
+        assert!(a_file_before.iter().any(|a| a.id == "add_file"));
         assert!(a_file_before.iter().any(|a| a.id == "ignore_file"));
 
         let ign_res = vcs.vcs_run("ignore_file", &file_repo).unwrap();
@@ -2190,11 +2205,40 @@ new = "Nova"
         let a_file_after = vcs.vcs_actions(&file_repo).unwrap();
         assert!(a_file_after.iter().any(|a| a.id == "ignore_file"));
 
-        // 6. Draft workflow: new_draft -> merge_draft
+        // 5b. add_file, snapshot, status, history, and restore_latest
+        let add_res = vcs.vcs_run("add_file", &file_repo).unwrap();
+        assert!(add_res.refresh_tree);
+        fs::write(&note_path, "# Hello v2\n").unwrap();
+        let snap_res = vcs.vcs_run("snapshot", &root_repo).unwrap();
+        assert!(snap_res.refresh_tree);
+        let st_after_snap = vcs.vcs_status(&temp_dir, 20).unwrap();
+        assert_eq!(st_after_snap.commits.len(), 2);
+
+        // Dirty edit -> restore_latest reverts file on disk
+        fs::write(&note_path, "# Unsaved mistake\n").unwrap();
+        let restore_res = vcs.vcs_run("restore_latest", &file_repo).unwrap();
+        assert!(restore_res.reload_buffers);
+        assert_eq!(fs::read_to_string(&note_path).unwrap(), "# Hello v2\n");
+
+        let status_res = vcs.vcs_run("status", &root_repo).unwrap();
+        assert!(status_res.message.contains("main"));
+        let hist_res = vcs.vcs_run("history", &root_repo).unwrap();
+        assert!(hist_res.open_history);
+
+        // 6. Draft workflow: new_draft -> switch_draft (to main) -> switch_draft (back to draft) -> merge_draft
         let draft_res = vcs.vcs_run("new_draft", &root_repo).unwrap();
         assert!(draft_res.refresh_tree);
         let st_draft = vcs.vcs_status(&temp_dir, 20).unwrap();
         assert!(st_draft.branch.starts_with("draft/"));
+        let draft_branch_name = st_draft.branch.clone();
+
+        let sw_main = vcs.vcs_run("switch_draft", &root_repo).unwrap();
+        assert!(sw_main.reload_buffers);
+        assert_eq!(vcs.vcs_status(&temp_dir, 20).unwrap().branch, "main");
+
+        let sw_back = vcs.vcs_run("switch_draft", &root_repo).unwrap();
+        assert!(sw_back.reload_buffers);
+        assert_eq!(vcs.vcs_status(&temp_dir, 20).unwrap().branch, draft_branch_name);
 
         fs::write(&note_path, "# Hello Draft\n").unwrap();
         let merge_res = vcs.vcs_run("merge_draft", &root_repo).unwrap();
@@ -2202,7 +2246,120 @@ new = "Nova"
         assert!(merge_res.reload_buffers);
         let st_merged = vcs.vcs_status(&temp_dir, 20).unwrap();
         assert_eq!(st_merged.branch, "main");
-        assert!(st_merged.commits.len() >= 2);
+        assert!(st_merged.commits.len() >= 3);
+        assert_eq!(fs::read_to_string(&note_path).unwrap(), "# Hello Draft\n");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_vcs_host_helpers_thread_safety_and_core_git_removal_guard() {
+        // 1. Structural guard: zee-core must never reintroduce a hardcoded `git.rs` module
+        let core_src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(
+            !core_src_dir.join("git.rs").exists(),
+            "crates/zee-core/src/git.rs must remain deleted; VCS logic belongs in Lua vcs_provider plugins"
+        );
+        let lib_src = fs::read_to_string(core_src_dir.join("lib.rs")).unwrap();
+        assert!(
+            !lib_src.contains("mod git;") && lib_src.contains("pub mod vcs;"),
+            "zee-core lib.rs must expose generic `pub mod vcs;` and never `mod git;`"
+        );
+
+        // 2. RegistryPlugin JSON deserialization supports `vcs_provider: true` and defaults to false
+        let json = r#"{
+            "version": 1,
+            "plugins": [
+                {
+                    "id": "any-vcs",
+                    "name": "Any VCS",
+                    "version": "1.0.0",
+                    "type": "lua",
+                    "capabilities": { "outline_provider": false, "vcs_provider": true, "commands": [] }
+                },
+                {
+                    "id": "legacy-plugin",
+                    "name": "Legacy",
+                    "version": "1.0.0",
+                    "type": "lua",
+                    "capabilities": { "outline_provider": false, "commands": ["fmt"] }
+                }
+            ]
+        }"#;
+        let index: PluginRegistryIndex = serde_json::from_str(json).unwrap();
+        assert!(index.plugins[0].is_vcs_provider());
+        assert!(!index.plugins[1].is_vcs_provider());
+
+        // 3. Loading a `vcs_provider = true` plugin from disk (`plugin.toml` + `init.lua`) and
+        //    exercising all `zee.*` host helpers from a worker thread (`Send + Sync` proof).
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_vcs_host_helpers_{}",
+            std::process::id()
+        ));
+        let plugin_dir = temp_dir.join("plugin");
+        let work_dir = temp_dir.join("work");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(work_dir.join("nested")).unwrap();
+
+        fs::write(
+            plugin_dir.join("plugin.toml"),
+            r#"
+id = "helper-vcs"
+name = "Helper VCS"
+version = "1.0.0"
+type = "lua"
+entry = "init.lua"
+[capabilities]
+vcs_provider = true
+commands = []
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            plugin_dir.join("init.lua"),
+            r#"
+local M = {}
+function M.vcs_status(root, max_commits)
+    local missing = zee.read_file(zee.join_path(root, "does-not-exist.txt"))
+    local bad_exec = zee.exec("__zee_nonexistent_binary_12345__", { "arg" }, root)
+    local ts = zee.now_formatted()
+    local nested_file = zee.join_path(zee.join_path(root, "nested"), "hello.txt")
+    zee.write_file(nested_file, "hello")
+    local content = zee.read_file(nested_file)
+    local rel = zee.rel_path(root, nested_file):gsub("\\", "/")
+    local base = zee.basename(nested_file)
+    local ok_all = (missing == nil)
+        and (not bad_exec.ok)
+        and (ts:match("^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d$") ~= nil)
+        and (content == "hello")
+        and (rel == "nested/hello.txt")
+        and (base == "hello.txt")
+        and zee.path_exists(nested_file)
+    return {
+        is_repo = ok_all,
+        branch = ok_all and "verified" or "failed",
+        commits = {},
+    }
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        let mut pm = PluginManager::empty();
+        pm.load_plugin_dir(&plugin_dir).unwrap();
+        assert!(pm.has_vcs_provider());
+        let vcs = pm.vcs_plugin_source().unwrap();
+
+        let work_dir_bg = work_dir.clone();
+        let status = std::thread::spawn(move || vcs.vcs_status(&work_dir_bg, 5))
+            .join()
+            .expect("worker thread must not panic")
+            .expect("vcs_status must succeed");
+        assert!(status.is_repo, "All zee.* host helpers must succeed inside worker thread");
+        assert_eq!(status.branch, "verified");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

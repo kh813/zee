@@ -5218,6 +5218,41 @@ mod tests {
             "Sidebar tabs must be ordered Files -> History -> Outline"
         );
 
+        // 6. Host-side belt-and-suspenders safety guards:
+        //    - SidebarView::open_context_menu queries vcs_actions on bg_executor & filters `init_snapshot`
+        //    - WindowView::execute_vcs_action enforces `!is_root || !has_custom_root || is_repo`
+        assert!(
+            sidebar_src.contains("bg_executor")
+                && sidebar_src.contains("allow_init || item.id != \"init_snapshot\""),
+            "SidebarView must query VCS actions asynchronously and strip init_snapshot when !allow_init"
+        );
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        assert!(
+            window_view_src.contains("action_id == \"init_snapshot\" && (!is_root || !has_custom_root || is_repo)"),
+            "WindowView::execute_vcs_action must guard init_snapshot against subfolder/home/nested repo execution"
+        );
+
+        // 7. Switching root via set_root_path resets cached VCS state and marks has_custom_root = true
+        let mut ws = Workspace::new(Config::default());
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: vec![zee_core::vcs::VcsCommitItem {
+                hash: "1234567".to_string(),
+                author: "A".to_string(),
+                time_ago: "now".to_string(),
+                message: "msg".to_string(),
+            }],
+        });
+        ws.sidebar_tab = SidebarTab::History;
+        let new_root = std::env::temp_dir();
+        ws.set_root_path(new_root.clone());
+        assert!(ws.has_custom_root);
+        assert_eq!(ws.sidebar_tab, SidebarTab::Files);
+        assert!(!ws.vcs_is_repo);
+        assert!(ws.vcs_branch.is_empty());
+        assert!(ws.vcs_commits.is_empty());
+
         let i18n_en = zee_core::I18n::load("en");
         let i18n_ja = zee_core::I18n::load("ja");
         assert_eq!(i18n_en.get("sidebar.history_tab"), "History");

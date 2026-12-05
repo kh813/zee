@@ -493,19 +493,15 @@ impl Workspace {
         self.is_git_repo = false;
     }
 
-    /// Returns `true` only when `git-easy` is installed AND the current root folder is a Git
-    /// repository, so the sidebar History tab stays hidden when Git history cannot be used.
-    pub fn should_show_history_tab(&self) -> bool {
-        self.plugin_manager.has_git_easy() && self.is_git_repo
+    /// Returns `true` whenever `git-easy` is installed so the sidebar `Git` tab is available
+    /// both for uninitialized folders (offering `git init`) and for initialized Git repositories.
+    pub fn should_show_git_tab(&self) -> bool {
+        self.plugin_manager.has_git_easy()
     }
 
-    /// Updates the cached `is_git_repo` flag from the background Git probe and falls back from
-    /// `SidebarTab::History` to `SidebarTab::Files` if History is no longer available.
+    /// Updates the cached `is_git_repo` flag from the background Git probe.
     pub fn set_is_git_repo(&mut self, is_git_repo: bool) {
         self.is_git_repo = is_git_repo;
-        if !self.should_show_history_tab() && self.sidebar_tab == SidebarTab::History {
-            self.sidebar_tab = SidebarTab::Files;
-        }
     }
 
     pub fn reload_config(&mut self) {
@@ -519,7 +515,7 @@ impl Workspace {
     pub fn reload_plugins(&mut self) {
         self.plugin_manager = zee_core::plugin::PluginManager::new();
         self.plugins_version = self.plugins_version.wrapping_add(1);
-        if !self.should_show_history_tab() && self.sidebar_tab == SidebarTab::History {
+        if !self.should_show_git_tab() && self.sidebar_tab == SidebarTab::History {
             self.sidebar_tab = SidebarTab::Files;
         }
     }
@@ -1166,7 +1162,7 @@ impl Workspace {
         self.sidebar_visible = session.sidebar_visible;
         self.sidebar_tab = match session.sidebar_tab.as_str() {
             "outline" => SidebarTab::Outline,
-            "history" => SidebarTab::History,
+            "history" | "git" => SidebarTab::History,
             _ => SidebarTab::Files,
         };
         if !session.expanded_folders.is_empty() {
@@ -1626,7 +1622,7 @@ mod tests {
         w.sidebar_visible = session.sidebar_visible;
         w.sidebar_tab = match session.sidebar_tab.as_str() {
             "outline" => SidebarTab::Outline,
-            "history" => SidebarTab::History,
+            "history" | "git" => SidebarTab::History,
             _ => SidebarTab::Files,
         };
         if !session.expanded_folders.is_empty() {
@@ -2750,32 +2746,12 @@ mod tests {
     }
 
     #[test]
-    fn test_disabled_menu_items_when_not_git_or_no_editor() {
-        let i18n = zee_core::i18n::I18n::load("ja");
-        #[cfg(target_os = "macos")]
-        let config = Config::default();
-
-        // 1. Git items disabled when is_git == false
-        let git_items_non_repo = crate::app::build_git_menu_items(&i18n, false, false, false);
-        for item in &git_items_non_repo {
-            if let gpui::MenuItem::Action { disabled, .. } = item {
-                assert!(*disabled, "All git action items must be disabled when not inside a git repo");
-            }
-        }
-
-        // 2. Git items enabled when is_git == true (except file items when no active file)
-        let git_items_repo = crate::app::build_git_menu_items(&i18n, false, true, false);
-        let snapshot_item = git_items_repo.iter().find(|it| match it {
-            gpui::MenuItem::Action { name, .. } => name.contains("スナップショット"),
-            _ => false,
-        }).expect("Snapshot item exists");
-        if let gpui::MenuItem::Action { disabled, .. } = snapshot_item {
-            assert!(!*disabled, "Snapshot must be enabled inside a git repo");
-        }
-
-        // 3. Native menus disabled state with MenuContext (macOS only)
+    fn test_disabled_menu_items_when_no_editor_and_no_top_level_git_menu() {
         #[cfg(target_os = "macos")]
         {
+            let i18n = zee_core::i18n::I18n::load("ja");
+            let config = Config::default();
+
             let ctx = crate::app::MenuContext {
                 is_git_repo: false,
                 has_active_editor: false,
@@ -2787,6 +2763,10 @@ mod tests {
                 active_syntax: None,
             };
             let menus = crate::app::build_native_menus(&i18n, &config, None, Some(&ctx));
+            assert!(
+                !menus.iter().any(|m| m.name.as_ref() == "Git"),
+                "Top-level Git menu must not exist now that Git operations live in the sidebar Git panel"
+            );
             let edit_menu = menus.iter().find(|m| m.name.as_ref() == "編集").expect("Edit menu exists");
             let undo_item = edit_menu.items.iter().find(|it| match it {
                 gpui::MenuItem::Action { name, .. } => name.contains("元に戻す") || name.contains("Undo"),
@@ -3991,23 +3971,6 @@ mod tests {
             update_menus_section.contains("git_menu_cache.values_for"),
             "update_native_menus must read cached values from git_menu_cache"
         );
-
-        let render_git_start = src
-            .find("fn render_git_menu(")
-            .expect("render_git_menu must exist");
-        let render_plugins_start = src
-            .find("fn render_plugins_menu(")
-            .expect("render_plugins_menu must exist");
-        let render_git_section = &src[render_git_start..render_plugins_start];
-        assert!(
-            !render_git_section.contains("zee_core::git::is_git_repo")
-                && !render_git_section.contains("zee_core::git::is_path_ignored"),
-            "render_git_menu must read from GitMenuCache and never spawn git subprocesses inside render()"
-        );
-        assert!(
-            render_git_section.contains("git_menu_cache.values_for"),
-            "render_git_menu must use git_menu_cache.values_for"
-        );
     }
 
     #[test]
@@ -4266,10 +4229,10 @@ mod tests {
         let view_menu_start = window_view_src
             .find("fn render_view_menu(")
             .expect("render_view_menu must exist");
-        let git_menu_start = window_view_src
-            .find("fn render_git_menu(")
-            .expect("render_git_menu must exist");
-        let view_menu_section = &window_view_src[view_menu_start..git_menu_start];
+        let plugin_sub_start = window_view_src
+            .find("fn render_plugin_commands_submenu(")
+            .expect("render_plugin_commands_submenu must exist");
+        let view_menu_section = &window_view_src[view_menu_start..plugin_sub_start];
         assert!(
             view_menu_section.contains("render_submenu_trigger(SubmenuId::Syntax"),
             "Windows/Linux render_view_menu must expose the SubmenuId::Syntax trigger"
@@ -4763,8 +4726,13 @@ mod tests {
             "Windows/Linux render_plugins_menu must use SubmenuId::Plugin(idx) submenu triggers"
         );
         assert!(
-            !plugins_menu_section.contains("ExecutePluginCommand"),
+            !plugins_menu_section.contains("for cmd in"),
             "Windows/Linux render_plugins_menu must not flatten plugin commands inline"
+        );
+        assert!(
+            plugins_menu_section.contains("manifest.is_git_easy()")
+                && plugins_menu_section.contains("\"git_easy_history\""),
+            "Windows/Linux render_plugins_menu must route Git Easy directly to the Git side panel"
         );
 
         // 2. Dropdown dispatcher must route SubmenuId::Plugin to render_plugin_commands_submenu
@@ -4828,10 +4796,10 @@ mod tests {
         let view_start = window_view_src
             .find("fn render_view_menu(")
             .expect("render_view_menu must exist");
-        let git_start = window_view_src
-            .find("fn render_git_menu(")
-            .expect("render_git_menu must exist");
-        let view_section = &window_view_src[view_start..git_start];
+        let plugin_sub_start = window_view_src
+            .find("fn render_plugin_commands_submenu(")
+            .expect("render_plugin_commands_submenu must exist");
+        let view_section = &window_view_src[view_start..plugin_sub_start];
 
         // View menu on Windows/Linux must include RefreshFileTree and all nested submenus matching macOS
         for expected in [
@@ -4996,18 +4964,16 @@ mod tests {
     }
 
     #[test]
-    fn test_sidebar_history_tab_requires_git_easy_and_git_repo() {
+    fn test_git_side_panel_replaces_top_level_git_menu_and_supports_init() {
         let mut ws = Workspace::new(Config::default());
-        // Simulate git-easy NOT installed
+        // Simulate git-easy NOT installed -> Git side panel tab hidden
         ws.plugin_manager.lua_plugins.retain(|p| p.manifest.id != "git-easy");
         ws.is_git_repo = false;
-        assert!(!ws.should_show_history_tab());
-
-        // Even inside a Git repo, History tab must stay hidden without git-easy
+        assert!(!ws.should_show_git_tab());
         ws.set_is_git_repo(true);
-        assert!(!ws.should_show_history_tab());
+        assert!(!ws.should_show_git_tab());
 
-        // Simulate git-easy installed
+        // Simulate git-easy installed -> Git side panel tab visible BOTH before and after git init
         let git_easy_manifest = zee_core::plugin::PluginManifest {
             id: "git-easy".to_string(),
             name: "Git Easy".to_string(),
@@ -5026,26 +4992,59 @@ mod tests {
                 .expect("load dummy git-easy plugin"),
         );
 
-        // With git-easy installed AND inside a Git repo -> History tab is visible
-        ws.set_is_git_repo(true);
-        assert!(ws.should_show_history_tab());
-        ws.sidebar_tab = SidebarTab::History;
-
-        // Leaving Git repo (non-initialized folder) hides History and falls back to Files
         ws.set_is_git_repo(false);
-        assert!(!ws.should_show_history_tab());
-        assert_eq!(ws.sidebar_tab, SidebarTab::Files);
+        assert!(
+            ws.should_show_git_tab(),
+            "Git side panel tab must be visible in uninitialized folders when git-easy is installed so user can run git init"
+        );
+        ws.sidebar_tab = SidebarTab::History;
+        ws.set_is_git_repo(true);
+        assert!(ws.should_show_git_tab());
+        assert_eq!(ws.sidebar_tab, SidebarTab::History);
 
-        // SidebarView must gate History tab rendering on should_show_history_tab()
+        // Top-level Git menu must be removed from both macOS and Windows/Linux menu bars,
+        // while Plugins -> Git Easy opens the Git side panel via git_easy_history.
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(
+            !app_src.contains("fn build_git_menu_items(") && !app_src.contains("i18n.get(\"menu.git\")"),
+            "Top-level Git menu must be removed from macOS native menus"
+        );
+        assert!(
+            app_src.contains("manifest.is_git_easy()") && app_src.contains("\"git_easy_history\""),
+            "macOS Plugins -> Git Easy must open the Git side panel"
+        );
+
+        let menu_bar_src = include_str!("widgets/menu_bar.rs").replace("\r\n", "\n");
+        assert!(
+            !menu_bar_src.contains("menu.git"),
+            "Windows/Linux MenuBarView must not render a top-level Git menu"
+        );
+
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        assert!(
+            !window_view_src.contains("fn render_git_menu("),
+            "Windows/Linux WindowView must not define render_git_menu"
+        );
+
+        // SidebarView must expose Git tab with git init and all git-easy actions
         let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
-        assert!(
-            sidebar_src.contains("workspace.should_show_history_tab()"),
-            "SidebarView must check workspace.should_show_history_tab() before showing History"
-        );
-        assert!(
-            sidebar_src.contains(".when(show_history,"),
-            "SidebarView must conditionally hide the History tab button when show_history is false"
-        );
+        assert!(sidebar_src.contains("workspace.should_show_git_tab()"));
+        assert!(sidebar_src.contains(".when(show_git,"));
+        for cmd in [
+            "git_easy_snapshot",
+            "git_easy_new_draft",
+            "git_easy_switch_draft",
+            "git_easy_merge_draft",
+            "git_easy_restore_latest",
+            "git_easy_status",
+            "git_easy_add_file",
+        ] {
+            assert!(
+                sidebar_src.contains(cmd),
+                "Git side panel in sidebar_view.rs must expose action: {}",
+                cmd
+            );
+        }
     }
 }
 

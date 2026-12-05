@@ -2599,10 +2599,13 @@ impl WindowView {
             "git_easy_snapshot" => {
                 match zee_core::git::git_snapshot(&root_path, None) {
                     Ok(msg) => {
+                        self.git_menu_cache.invalidate();
                         self.workspace.update(cx, |w, cx| {
+                            w.set_is_git_repo(true);
                             w.file_tree.refresh();
                             cx.notify();
                         });
+                        self.schedule_git_menu_refresh(cx);
                         self.show_dialog(DialogType::Message {
                             title: self.i18n.get("dialog.git.snapshot_success").to_string(),
                             message: msg,
@@ -2813,6 +2816,7 @@ impl WindowView {
                     w.sidebar_tab = crate::workspace::SidebarTab::History;
                     cx.notify();
                 });
+                self.schedule_git_menu_refresh(cx);
             }
             "git_easy_status" => {
                 match zee_core::git::git_status(&root_path) {
@@ -3508,21 +3512,18 @@ impl WindowView {
             let hover_bg = colors.hover_bg;
             let muted_fg = colors.muted_fg;
 
-            let has_git = self.workspace.read(cx).plugin_manager.has_git_easy();
             let left_pos = match idx {
                 0 => px(8.0),
                 1 => px(48.0),
                 2 => px(90.0),
-                5 => px(136.0), // Git
-                3 => if has_git { px(180.0) } else { px(136.0) }, // Plugins
-                _ => if has_git { px(240.0) } else { px(196.0) }, // Help
+                3 => px(136.0), // Plugins
+                _ => px(196.0), // Help
             };
 
             let menu_content = match idx {
                 0 => self.render_file_menu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 1 => self.render_edit_menu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 2 => self.render_view_menu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
-                5 => self.render_git_menu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 3 => self.render_plugins_menu(fg, hover_bg, muted_fg, border, cx).into_any_element(),
                 _ => self.render_help_menu(fg, hover_bg, muted_fg, cx).into_any_element(),
             };
@@ -4217,39 +4218,6 @@ impl WindowView {
             .child(self.render_menu_item(self.i18n.get("menu.app.preferences").to_string(), Some("Ctrl+,"), false, false, OpenSettings {}, fg, hover_bg, muted_fg, cx))
     }
 
-    fn render_git_menu(&self, fg: Rgba, hover_bg: Rgba, muted_fg: Rgba, border: Rgba, cx: &mut Context<Self>) -> impl IntoElement {
-        // Read from the background-populated GitMenuCache so rendering the Git dropdown
-        // on Windows/Linux never spawns synchronous `git` subprocesses inside `render()`.
-        let (cache_key, has_active_file) = {
-            let ws = self.workspace.read(cx);
-            let active_file = ws.active_editor().and_then(|e| e.path.clone());
-            let has_file = active_file.is_some();
-            ((ws.file_tree.root_path.clone(), active_file), has_file)
-        };
-        let (is_git_repo, is_ignored) = self.git_menu_cache.values_for(&cache_key);
-
-        let (ignore_label, ignore_cmd) = if is_ignored {
-            (self.i18n.get("menu.git.unignore_file").to_string(), "git_easy_unignore_file".to_string())
-        } else {
-            (self.i18n.get("menu.git.ignore_file").to_string(), "git_easy_ignore_file".to_string())
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .child(self.render_menu_item(self.i18n.get("menu.git.snapshot").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_snapshot".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.git.new_draft").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_new_draft".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.git.merge_draft").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_merge_draft".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.git.switch_draft").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_switch_draft".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.git.restore_latest").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_restore_latest".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_sep(border))
-            .child(self.render_menu_item(self.i18n.get("menu.git.add_file").to_string(), None, false, !is_git_repo || !has_active_file, ExecutePluginCommand { command: "git_easy_add_file".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(ignore_label, None, false, !is_git_repo || !has_active_file, ExecutePluginCommand { command: ignore_cmd }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_sep(border))
-            .child(self.render_menu_item(self.i18n.get("menu.git.history").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_history".to_string() }, fg, hover_bg, muted_fg, cx))
-            .child(self.render_menu_item(self.i18n.get("menu.git.status").to_string(), None, false, !is_git_repo, ExecutePluginCommand { command: "git_easy_status".to_string() }, fg, hover_bg, muted_fg, cx))
-    }
-
     fn render_plugin_commands_submenu(
         &self,
         plugin_idx: usize,
@@ -4293,10 +4261,22 @@ impl WindowView {
         if plugins.is_empty() {
             menu = menu.child(self.render_menu_item(self.i18n.get("menu.plugins.no_plugins").to_string(), None, false, true, NoOp {}, fg, hover_bg, muted_fg, cx));
         } else {
-            // Group each plugin's commands under a nested submenu matching macOS native menus,
-            // while plugins with their own top-level menu (e.g. git-easy) show only `✓ <name>`.
+            // Group each plugin's commands under a nested submenu matching macOS native menus;
+            // clicking Git Easy opens the sidebar Git panel directly.
             for (idx, manifest) in plugins.into_iter().enumerate() {
-                if manifest.gui_plugins_menu_commands().is_empty() {
+                if manifest.is_git_easy() {
+                    menu = menu.child(self.render_menu_item(
+                        format!("✓ {}", manifest.name),
+                        None,
+                        false,
+                        false,
+                        ExecutePluginCommand { command: "git_easy_history".to_string() },
+                        fg,
+                        hover_bg,
+                        muted_fg,
+                        cx,
+                    ));
+                } else if manifest.gui_plugins_menu_commands().is_empty() {
                     menu = menu.child(self.render_menu_item(format!("✓ {}", manifest.name), None, false, false, NoOp {}, fg, hover_bg, muted_fg, cx));
                 } else {
                     let y_offset = 4.0 + (idx as f32) * 26.0;

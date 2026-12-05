@@ -80,7 +80,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, show_history, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
+        let (active_tab, show_git, is_git_repo, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
             let workspace = self.workspace.read(cx);
             let theme = &workspace.theme;
 
@@ -92,8 +92,9 @@ impl Render for SidebarView {
             let hover_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.5);
             let sel_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.85);
 
-            let show_history = workspace.should_show_history_tab();
-            let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_history {
+            let show_git = workspace.should_show_git_tab();
+            let is_git_repo = workspace.is_git_repo;
+            let active_tab = if workspace.sidebar_tab == SidebarTab::History && !show_git {
                 SidebarTab::Files
             } else {
                 workspace.sidebar_tab
@@ -127,7 +128,7 @@ impl Render for SidebarView {
 
             let root_path = workspace.file_tree.root_path.clone();
 
-            (active_tab, show_history, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
+            (active_tab, show_git, is_git_repo, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
         };
 
         // Render header tabs
@@ -190,7 +191,7 @@ impl Render for SidebarView {
                             }))
                             .child("Outline")
                     )
-                    .when(show_history, |el| {
+                    .when(show_git, |el| {
                         el.child(
                             div()
                                 .px_2()
@@ -208,7 +209,7 @@ impl Render for SidebarView {
                                         cx.notify();
                                     });
                                 }))
-                                .child("History")
+                                .child(self.i18n.get("sidebar.git_tab").to_string())
                         )
                     })
             )
@@ -267,7 +268,7 @@ impl Render for SidebarView {
         let content = match active_tab {
             SidebarTab::Files => self.render_files(file_items, active_path.as_ref(), text_color, active_fg, muted_fg, hover_bg, sel_bg, cx).into_any_element(),
             SidebarTab::Outline => self.render_outline(&outline_nodes, text_color, active_fg, muted_fg, hover_bg, cx).into_any_element(),
-            SidebarTab::History => self.render_history(&root_path, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
+            SidebarTab::History => self.render_git_panel(&root_path, is_git_repo, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
         };
 
         let mut container = div()
@@ -707,9 +708,11 @@ impl SidebarView {
             .into_any_element()
     }
 
-    fn render_history(
+    fn render_git_panel(
         &self,
         root_path: &std::path::Path,
+        is_git_repo: bool,
+        active_file: Option<&std::path::PathBuf>,
         text_color: Rgba,
         active_fg: Rgba,
         muted_fg: Rgba,
@@ -717,13 +720,11 @@ impl SidebarView {
         hover_bg: Rgba,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_git_repo = zee_core::git::is_git_repo(root_path);
-
         if !is_git_repo {
             let p_init = root_path.to_path_buf();
             return div()
                 .w_full()
-                .px_4()
+                .px_3()
                 .py_6()
                 .flex()
                 .flex_col()
@@ -732,28 +733,41 @@ impl SidebarView {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(muted_fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_color)
                         .child(self.i18n.get("sidebar.history_not_repo").to_string())
                 )
                 .child(
                     div()
+                        .text_size(px(11.0))
+                        .text_color(muted_fg)
+                        .text_center()
+                        .child(self.i18n.get("sidebar.git_init_hint").to_string())
+                )
+                .child(
+                    div()
+                        .w_full()
                         .px_3()
-                        .py_1p5()
-                        .rounded_sm()
-                        .bg(with_alpha(active_fg, 0.15))
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(with_alpha(active_fg, 0.16))
                         .border_1()
-                        .border_color(with_alpha(active_fg, 0.35))
+                        .border_color(with_alpha(active_fg, 0.4))
                         .cursor_pointer()
                         .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(active_fg)
-                        .hover(move |s| s.bg(with_alpha(active_fg, 0.25)))
+                        .hover(move |s| s.bg(with_alpha(active_fg, 0.26)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
                             cx.emit(SidebarEvent::GitAction {
                                 command: "git_easy_snapshot".to_string(),
                                 path: p_init.clone(),
                             });
                         }))
-                        .child(format!("📸 {}", self.i18n.get("sidebar.history_init_repo")))
+                        .child(format!("📸 {}", self.i18n.get("sidebar.git_init_btn")))
                 )
                 .into_any_element();
         }
@@ -791,7 +805,7 @@ impl SidebarView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(text_color)
                             .truncate()
-                            .max_w(px(110.0))
+                            .max_w(px(100.0))
                             .child(branch)
                     )
             )
@@ -800,12 +814,14 @@ impl SidebarView {
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(with_alpha(active_fg, 0.12))
+                    .bg(with_alpha(active_fg, 0.14))
+                    .border_1()
+                    .border_color(with_alpha(active_fg, 0.35))
                     .cursor_pointer()
                     .text_size(px(11.0))
                     .text_color(active_fg)
                     .font_weight(FontWeight::MEDIUM)
-                    .hover(move |s| s.bg(with_alpha(active_fg, 0.22)))
+                    .hover(move |s| s.bg(with_alpha(active_fg, 0.24)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
                         cx.emit(SidebarEvent::GitAction {
                             command: "git_easy_snapshot".to_string(),
@@ -815,17 +831,119 @@ impl SidebarView {
                     .child(self.i18n.get("sidebar.history_take_snapshot").to_string())
             );
 
+        let make_action_btn = |label: String, command: &'static str, path: std::path::PathBuf, cx: &mut Context<Self>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(with_alpha(border_color, 0.8))
+                .bg(with_alpha(text_color, 0.05))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(text_color)
+                .truncate()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
+                    cx.emit(SidebarEvent::GitAction {
+                        command: command.to_string(),
+                        path: path.clone(),
+                    });
+                }))
+                .child(label)
+        };
+
+        let p_root = root_path.to_path_buf();
+        let mut actions_panel = div()
+            .w_full()
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap_1p5()
+                    .child(make_action_btn(
+                        format!("📝 {}", self.i18n.get("sidebar.git_new_draft")),
+                        "git_easy_new_draft",
+                        p_root.clone(),
+                        cx,
+                    ))
+                    .child(make_action_btn(
+                        format!("🔄 {}", self.i18n.get("sidebar.git_switch_draft")),
+                        "git_easy_switch_draft",
+                        p_root.clone(),
+                        cx,
+                    ))
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap_1p5()
+                    .child(make_action_btn(
+                        format!("🔀 {}", self.i18n.get("sidebar.git_merge_draft")),
+                        "git_easy_merge_draft",
+                        p_root.clone(),
+                        cx,
+                    ))
+                    .child(make_action_btn(
+                        format!("⏪ {}", self.i18n.get("sidebar.git_restore_latest")),
+                        "git_easy_restore_latest",
+                        p_root.clone(),
+                        cx,
+                    ))
+            );
+
+        let mut row3 = div().w_full().flex().gap_1p5().child(make_action_btn(
+            format!("📊 {}", self.i18n.get("sidebar.git_status")),
+            "git_easy_status",
+            p_root.clone(),
+            cx,
+        ));
+        if let Some(file_path) = active_file {
+            row3 = row3.child(make_action_btn(
+                self.i18n.get("sidebar.git_add").to_string(),
+                "git_easy_add_file",
+                file_path.clone(),
+                cx,
+            ));
+        }
+        actions_panel = actions_panel.child(row3);
+
+        let history_heading = div()
+            .w_full()
+            .px_2p5()
+            .pt_1p5()
+            .pb_0p5()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(muted_fg)
+            .child(self.i18n.get("sidebar.git_history_heading").to_string());
+
         if commits.is_empty() {
             return div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .child(branch_bar)
+                .child(actions_panel)
+                .child(history_heading)
                 .child(
                     div()
                         .px_3()
-                        .py_4()
-                        .text_size(px(12.0))
+                        .py_3()
+                        .text_size(px(11.5))
                         .text_color(muted_fg)
                         .child(self.i18n.get("sidebar.history_empty").to_string())
                 )
@@ -901,6 +1019,8 @@ impl SidebarView {
             .flex()
             .flex_col()
             .child(branch_bar)
+            .child(actions_panel)
+            .child(history_heading)
             .child(commit_list)
             .into_any_element()
     }

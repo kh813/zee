@@ -1196,38 +1196,6 @@ pub struct MenuContext {
     pub active_syntax: Option<String>,
 }
 
-pub fn build_git_menu_items(i18n: &I18n, is_ignored: bool, is_git: bool, has_active_file: bool) -> Vec<MenuItem> {
-    let ignore_item = if is_ignored {
-        MenuItem::action(i18n.get("menu.git.unignore_file"), ExecutePluginCommand { command: "git_easy_unignore_file".to_string() })
-            .disabled(!is_git || !has_active_file)
-    } else {
-        MenuItem::action(i18n.get("menu.git.ignore_file"), ExecutePluginCommand { command: "git_easy_ignore_file".to_string() })
-            .disabled(!is_git || !has_active_file)
-    };
-
-    vec![
-        MenuItem::action(i18n.get("menu.git.snapshot"), ExecutePluginCommand { command: "git_easy_snapshot".to_string() })
-            .disabled(!is_git),
-        MenuItem::action(i18n.get("menu.git.new_draft"), ExecutePluginCommand { command: "git_easy_new_draft".to_string() })
-            .disabled(!is_git),
-        MenuItem::action(i18n.get("menu.git.merge_draft"), ExecutePluginCommand { command: "git_easy_merge_draft".to_string() })
-            .disabled(!is_git),
-        MenuItem::action(i18n.get("menu.git.switch_draft"), ExecutePluginCommand { command: "git_easy_switch_draft".to_string() })
-            .disabled(!is_git),
-        MenuItem::action(i18n.get("menu.git.restore_latest"), ExecutePluginCommand { command: "git_easy_restore_latest".to_string() })
-            .disabled(!is_git),
-        MenuItem::separator(),
-        MenuItem::action(i18n.get("menu.git.add_file"), ExecutePluginCommand { command: "git_easy_add_file".to_string() })
-            .disabled(!is_git || !has_active_file),
-        ignore_item,
-        MenuItem::separator(),
-        MenuItem::action(i18n.get("menu.git.history"), ExecutePluginCommand { command: "git_easy_history".to_string() })
-            .disabled(!is_git),
-        MenuItem::action(i18n.get("menu.git.status"), ExecutePluginCommand { command: "git_easy_status".to_string() })
-            .disabled(!is_git),
-    ]
-}
-
 #[cfg(target_os = "macos")]
 pub fn build_native_menus(
     i18n: &I18n,
@@ -1326,7 +1294,14 @@ pub fn build_native_menus(
     } else {
         for manifest in manifests {
             let menu_commands = manifest.gui_plugins_menu_commands();
-            if menu_commands.is_empty() {
+            if manifest.is_git_easy() {
+                // Clicking Git Easy in Plugins opens the sidebar Git panel directly
+                // (especially handy when the side panel is currently hidden).
+                plugin_menu_items.push(MenuItem::action(
+                    format!("✓ {}", manifest.name),
+                    ExecutePluginCommand { command: "git_easy_history".to_string() },
+                ));
+            } else if menu_commands.is_empty() {
                 plugin_menu_items.push(MenuItem::action(format!("✓ {}", manifest.name), NoOp {}));
             } else {
                 let mut cmd_items = Vec::new();
@@ -1370,13 +1345,6 @@ pub fn build_native_menus(
             SetLanguage { id: lang.id },
         ));
     }
-
-    let has_git = if let Some(pm) = plugin_manager {
-        pm.has_git_easy()
-    } else {
-        let pm = zee_core::plugin::PluginManager::new();
-        pm.has_git_easy()
-    };
 
     let mut menus = vec![
         Menu {
@@ -1532,14 +1500,6 @@ pub fn build_native_menus(
             disabled: false,
         },
     ];
-
-    if has_git {
-        menus.push(Menu {
-            name: i18n.get("menu.git").into(),
-            items: build_git_menu_items(i18n, ctx.active_file_ignored, ctx.is_git_repo, ctx.has_active_file),
-            disabled: false,
-        });
-    }
 
     menus.push(Menu {
         name: i18n.get("menu.tabs").into(),

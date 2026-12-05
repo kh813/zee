@@ -471,6 +471,15 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "Git History".to_string());
         m.insert("menu.git.status".to_string(), "Git Status".to_string());
 
+        m.insert("sidebar.git_tab".to_string(), "Git".to_string());
+        m.insert("sidebar.git_init_btn".to_string(), "Initialize Git (git init)".to_string());
+        m.insert("sidebar.git_init_hint".to_string(), "Initialize a Git repository and save the first snapshot.".to_string());
+        m.insert("sidebar.git_new_draft".to_string(), "New Draft".to_string());
+        m.insert("sidebar.git_switch_draft".to_string(), "Switch Draft".to_string());
+        m.insert("sidebar.git_merge_draft".to_string(), "Merge Draft".to_string());
+        m.insert("sidebar.git_restore_latest".to_string(), "Restore Latest".to_string());
+        m.insert("sidebar.git_status".to_string(), "Status".to_string());
+        m.insert("sidebar.git_history_heading".to_string(), "History".to_string());
         m.insert("sidebar.git_snapshot".to_string(), "Snapshot (Commit)".to_string());
         m.insert("sidebar.git_add".to_string(), "Add to Git".to_string());
         m.insert("sidebar.git_ignore".to_string(), "Add to .gitignore".to_string());
@@ -798,6 +807,15 @@ impl I18n {
         m.insert("menu.git.history".to_string(), "📜 変更履歴 (History)".to_string());
         m.insert("menu.git.status".to_string(), "📊 状態確認 (Status)".to_string());
 
+        m.insert("sidebar.git_tab".to_string(), "Git".to_string());
+        m.insert("sidebar.git_init_btn".to_string(), "Git管理を開始 (git init)".to_string());
+        m.insert("sidebar.git_init_hint".to_string(), "Gitリポジトリを作成し、初回スナップショットを保存します。".to_string());
+        m.insert("sidebar.git_new_draft".to_string(), "ドラフト作成".to_string());
+        m.insert("sidebar.git_switch_draft".to_string(), "ドラフト切替".to_string());
+        m.insert("sidebar.git_merge_draft".to_string(), "mainにマージ".to_string());
+        m.insert("sidebar.git_restore_latest".to_string(), "最新に復元".to_string());
+        m.insert("sidebar.git_status".to_string(), "状態確認".to_string());
+        m.insert("sidebar.git_history_heading".to_string(), "履歴".to_string());
         m.insert("sidebar.git_snapshot".to_string(), "📸 スナップショット (Commit)".to_string());
         m.insert("sidebar.git_add".to_string(), "➕ Gitに追加 (Add File)".to_string());
         m.insert("sidebar.git_ignore".to_string(), "🚫 .gitignoreに追加 (Ignore File)".to_string());

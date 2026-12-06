@@ -294,22 +294,37 @@ impl Workspace {
         }
     }
 
-    /// Runs a search in the active editor, selects the first match at or after the current
-    /// cursor (wrapping to the top if none), and scrolls the viewport so the match is visible.
-    pub fn run_search(&mut self, query: &zee_core::search::SearchQuery) -> usize {
+    /// Runs a search in the active editor (optionally scoped to `scope`), returning either the
+    /// number of matches or a regex syntax error string.
+    pub fn run_search_in_range(
+        &mut self,
+        query: &zee_core::search::SearchQuery,
+        scope: Option<std::ops::Range<usize>>,
+    ) -> Result<usize, String> {
         let matched_range = {
             let editor = match self.active_editor_mut() {
                 Some(e) => e,
-                None => return 0,
+                None => return Ok(0),
             };
             if query.pattern.is_empty() {
                 editor.find_results.clear();
                 editor.current_match_idx = None;
-                editor.selection = None;
-                editor.selection_anchor = None;
-                return 0;
+                if scope.is_none() {
+                    editor.selection = None;
+                    editor.selection_anchor = None;
+                }
+                return Ok(0);
             }
-            editor.find_results = editor.search(query);
+            match editor.search_in_range_checked(query, scope) {
+                Ok(results) => {
+                    editor.find_results = results;
+                }
+                Err(err) => {
+                    editor.find_results.clear();
+                    editor.current_match_idx = None;
+                    return Err(err);
+                }
+            }
             if !editor.find_results.is_empty() {
                 let cursor = editor.cursor;
                 let idx = editor
@@ -333,10 +348,16 @@ impl Workspace {
 
         if let Some((count, range)) = matched_range {
             self.ensure_active_editor_range_visible(Some(range), true);
-            count
+            Ok(count)
         } else {
-            0
+            Ok(0)
         }
+    }
+
+    /// Runs a search in the active editor, selects the first match at or after the current
+    /// cursor (wrapping to the top if none), and scrolls the viewport so the match is visible.
+    pub fn run_search(&mut self, query: &zee_core::search::SearchQuery) -> usize {
+        self.run_search_in_range(query, None).unwrap_or(0)
     }
 
     /// Jumps to the next search match in the active editor and scrolls it into view.
@@ -389,20 +410,33 @@ impl Workspace {
         Some(target.0)
     }
 
-    /// Replaces the currently selected match in the active editor, re-runs the search to advance
-    /// to the next match, and ensures the next match (or replaced position when no matches remain)
-    /// is scrolled into view.
-    pub fn replace_current(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> bool {
+    /// Replaces the currently selected match in the active editor (optionally scoped to `scope`,
+    /// updating `scope.end` by the character-length delta), re-runs the search, and scrolls into view.
+    pub fn replace_current_in_range(
+        &mut self,
+        query: &zee_core::search::SearchQuery,
+        replace_text: &str,
+        mut scope: Option<&mut std::ops::Range<usize>>,
+    ) -> bool {
+        let replace_chars = replace_text.chars().count();
         let replaced = {
             let editor = match self.active_editor_mut() {
-                Some(e) => e,
-                None => return false,
+                Some(e) if !e.read_only => e,
+                _ => return false,
             };
             if let Some(idx) = editor.current_match_idx {
                 if idx < editor.find_results.len() {
                     let m = editor.find_results[idx].clone();
-                    if m.char_range.end <= editor.rope.len_chars() {
+                    let within_scope = scope
+                        .as_ref()
+                        .map(|s| m.char_range.start >= s.start && m.char_range.end <= s.end)
+                        .unwrap_or(true);
+                    if within_scope && m.char_range.end <= editor.rope.len_chars() {
+                        let old_len = m.char_range.end.saturating_sub(m.char_range.start);
                         editor.replace(m.char_range, replace_text);
+                        if let Some(s) = scope.as_deref_mut() {
+                            s.end = (s.end + replace_chars).saturating_sub(old_len);
+                        }
                         true
                     } else {
                         false
@@ -415,20 +449,34 @@ impl Workspace {
             }
         };
 
-        let remaining = self.run_search(query);
+        let next_scope = scope.as_deref().cloned();
+        let remaining = self.run_search_in_range(query, next_scope).unwrap_or(0);
         if replaced && remaining == 0 {
             self.ensure_active_editor_cursor_visible(true);
         }
         replaced
     }
 
-    /// Replaces all occurrences matching `query` in the active editor and scrolls the viewport
-    /// so the resulting position (or next remaining match) is visible and scroll bounds are valid.
-    pub fn replace_all(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> usize {
+    /// Replaces the currently selected match in the active editor, re-runs the search to advance
+    /// to the next match, and ensures the next match (or replaced position when no matches remain)
+    /// is scrolled into view.
+    pub fn replace_current(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> bool {
+        self.replace_current_in_range(query, replace_text, None)
+    }
+
+    /// Replaces all occurrences matching `query` in the active editor (or inside `scope`) as a
+    /// single Undo transaction, updating `scope.end` by the net character delta.
+    pub fn replace_all_in_range(
+        &mut self,
+        query: &zee_core::search::SearchQuery,
+        replace_text: &str,
+        mut scope: Option<&mut std::ops::Range<usize>>,
+    ) -> usize {
+        let replace_chars = replace_text.chars().count();
         let count = {
             let editor = match self.active_editor_mut() {
-                Some(e) => e,
-                None => return 0,
+                Some(e) if !e.read_only => e,
+                _ => return 0,
             };
             if query.pattern.is_empty() {
                 editor.find_results.clear();
@@ -436,19 +484,38 @@ impl Workspace {
                 editor.selection = None;
                 return 0;
             }
-            let results = editor.search(query);
+            let results = match editor.search_in_range_checked(query, scope.as_deref().cloned()) {
+                Ok(r) => r,
+                Err(_) => return 0,
+            };
             let count = results.len();
-            for m in results.into_iter().rev() {
-                editor.replace(m.char_range, replace_text);
+            if count > 0 {
+                let mut total_old_chars = 0usize;
+                editor.with_undo_group(|ed| {
+                    for m in results.into_iter().rev() {
+                        total_old_chars += m.char_range.end.saturating_sub(m.char_range.start);
+                        ed.replace(m.char_range, replace_text);
+                    }
+                });
+                if let Some(s) = scope.as_deref_mut() {
+                    s.end = (s.end + count * replace_chars).saturating_sub(total_old_chars);
+                }
             }
             count
         };
 
-        let remaining = self.run_search(query);
+        let next_scope = scope.as_deref().cloned();
+        let remaining = self.run_search_in_range(query, next_scope).unwrap_or(0);
         if count > 0 && remaining == 0 {
             self.ensure_active_editor_cursor_visible(true);
         }
         count
+    }
+
+    /// Replaces all occurrences matching `query` in the active editor and scrolls the viewport
+    /// so the resulting position (or next remaining match) is visible and scroll bounds are valid.
+    pub fn replace_all(&mut self, query: &zee_core::search::SearchQuery, replace_text: &str) -> usize {
+        self.replace_all_in_range(query, replace_text, None)
     }
 
     /// Vi `*` / `#` word search at cursor with automatic scrolling to the matched word.
@@ -3686,11 +3753,11 @@ mod tests {
         );
         for required in [
             "w.sync_viewport_from_window_size(",
-            "w.run_search(&query)",
+            "w.run_search_in_range(&query, scope)",
             "w.search_next()",
             "w.search_prev()",
-            "w.replace_current(&query, &replace_text)",
-            "w.replace_all(&query, &replace_text)",
+            "w.replace_current_in_range(&query, &replace_text, scope.as_mut())",
+            "w.replace_all_in_range(&query, &replace_text, scope.as_mut())",
         ] {
             assert!(
                 find_panel_src.contains(required),
@@ -5791,6 +5858,80 @@ mod tests {
         assert!(
             !dialog_prod.contains("k.len() == 1"),
             "Dialog must not filter text input to ASCII-only `k.len() == 1`"
+        );
+    }
+
+    #[test]
+    fn test_workspace_regex_error_replace_in_selection_and_grouped_replace_all_undo() {
+        let mut ws = Workspace::new(Config::default());
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, "foo one\nfoo two foo\nfoo three\n");
+        }
+
+        // 1. Invalid regex reports Err instead of silently swallowing it
+        let bad_q = zee_core::search::SearchQuery {
+            pattern: "(unclosed".to_string(),
+            flags: zee_core::search::SearchFlags {
+                match_case: false,
+                whole_word: false,
+                use_regex: true,
+            },
+        };
+        assert!(ws.run_search_in_range(&bad_q, None).is_err());
+
+        // 2. Replace All inside selection scope touches ONLY line 1 and updates scope.end accurately
+        let (line1_start, line2_start) = {
+            let ed = ws.active_editor().unwrap();
+            (ed.rope.line_to_char(1), ed.rope.line_to_char(2))
+        };
+        let mut scope = line1_start..line2_start;
+        let q = zee_core::search::SearchQuery {
+            pattern: "foo".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        let count = ws.replace_all_in_range(&q, "BARBAZ", Some(&mut scope));
+        assert_eq!(count, 2);
+        assert_eq!(
+            ws.active_editor().unwrap().rope.to_string(),
+            "foo one\nBARBAZ two BARBAZ\nfoo three\n"
+        );
+        // Scope end expanded by 2 * (6 - 3) = +6 chars
+        assert_eq!(scope.end, line2_start + 6);
+
+        // 3. Single Undo reverts ALL replacements from replace_all_in_range atomically!
+        ws.active_editor_mut().unwrap().undo();
+        assert_eq!(
+            ws.active_editor().unwrap().rope.to_string(),
+            "foo one\nfoo two foo\nfoo three\n"
+        );
+    }
+
+    #[test]
+    fn test_gui_line_actions_tab_indent_and_find_panel_enhancements_wired() {
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        let wv_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        let fp_src = include_str!("widgets/find_panel.rs").replace("\r\n", "\n");
+
+        for action in ["MoveLineUp", "MoveLineDown", "DuplicateLine", "DeleteLine"] {
+            assert!(app_src.contains(action), "app.rs must define and bind {}", action);
+            assert!(wv_src.contains(action), "window_view.rs must handle {}", action);
+        }
+        assert!(
+            ev_src.contains("editor.unindent_selection_or_line(tab_size)")
+                && ev_src.contains("editor.indent_selection_or_line(expand_tab, tab_size)")
+                && ev_src.contains("editor.insert_typed(")
+                && ev_src.contains("editor.backspace_typed()")
+                && ev_src.contains("editor.delete_forward_typed()"),
+            "EditorView must wire Shift+Tab unindent, multiline Tab indent, and typing undo grouping"
+        );
+        assert!(
+            fp_src.contains("Regex error:")
+                && fp_src.contains("run_search_in_range")
+                && fp_src.contains("replace_all_in_range")
+                && fp_src.contains(".child(\"Sel\")"),
+            "FindPanel must display regex syntax errors and support In-Selection search/replace"
         );
     }
 }

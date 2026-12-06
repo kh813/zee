@@ -1053,34 +1053,40 @@ impl EditorView {
                     }
                 }
                 "tab" => {
-                    let text = if expand_tab {
-                        " ".repeat(tab_size)
+                    if shift {
+                        editor.unindent_selection_or_line(tab_size);
+                    } else if editor.has_multiline_selection() {
+                        editor.indent_selection_or_line(expand_tab, tab_size);
                     } else {
-                        "\t".to_string()
-                    };
-                    if let Some(range) = editor.selection.clone() {
-                        editor.delete(range);
+                        let text = if expand_tab {
+                            " ".repeat(tab_size)
+                        } else {
+                            "\t".to_string()
+                        };
+                        if let Some(range) = editor.selection.clone() {
+                            editor.with_undo_group(|ed| {
+                                ed.delete(range);
+                                ed.insert(ed.cursor, &text);
+                            });
+                        } else {
+                            editor.insert_typed(editor.cursor, &text);
+                        }
                     }
-                    editor.insert(editor.cursor, &text);
                 }
                 "backspace" => {
                     if editor.vi_mode == zee_core::ViMode::VisualBlock {
                         editor.delete_visual_block();
                         editor.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
-                    } else if let Some(range) = editor.selection.clone() {
-                        editor.delete(range);
-                    } else if editor.cursor > 0 {
-                        editor.delete(editor.cursor - 1..editor.cursor);
+                    } else {
+                        editor.backspace_typed();
                     }
                 }
                 "delete" => {
                     if editor.vi_mode == zee_core::ViMode::VisualBlock {
                         editor.delete_visual_block();
                         editor.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
-                    } else if let Some(range) = editor.selection.clone() {
-                        editor.delete(range);
-                    } else if editor.cursor < editor.rope.len_chars() {
-                        editor.delete(editor.cursor..editor.cursor + 1);
+                    } else {
+                        editor.delete_forward_typed();
                     }
                 }
                 "enter" => {
@@ -3670,17 +3676,23 @@ impl EntityInputHandler for EditorView {
                 None => return,
             };
             if editor.vi_mode == zee_core::ViMode::VisualBlock {
-                editor.delete_visual_block();
-                editor.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
-                editor.insert(editor.cursor, text);
+                editor.with_undo_group(|ed| {
+                    ed.delete_visual_block();
+                    ed.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
+                    ed.insert(ed.cursor, text);
+                });
             } else if let Some(range) = replacement_range {
-                editor.delete(range);
-                editor.insert(editor.cursor, text);
+                editor.with_undo_group(|ed| {
+                    ed.delete(range);
+                    ed.insert(ed.cursor, text);
+                });
             } else if let Some(range) = editor.selection.clone() {
-                editor.delete(range);
-                editor.insert(editor.cursor, text);
+                editor.with_undo_group(|ed| {
+                    ed.delete(range);
+                    ed.insert(ed.cursor, text);
+                });
             } else {
-                editor.insert(editor.cursor, text);
+                editor.insert_typed(editor.cursor, text);
             }
             editor.ensure_cursor_visible(30, 80, word_wrap);
             self.preedit_text = None;

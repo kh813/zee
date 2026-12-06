@@ -39,6 +39,9 @@ pub struct FindPanel {
     match_case: bool,
     whole_word: bool,
     use_regex: bool,
+    in_selection: bool,
+    selection_scope: Option<std::ops::Range<usize>>,
+    regex_error: Option<String>,
     is_visible: bool,
     replace_status: Option<String>,
     cursor_blink_visible: bool,
@@ -119,6 +122,9 @@ impl FindPanel {
             match_case: false,
             whole_word: false,
             use_regex: false,
+            in_selection: false,
+            selection_scope: None,
+            regex_error: None,
             is_visible: false,
             replace_status: None,
             cursor_blink_visible: true,
@@ -150,15 +156,35 @@ impl FindPanel {
     }
 
     pub fn show(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Prefill Find box with active editor's single-line selection if present.
-        let selected_prefill = {
+        // Inspect active editor selection:
+        // - Single-line selection -> prefill Find box.
+        // - Multi-line selection (when opening Replace) -> auto-scope to "In Selection".
+        let (selected_prefill, multiline_scope) = {
             let ws = self.workspace.read(cx);
-            ws.active_editor().and_then(|ed| {
-                let range = ed.selection.clone()?;
-                let s = ed.rope.slice(range).to_string();
-                Self::extract_prefill_from_selection(Some(&s))
-            })
+            ws.active_editor()
+                .and_then(|ed| {
+                    let range = ed.selection.clone()?;
+                    if range.start >= range.end {
+                        return None;
+                    }
+                    let s = ed.rope.slice(range.clone()).to_string();
+                    if let Some(single) = Self::extract_prefill_from_selection(Some(&s)) {
+                        Some((Some(single), None))
+                    } else if replace {
+                        Some((None, Some(range)))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((None, None))
         };
+        if let Some(scope) = multiline_scope {
+            self.in_selection = true;
+            self.selection_scope = Some(scope);
+        } else {
+            self.in_selection = false;
+            self.selection_scope = None;
+        }
         if let Some(prefill) = selected_prefill {
             self.find_input.set_text(prefill);
             self.find_input.select_all();
@@ -169,6 +195,7 @@ impl FindPanel {
         self.is_visible = true;
         self.is_replace_mode = replace;
         self.replace_status = None;
+        self.regex_error = None;
         self.cursor_blink_visible = true;
         if Self::initial_focus_is_replace(replace, self.find_input.text()) {
             self.active_field = ActiveField::Replace;
@@ -192,6 +219,9 @@ impl FindPanel {
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.is_visible = false;
+        self.in_selection = false;
+        self.selection_scope = None;
+        self.regex_error = None;
         self.find_input.unmark_text();
         self.replace_input.unmark_text();
         self.workspace.update(cx, |w, cx| {
@@ -214,18 +244,31 @@ impl FindPanel {
         }
     }
 
-    fn run_search(&self, window: &Window, cx: &mut Context<Self>) {
+    fn active_scope(&self) -> Option<std::ops::Range<usize>> {
+        if self.in_selection {
+            self.selection_scope.clone()
+        } else {
+            None
+        }
+    }
+
+    fn run_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let query = self.current_query();
+        let scope = self.active_scope();
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
+        let mut search_err: Option<String> = None;
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = is_visible;
             w.find_panel_replace_mode = is_replace_mode;
             w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
-            w.run_search(&query);
+            if let Err(err) = w.run_search_in_range(&query, scope) {
+                search_err = Some(err);
+            }
             cx.notify();
         });
+        self.regex_error = search_err;
     }
 
     fn handle_search_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -262,14 +305,18 @@ impl FindPanel {
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
+        let mut scope = self.active_scope();
         let mut replaced = false;
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = is_visible;
             w.find_panel_replace_mode = is_replace_mode;
             w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
-            replaced = w.replace_current(&query, &replace_text);
+            replaced = w.replace_current_in_range(&query, &replace_text, scope.as_mut());
             cx.notify();
         });
+        if self.in_selection {
+            self.selection_scope = scope;
+        }
         if replaced {
             self.replace_status = Some("Replaced 1 occurrence".to_string());
         } else {
@@ -284,14 +331,18 @@ impl FindPanel {
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
+        let mut scope = self.active_scope();
         let mut count = 0;
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = is_visible;
             w.find_panel_replace_mode = is_replace_mode;
             w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
-            count = w.replace_all(&query, &replace_text);
+            count = w.replace_all_in_range(&query, &replace_text, scope.as_mut());
             cx.notify();
         });
+        if self.in_selection {
+            self.selection_scope = scope;
+        }
         if count == 0 {
             self.replace_status = Some("No matches found".to_string());
         } else if count == 1 {
@@ -640,7 +691,10 @@ impl Render for FindPanel {
         } else {
             (0, None)
         };
-        let match_badge = if self.find_input.is_empty() {
+        let has_regex_error = self.regex_error.is_some();
+        let match_badge = if let Some(ref err) = self.regex_error {
+            format!("Regex error: {}", err)
+        } else if self.find_input.is_empty() {
             "".to_string()
         } else if match_count == 0 {
             "No results".to_string()
@@ -653,6 +707,7 @@ impl Render for FindPanel {
         let match_case = self.match_case;
         let whole_word = self.whole_word;
         let use_regex = self.use_regex;
+        let in_selection = self.in_selection;
 
         let is_find_focused = self.find_focus.is_focused(window);
         let is_replace_focused = self.replace_focus.is_focused(window);
@@ -689,7 +744,13 @@ impl Render for FindPanel {
                             .justify_between()
                             .bg(input_bg)
                             .border_1()
-                            .border_color(if is_find_focused { accent } else { border })
+                            .border_color(if has_regex_error {
+                                gpui::rgb(0xe53935).into()
+                            } else if is_find_focused {
+                                accent
+                            } else {
+                                border
+                            })
                             .rounded_md()
                             .px_2p5()
                             .cursor_text()
@@ -738,7 +799,7 @@ impl Render for FindPanel {
                                         .flex_none()
                                         .pl_2()
                                         .text_size(px(10.5))
-                                        .text_color(if match_count == 0 { gpui::rgb(0xe53935) } else { with_alpha(fg, 0.65) })
+                                        .text_color(if has_regex_error || match_count == 0 { gpui::rgb(0xe53935) } else { with_alpha(fg, 0.65) })
                                         .child(match_badge)
                                 )
                             } else {
@@ -806,6 +867,40 @@ impl Render for FindPanel {
                                     .child(".*")
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                         this.use_regex = !this.use_regex;
+                                        this.run_search(window, cx);
+                                        cx.notify();
+                                    }))
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded_md()
+                                    .text_size(px(11.0))
+                                    .cursor_pointer()
+                                    .bg(if in_selection { accent } else { button_bg })
+                                    .text_color(if in_selection { gpui::rgb(0xffffff) } else { fg })
+                                    .hover(move |s| if !in_selection { s.bg(button_hover) } else { s })
+                                    .child("Sel")
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                        if this.in_selection {
+                                            this.in_selection = false;
+                                            this.selection_scope = None;
+                                        } else {
+                                            let captured = this
+                                                .workspace
+                                                .read(cx)
+                                                .active_editor()
+                                                .and_then(|ed| ed.selection.clone())
+                                                .filter(|r| r.start < r.end);
+                                            if let Some(scope) = captured {
+                                                this.in_selection = true;
+                                                this.selection_scope = Some(scope);
+                                            }
+                                        }
                                         this.run_search(window, cx);
                                         cx.notify();
                                     }))

@@ -2,6 +2,21 @@
 
 ## 2026-12-06
 
+### Core Editing Experience Polish (GUI, TUI & Core — v0.4.15 prep)
+- **Word-Level Undo Grouping & Compound Undo Transactions (`zee-core`, `zee-gui`, `zee-tui`)**:
+  - Added `group_id` to `EditDelta` and `Editor::with_undo_group` so multi-step edits (`indent_range`, `unindent_range`, `indent_selection_or_line`, `unindent_selection_or_line`, `delete_visual_block`, `insert_visual_block`, `insert_newline_with_auto_indent`, `move_lines_up/down`, `duplicate_line_or_selection`, `delete_lines`, selection-replace typing/pasting, and `replace_all`) undo and redo atomically in a single `Cmd/Ctrl+Z` / `Redo`.
+  - Added interactive typing coalescing (`insert_typed_at`, `delete_typed_at`, `backspace_typed`, `delete_forward_typed`, `break_undo_group`) that merges contiguous single-line characters into word-level Undo chunks (breaking on whitespace-to-word transitions, newlines, cursor jumps, saves, or 600ms pauses) without ever mutating saved undo boundaries.
+- **Multi-Line `Tab` / `Shift+Tab` Indent & Unindent (`zee-core`, `zee-gui`, `zee-tui`)**:
+  - Pressing `Tab` with a multi-line selection now indents all selected lines while preserving and adjusting the selection (`indent_selection_or_line`).
+  - Pressing `Shift+Tab` (GUI) / `BackTab` (TUI) unindents the current line or all selected lines (`unindent_selection_or_line`) as a single Undo step.
+- **Standard Line Manipulation Shortcuts**:
+  - Implemented `MoveLineUp` (`Alt+Up`), `MoveLineDown` (`Alt+Down`), `DuplicateLine` (`Cmd/Ctrl+Shift+D`), and `DeleteLine` (`Cmd/Ctrl+Shift+K`) in `zee-core` and wired them across `zee-gui` (including `[keybindings]` customization) and `zee-tui` (`Alt+Up`/`Alt+Down`), handling missing trailing newlines, CRLF preservation, and multi-byte Japanese lines cleanly.
+- **Find & Replace Usability (`zee-core`, `zee-gui`)**:
+  - Added `SearchQuery::compile_regex` and `Editor::search_in_range_checked` / `search_checked` so invalid regex patterns surface an inline red error badge (`Regex error: ...`) and error border in `FindPanel` instead of silently showing `No results`.
+  - Added **In Selection (`Sel`)** search & replace scoping in `FindPanel` and `Workspace` (`run_search_in_range`, `replace_current_in_range`, `replace_all_in_range`), auto-enabling when opening Replace over a multi-line selection and updating the scope end offset dynamically during replacements.
+- **Automated Regression Tests**:
+  - Added unit and regression tests in `buffer.rs`, `search.rs`, `workspace.rs`, and `zee-tui/src/app.rs` covering word/timeout/saved-boundary Undo grouping, compound transactions, multi-line `Tab`/`Shift+Tab`, line move/duplicate/delete, regex syntax error reporting, In-Selection replace, and atomic `replace_all` Undo.
+
 ### Text Editor Reliability & Japanese Input Polish (GUI & Core — v0.4.14 prep)
 - **Full Japanese IME, Cursor Navigation, Selection & Clipboard in Find/Replace & Modal Dialogs**:
   - Introduced reusable, headless-testable `SingleLineInput` (`crates/zee-gui/src/widgets/text_input.rs`) with proper UTF-16 ↔ UTF-8 conversion (supporting ASCII, CJK, and emoji surrogate pairs), live IME preedit underline, selection highlight, cursor movement (`Left`/`Right`/`Home`/`End`/`Shift+Arrow`), forward `Delete`/`Backspace`, and single-line newline sanitization.

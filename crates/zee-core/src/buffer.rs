@@ -235,7 +235,29 @@ pub struct EditDelta {
     pub old_text: String,
     pub new_text: String,
     pub line_range: Range<usize>,
+    /// Transaction / typing group ID (`0` = standalone ungrouped delta; `> 0` = deltas sharing
+    /// the same non-zero ID undo and redo together as one atomic step).
+    pub group_id: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypingGroupKind {
+    Insert,
+    Backspace,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TypingGroupState {
+    group_id: u64,
+    kind: TypingGroupKind,
+    last_at: std::time::Instant,
+    last_cursor: usize,
+    ended_with_whitespace: bool,
+}
+
+/// Pause duration after which continuous typing starts a new Undo word/chunk group.
+const TYPING_UNDO_GROUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Snapshot of a backing file's OS metadata captured when opened, reloaded, or saved by Zee.
 ///
@@ -316,6 +338,10 @@ pub struct Editor {
     pub redo_stack: Vec<EditDelta>,
     pub saved_undo_len: usize,
     pub modified_since_save: bool,
+    next_undo_group_id: u64,
+    active_undo_group: Option<u64>,
+    undo_group_depth: usize,
+    typing_group: Option<TypingGroupState>,
 
     pub cursor: usize, // char index
     pub selection_anchor: Option<usize>,
@@ -359,6 +385,10 @@ impl Editor {
             redo_stack: Vec::new(),
             saved_undo_len: 0,
             modified_since_save: false,
+            next_undo_group_id: 1,
+            active_undo_group: None,
+            undo_group_depth: 0,
+            typing_group: None,
             cursor: 0,
             selection_anchor: None,
             selection: None,
@@ -493,6 +523,10 @@ impl Editor {
             redo_stack: Vec::new(),
             saved_undo_len: 0,
             modified_since_save: false,
+            next_undo_group_id: 1,
+            active_undo_group: None,
+            undo_group_depth: 0,
+            typing_group: None,
             cursor: 0,
             selection_anchor: None,
             selection: None,
@@ -564,6 +598,7 @@ impl Editor {
         self.redo_stack.clear();
         self.saved_undo_len = 0;
         self.modified_since_save = false;
+        self.typing_group = None;
         self.cursor = self.cursor.min(self.rope.len_chars());
         self.selection_anchor = None;
         self.selection = None;
@@ -2050,16 +2085,18 @@ impl Editor {
 
         let mut deleted_text = String::new();
         // Delete from bottom to top to preserve character offsets of earlier lines
-        for (i, r) in ranges.iter().rev().enumerate() {
-            if i > 0 {
-                deleted_text.insert(0, '\n');
+        self.with_undo_group(|this| {
+            for (i, r) in ranges.iter().rev().enumerate() {
+                if i > 0 {
+                    deleted_text.insert(0, '\n');
+                }
+                if !r.is_empty() {
+                    let piece = this.rope.slice(r.clone()).to_string();
+                    deleted_text.insert_str(0, &piece);
+                    this.delete(r.clone());
+                }
             }
-            if !r.is_empty() {
-                let piece = self.rope.slice(r.clone()).to_string();
-                deleted_text.insert_str(0, &piece);
-                self.delete(r.clone());
-            }
-        }
+        });
 
         if let Some(anchor) = self.selection_anchor {
             let (anchor_line, anchor_col) = self.char_to_line_col(anchor);
@@ -2090,14 +2127,16 @@ impl Editor {
                 anchor_col.min(cursor_col)
             };
 
-            // Insert from bottom to top
-            for l in (start_line..=end_line).rev() {
-                if l >= self.rope.len_lines() { continue; }
-                let line_max = self.get_line_max_col(l);
-                let col = target_col.min(line_max);
-                let char_pos = self.line_col_to_char(l, col);
-                self.insert(char_pos, text);
-            }
+            // Insert from bottom to top as a single undoable transaction
+            self.with_undo_group(|this| {
+                for l in (start_line..=end_line).rev() {
+                    if l >= this.rope.len_lines() { continue; }
+                    let line_max = this.get_line_max_col(l);
+                    let col = target_col.min(line_max);
+                    let char_pos = this.line_col_to_char(l, col);
+                    this.insert(char_pos, text);
+                }
+            });
 
             self.cursor = self.line_col_to_char(start_line, target_col + text.chars().count());
             self.selection = None;
@@ -2113,8 +2152,10 @@ impl Editor {
                 old_text: String::new(),
                 new_text: String::new(),
                 line_range: 0..0,
+                group_id: 0,
             };
         }
+        self.typing_group = None;
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(range.start);
         let old_text = self.rope.slice(range.clone()).to_string();
@@ -2133,6 +2174,7 @@ impl Editor {
             old_text,
             new_text: text.to_string(),
             line_range: old_line_start..new_line_end + 1,
+            group_id: self.active_undo_group.unwrap_or(0),
         };
 
         self.push_undo(delta.clone());
@@ -2198,6 +2240,12 @@ impl Editor {
         if self.read_only {
             return;
         }
+        self.with_undo_group(|this| {
+            this.insert_newline_with_auto_indent_inner(tab_size, expand_tab);
+        });
+    }
+
+    fn insert_newline_with_auto_indent_inner(&mut self, tab_size: usize, expand_tab: bool) {
         if let Some(range) = self.selection.clone() {
             self.delete(range);
         }
@@ -2547,6 +2595,275 @@ impl Editor {
         start..end
     }
 
+    /// Allocates a fresh non-zero Undo group ID.
+    fn alloc_undo_group_id(&mut self) -> u64 {
+        let id = self.next_undo_group_id;
+        self.next_undo_group_id = self.next_undo_group_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Breaks any active interactive typing undo group (e.g., on save, navigation, or focus change)
+    /// so subsequent typing starts a fresh undoable word/chunk.
+    pub fn break_undo_group(&mut self) {
+        self.typing_group = None;
+    }
+
+    /// Executes `f` inside a compound Undo/Redo transaction: every edit recorded inside `f`
+    /// shares the same `group_id` and reverts/reapplies together in a single `undo()` / `redo()`.
+    /// Supports safe nesting (inner calls join the outermost active transaction).
+    pub fn with_undo_group<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.typing_group = None;
+        if self.undo_group_depth == 0 {
+            let gid = self.alloc_undo_group_id();
+            self.active_undo_group = Some(gid);
+        }
+        self.undo_group_depth += 1;
+        let result = f(self);
+        self.undo_group_depth -= 1;
+        if self.undo_group_depth == 0 {
+            self.active_undo_group = None;
+        }
+        result
+    }
+
+    /// Interactive typing insert that coalesces contiguous single-line characters into word-level
+    /// Undo chunks (breaking on whitespace-to-word transitions, newlines, cursor jumps, saves, or
+    /// pauses exceeding 600ms).
+    pub fn insert_typed(&mut self, pos: usize, text: &str) {
+        self.insert_typed_at(pos, text, std::time::Instant::now());
+    }
+
+    /// Deterministic variant of [`Self::insert_typed`] taking an explicit `now` timestamp for tests.
+    pub fn insert_typed_at(&mut self, pos: usize, text: &str, now: std::time::Instant) {
+        if self.read_only || text.is_empty() {
+            return;
+        }
+
+        let has_newline = text.contains('\n') || text.contains('\r');
+        let first_is_ws = text.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
+        let last_is_ws = text.chars().last().map(|c| c.is_whitespace()).unwrap_or(false);
+
+        // Attempt in-place coalescing into the top Insert delta if within the same word/chunk
+        // and we have NOT crossed a saved boundary (`undo_stack.len() != saved_undo_len`).
+        if !has_newline
+            && self.active_undo_group.is_none()
+            && self.undo_stack.len() != self.saved_undo_len
+        {
+            if let Some(tg) = self.typing_group {
+                let within_timeout = now.saturating_duration_since(tg.last_at) <= TYPING_UNDO_GROUP_TIMEOUT;
+                let word_boundary_crossed = tg.ended_with_whitespace && !first_is_ws;
+                if tg.kind == TypingGroupKind::Insert
+                    && within_timeout
+                    && pos == tg.last_cursor
+                    && !word_boundary_crossed
+                {
+                    let can_merge = self
+                        .undo_stack
+                        .last()
+                        .map(|top| {
+                            top.group_id == tg.group_id
+                                && top.old_text.is_empty()
+                                && top.char_range.start + top.new_text.chars().count() == pos
+                        })
+                        .unwrap_or(false);
+
+                    if can_merge {
+                        let old_line_count = self.rope.len_lines();
+                        let old_line_start = self.rope.char_to_line(pos);
+                        self.rope.insert(pos, text);
+                        self.redo_stack.clear();
+
+                        let new_char_count = text.chars().count();
+                        let new_line_end = self.rope.char_to_line(pos + new_char_count);
+                        self.adjust_line_cache_for_edit(old_line_start, old_line_count);
+                        self.update_line_states(old_line_start, new_line_end + 1);
+
+                        if let Some(top) = self.undo_stack.last_mut() {
+                            top.new_text.push_str(text);
+                            top.line_range.end = top.line_range.end.max(new_line_end + 1);
+                        }
+
+                        self.cursor = pos + new_char_count;
+                        self.selection = None;
+                        self.selection_anchor = None;
+                        for mpos in self.marks.values_mut() {
+                            if *mpos >= pos {
+                                *mpos += new_char_count;
+                            }
+                        }
+                        if let Some(ref mut jpos) = self.jump_origin {
+                            if *jpos >= pos {
+                                *jpos += new_char_count;
+                            }
+                        }
+
+                        self.typing_group = Some(TypingGroupState {
+                            group_id: tg.group_id,
+                            kind: TypingGroupKind::Insert,
+                            last_at: now,
+                            last_cursor: self.cursor,
+                            ended_with_whitespace: last_is_ws,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Start a new typing group (newlines stay standalone and reset typing_group).
+        if has_newline || self.active_undo_group.is_some() {
+            self.typing_group = None;
+            self.insert(pos, text);
+        } else {
+            let gid = self.alloc_undo_group_id();
+            let prev_group = self.active_undo_group;
+            self.active_undo_group = Some(gid);
+            self.insert(pos, text);
+            self.active_undo_group = prev_group;
+            self.typing_group = Some(TypingGroupState {
+                group_id: gid,
+                kind: TypingGroupKind::Insert,
+                last_at: now,
+                last_cursor: self.cursor,
+                ended_with_whitespace: last_is_ws,
+            });
+        }
+    }
+
+    /// Interactive single-character Backspace or forward Delete with contiguous coalescing
+    /// (within 600ms, without crossing newlines or a saved boundary).
+    pub fn delete_typed_at(&mut self, range: Range<usize>, is_backspace: bool, now: std::time::Instant) {
+        if self.read_only || range.start >= range.end {
+            return;
+        }
+        let deleted = self.rope.slice(range.clone()).to_string();
+        let has_newline = deleted.contains('\n') || deleted.contains('\r');
+        let kind = if is_backspace {
+            TypingGroupKind::Backspace
+        } else {
+            TypingGroupKind::Delete
+        };
+
+        if !has_newline
+            && self.active_undo_group.is_none()
+            && self.undo_stack.len() != self.saved_undo_len
+        {
+            if let Some(tg) = self.typing_group {
+                let within_timeout = now.saturating_duration_since(tg.last_at) <= TYPING_UNDO_GROUP_TIMEOUT;
+                if tg.kind == kind && within_timeout {
+                    let can_merge = self
+                        .undo_stack
+                        .last()
+                        .map(|top| {
+                            if top.group_id != tg.group_id || !top.new_text.is_empty() {
+                                return false;
+                            }
+                            if is_backspace {
+                                range.end == top.char_range.start && range.end == tg.last_cursor
+                            } else {
+                                range.start == top.char_range.start && range.start == tg.last_cursor
+                            }
+                        })
+                        .unwrap_or(false);
+
+                    if can_merge {
+                        let old_line_count = self.rope.len_lines();
+                        let old_line_start = self.rope.char_to_line(range.start);
+                        self.rope.remove(range.clone());
+                        self.redo_stack.clear();
+
+                        let new_line_count = self.rope.len_lines();
+                        let new_line_end = old_line_start.min(new_line_count.saturating_sub(1));
+                        self.adjust_line_cache_for_edit(old_line_start, old_line_count);
+                        self.update_line_states(old_line_start, new_line_end + 1);
+
+                        let del_len = range.end.saturating_sub(range.start);
+                        if let Some(top) = self.undo_stack.last_mut() {
+                            if is_backspace {
+                                top.old_text.insert_str(0, &deleted);
+                                top.char_range.start = range.start;
+                            } else {
+                                top.old_text.push_str(&deleted);
+                                top.char_range.end += del_len;
+                            }
+                        }
+
+                        self.cursor = range.start;
+                        self.selection = None;
+                        self.selection_anchor = None;
+                        for mpos in self.marks.values_mut() {
+                            if *mpos >= range.end {
+                                *mpos = mpos.saturating_sub(del_len);
+                            } else if *mpos > range.start {
+                                *mpos = range.start;
+                            }
+                        }
+                        if let Some(ref mut jpos) = self.jump_origin {
+                            if *jpos >= range.end {
+                                *jpos = jpos.saturating_sub(del_len);
+                            } else if *jpos > range.start {
+                                *jpos = range.start;
+                            }
+                        }
+
+                        self.typing_group = Some(TypingGroupState {
+                            group_id: tg.group_id,
+                            kind,
+                            last_at: now,
+                            last_cursor: self.cursor,
+                            ended_with_whitespace: false,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        if has_newline || self.active_undo_group.is_some() {
+            self.typing_group = None;
+            self.delete(range);
+        } else {
+            let gid = self.alloc_undo_group_id();
+            let prev_group = self.active_undo_group;
+            self.active_undo_group = Some(gid);
+            self.delete(range);
+            self.active_undo_group = prev_group;
+            self.typing_group = Some(TypingGroupState {
+                group_id: gid,
+                kind,
+                last_at: now,
+                last_cursor: self.cursor,
+                ended_with_whitespace: false,
+            });
+        }
+    }
+
+    pub fn backspace_typed(&mut self) {
+        if self.read_only {
+            return;
+        }
+        if let Some(range) = self.selection.clone() {
+            self.typing_group = None;
+            self.delete(range);
+        } else if self.cursor > 0 {
+            let range = self.cursor - 1..self.cursor;
+            self.delete_typed_at(range, true, std::time::Instant::now());
+        }
+    }
+
+    pub fn delete_forward_typed(&mut self) {
+        if self.read_only {
+            return;
+        }
+        if let Some(range) = self.selection.clone() {
+            self.typing_group = None;
+            self.delete(range);
+        } else if self.cursor < self.rope.len_chars() {
+            let range = self.cursor..self.cursor + 1;
+            self.delete_typed_at(range, false, std::time::Instant::now());
+        }
+    }
+
     pub fn insert(&mut self, pos: usize, text: &str) -> EditDelta {
         if self.read_only {
             return EditDelta {
@@ -2554,8 +2871,10 @@ impl Editor {
                 old_text: String::new(),
                 new_text: String::new(),
                 line_range: 0..0,
+                group_id: 0,
             };
         }
+        self.typing_group = None;
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(pos);
         let old_text = "".to_string();
@@ -2574,6 +2893,7 @@ impl Editor {
             old_text,
             new_text: text.to_string(),
             line_range: old_line_start..new_line_end + 1,
+            group_id: self.active_undo_group.unwrap_or(0),
         };
         
         self.push_undo(delta.clone());
@@ -2602,8 +2922,10 @@ impl Editor {
                 old_text: String::new(),
                 new_text: String::new(),
                 line_range: 0..0,
+                group_id: 0,
             };
         }
+        self.typing_group = None;
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(range.start);
         let old_text = self.rope.slice(range.clone()).to_string();
@@ -2622,6 +2944,7 @@ impl Editor {
             old_text,
             new_text: "".to_string(),
             line_range: old_line_start..old_line_start + 1, // Range after delete
+            group_id: self.active_undo_group.unwrap_or(0),
         };
         
         self.push_undo(delta.clone());
@@ -2663,60 +2986,82 @@ impl Editor {
         }
     }
 
+    fn apply_single_undo(&mut self, delta: &EditDelta) {
+        let inverse = self.invert_delta(delta);
+
+        let old_line_count = self.rope.len_lines();
+        let pos = delta.char_range.start;
+        let old_line_start = self.rope.char_to_line(pos);
+
+        self.rope.remove(delta.char_range.start..(delta.char_range.start + delta.new_text.chars().count()));
+        self.rope.insert(delta.char_range.start, &delta.old_text);
+
+        let new_line_end = self.rope.char_to_line(pos + delta.old_text.chars().count());
+        self.adjust_line_cache_for_edit(old_line_start, old_line_count);
+        self.update_line_states(old_line_start, new_line_end + 1);
+
+        self.redo_stack.push(inverse);
+        self.cursor = delta.char_range.start;
+        self.selection = None;
+        self.selection_anchor = None;
+    }
+
     pub fn undo(&mut self) -> Option<EditDelta> {
         if self.read_only {
             return None;
         }
-        if let Some(delta) = self.undo_stack.pop() {
-            let inverse = self.invert_delta(&delta);
-            
-            let old_line_count = self.rope.len_lines();
-            let pos = delta.char_range.start;
-            let old_line_start = self.rope.char_to_line(pos);
+        self.break_undo_group();
+        let first = self.undo_stack.pop()?;
+        let target_group = first.group_id;
+        self.apply_single_undo(&first);
 
-            self.rope.remove(delta.char_range.start..(delta.char_range.start + delta.new_text.chars().count()));
-            self.rope.insert(delta.char_range.start, &delta.old_text);
-            
-            let new_line_end = self.rope.char_to_line(pos + delta.old_text.chars().count());
-            self.adjust_line_cache_for_edit(old_line_start, old_line_count);
-            self.update_line_states(old_line_start, new_line_end + 1);
-
-            self.redo_stack.push(inverse);
-            self.cursor = delta.char_range.start;
-            self.selection = None;
-            self.selection_anchor = None;
-            Some(delta)
-        } else {
-            None
+        if target_group != 0 {
+            while self.undo_stack.last().map(|d| d.group_id) == Some(target_group) {
+                if let Some(next_delta) = self.undo_stack.pop() {
+                    self.apply_single_undo(&next_delta);
+                }
+            }
         }
+        Some(first)
+    }
+
+    fn apply_single_redo(&mut self, delta: &EditDelta) {
+        let inverse = self.invert_delta(delta);
+
+        let old_line_count = self.rope.len_lines();
+        let pos = delta.char_range.start;
+        let old_line_start = self.rope.char_to_line(pos);
+
+        self.rope.remove(delta.char_range.start..(delta.char_range.start + delta.new_text.chars().count()));
+        self.rope.insert(delta.char_range.start, &delta.old_text);
+
+        let new_line_end = self.rope.char_to_line(pos + delta.old_text.chars().count());
+        self.adjust_line_cache_for_edit(old_line_start, old_line_count);
+        self.update_line_states(old_line_start, new_line_end + 1);
+
+        self.undo_stack.push(inverse);
+        self.cursor = delta.char_range.start + delta.old_text.chars().count();
+        self.selection = None;
+        self.selection_anchor = None;
     }
 
     pub fn redo(&mut self) -> Option<EditDelta> {
         if self.read_only {
             return None;
         }
-        if let Some(delta) = self.redo_stack.pop() {
-            let inverse = self.invert_delta(&delta);
-            
-            let old_line_count = self.rope.len_lines();
-            let pos = delta.char_range.start;
-            let old_line_start = self.rope.char_to_line(pos);
+        self.break_undo_group();
+        let first = self.redo_stack.pop()?;
+        let target_group = first.group_id;
+        self.apply_single_redo(&first);
 
-            self.rope.remove(delta.char_range.start..(delta.char_range.start + delta.new_text.chars().count()));
-            self.rope.insert(delta.char_range.start, &delta.old_text);
-            
-            let new_line_end = self.rope.char_to_line(pos + delta.old_text.chars().count());
-            self.adjust_line_cache_for_edit(old_line_start, old_line_count);
-            self.update_line_states(old_line_start, new_line_end + 1);
-
-            self.undo_stack.push(inverse);
-            self.cursor = delta.char_range.start + delta.old_text.chars().count();
-            self.selection = None;
-            self.selection_anchor = None;
-            Some(delta)
-        } else {
-            None
+        if target_group != 0 {
+            while self.redo_stack.last().map(|d| d.group_id) == Some(target_group) {
+                if let Some(next_delta) = self.redo_stack.pop() {
+                    self.apply_single_redo(&next_delta);
+                }
+            }
         }
+        Some(first)
     }
 
     fn invert_delta(&self, delta: &EditDelta) -> EditDelta {
@@ -2725,6 +3070,7 @@ impl Editor {
             old_text: delta.new_text.clone(),
             new_text: delta.old_text.clone(),
             line_range: delta.line_range.clone(),
+            group_id: delta.group_id,
         }
     }
 
@@ -2964,6 +3310,7 @@ impl Editor {
         detected_syntax: Option<crate::syntax::SyntaxHighlighter>,
     ) {
         self.path = Some(path);
+        self.break_undo_group();
         let unchanged_since_snapshot = self.undo_stack.len() == snapshot_undo_len
             && self.content_fingerprint() == snapshot_fingerprint;
         if unchanged_since_snapshot {
@@ -3412,17 +3759,412 @@ impl Editor {
     }
 
     pub fn indent_range(&mut self, start_line: usize, end_line: usize, expand_tab: bool, tab_size: usize) {
-        let (s, e) = if start_line <= end_line { (start_line, end_line) } else { (end_line, start_line) };
-        for l in s..=e.min(self.line_count().saturating_sub(1)) {
-            self.indent_line(l, expand_tab, tab_size);
+        if self.read_only {
+            return;
         }
+        let (s, e) = if start_line <= end_line { (start_line, end_line) } else { (end_line, start_line) };
+        let last = e.min(self.line_count().saturating_sub(1));
+        self.with_undo_group(|this| {
+            for l in s..=last {
+                this.indent_line(l, expand_tab, tab_size);
+            }
+        });
     }
 
     pub fn unindent_range(&mut self, start_line: usize, end_line: usize, tab_size: usize) {
-        let (s, e) = if start_line <= end_line { (start_line, end_line) } else { (end_line, start_line) };
-        for l in s..=e.min(self.line_count().saturating_sub(1)) {
-            self.unindent_line(l, tab_size);
+        if self.read_only {
+            return;
         }
+        let (s, e) = if start_line <= end_line { (start_line, end_line) } else { (end_line, start_line) };
+        let last = e.min(self.line_count().saturating_sub(1));
+        self.with_undo_group(|this| {
+            for l in s..=last {
+                this.unindent_line(l, tab_size);
+            }
+        });
+    }
+
+    /// Returns the inclusive `(start_line, end_line)` range covered by the active selection,
+    /// or `(cursor_line, cursor_line)` when nothing is selected.
+    ///
+    /// If a selection ends exactly at column 0 of a subsequent line (e.g. triple-click or
+    /// Shift+Down line selection), that trailing line is excluded so line operations affect
+    /// only the visually highlighted lines.
+    pub fn selected_line_bounds(&self) -> (usize, usize) {
+        if let Some(range) = &self.selection {
+            if range.start < range.end {
+                let start_line = self.rope.char_to_line(range.start);
+                let mut end_line = self.rope.char_to_line(range.end);
+                if end_line > start_line && range.end == self.rope.line_to_char(end_line) {
+                    end_line -= 1;
+                }
+                return (start_line, end_line);
+            }
+        }
+        let line = self.rope.char_to_line(self.cursor.min(self.rope.len_chars()));
+        (line, line)
+    }
+
+    /// Returns `true` when the active selection spans multiple lines (or contains a newline),
+    /// indicating that pressing `Tab` should indent selected lines rather than replace text.
+    pub fn has_multiline_selection(&self) -> bool {
+        if let Some(range) = &self.selection {
+            if range.start < range.end {
+                let s_line = self.rope.char_to_line(range.start);
+                let e_line = self.rope.char_to_line(range.end);
+                return e_line > s_line;
+            }
+        }
+        false
+    }
+
+    /// Indents the active selection's lines (or current line) as a single Undo transaction,
+    /// preserving and adjusting the cursor and selection offsets.
+    pub fn indent_selection_or_line(&mut self, expand_tab: bool, tab_size: usize) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let orig_cursor = self.cursor;
+        let orig_selection = self.selection.clone();
+        let orig_anchor = self.selection_anchor;
+        let (start_line, end_line) = self.selected_line_bounds();
+        let last = end_line.min(self.line_count().saturating_sub(1));
+        let indent_text = if expand_tab {
+            " ".repeat(tab_size.max(1))
+        } else {
+            "\t".to_string()
+        };
+        let indent_chars = indent_text.chars().count();
+        let mut total_added = 0usize;
+        let mut added_before_start = 0usize;
+        let mut added_before_cursor = 0usize;
+
+        self.with_undo_group(|this| {
+            for l in start_line..=last {
+                let line_start = this.rope.line_to_char(l);
+                this.insert(line_start, &indent_text);
+                total_added += indent_chars;
+                if l == start_line {
+                    added_before_start = indent_chars;
+                }
+                if line_start <= orig_cursor + added_before_cursor {
+                    added_before_cursor += indent_chars;
+                }
+            }
+        });
+
+        if let Some(sel) = orig_selection {
+            let new_start = sel.start + added_before_start;
+            let new_end = sel.end + total_added;
+            self.selection = Some(new_start..new_end);
+            self.selection_anchor = orig_anchor.map(|a| {
+                if a <= sel.start {
+                    new_start
+                } else {
+                    new_end
+                }
+            });
+            self.cursor = if orig_cursor <= sel.start {
+                new_start
+            } else {
+                new_end
+            };
+        } else {
+            self.cursor = orig_cursor + added_before_cursor;
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        total_added > 0
+    }
+
+    /// Unindents the active selection's lines (or current line) as a single Undo transaction,
+    /// preserving and adjusting the cursor and selection offsets.
+    pub fn unindent_selection_or_line(&mut self, tab_size: usize) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let orig_cursor = self.cursor;
+        let orig_selection = self.selection.clone();
+        let orig_anchor = self.selection_anchor;
+        let (start_line, end_line) = self.selected_line_bounds();
+        let last = end_line.min(self.line_count().saturating_sub(1));
+        let tab_w = tab_size.max(1);
+
+        let mut total_removed = 0usize;
+        let mut removed_first_line = 0usize;
+        let mut removed_before_cursor = 0usize;
+        let orig_cursor_line = self.rope.char_to_line(orig_cursor.min(self.rope.len_chars()));
+        let orig_cursor_col = orig_cursor.saturating_sub(self.rope.line_to_char(orig_cursor_line));
+        let orig_sel_start_col = orig_selection
+            .as_ref()
+            .map(|s| s.start.saturating_sub(self.rope.line_to_char(start_line)))
+            .unwrap_or(0);
+
+        self.with_undo_group(|this| {
+            for l in start_line..=last {
+                let line_start = this.rope.line_to_char(l);
+                let line_str = this.rope.line(l).to_string();
+                let remove_count = if line_str.starts_with('\t') {
+                    1
+                } else {
+                    line_str.chars().take_while(|c| *c == ' ').take(tab_w).count()
+                };
+                if remove_count > 0 {
+                    this.delete(line_start..line_start + remove_count);
+                    total_removed += remove_count;
+                    if l == start_line {
+                        removed_first_line = remove_count;
+                    }
+                    if l < orig_cursor_line {
+                        removed_before_cursor += remove_count;
+                    } else if l == orig_cursor_line {
+                        removed_before_cursor += remove_count.min(orig_cursor_col);
+                    }
+                }
+            }
+        });
+
+        if total_removed == 0 {
+            self.cursor = orig_cursor;
+            self.selection = orig_selection;
+            self.selection_anchor = orig_anchor;
+            return false;
+        }
+
+        if let Some(sel) = orig_selection {
+            let start_shift = removed_first_line.min(orig_sel_start_col);
+            let new_start = sel.start.saturating_sub(start_shift);
+            let new_end = sel.end.saturating_sub(total_removed).max(new_start);
+            self.selection = Some(new_start..new_end);
+            self.selection_anchor = orig_anchor.map(|a| {
+                if a <= sel.start { new_start } else { new_end }
+            });
+            self.cursor = if orig_cursor <= sel.start { new_start } else { new_end };
+        } else {
+            self.cursor = orig_cursor.saturating_sub(removed_before_cursor);
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        true
+    }
+
+    fn preferred_newline_str(&self) -> &'static str {
+        match self.line_ending {
+            LineEnding::Crlf => "\r\n",
+            LineEnding::Cr => "\r",
+            LineEnding::Lf => "\n",
+        }
+    }
+
+    fn strip_trailing_nl(s: &str) -> (&str, Option<&str>) {
+        if let Some(stripped) = s.strip_suffix("\r\n") {
+            (stripped, Some("\r\n"))
+        } else if let Some(stripped) = s.strip_suffix('\n') {
+            (stripped, Some("\n"))
+        } else if let Some(stripped) = s.strip_suffix('\r') {
+            (stripped, Some("\r"))
+        } else {
+            (s, None)
+        }
+    }
+
+    /// Moves the current line (or all lines touched by the active selection) up by 1 line
+    /// (`Alt+Up`), preserving cursor/selection offsets as a single Undo step.
+    pub fn move_lines_up(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let (start_line, end_line) = self.selected_line_bounds();
+        if start_line == 0 {
+            return false;
+        }
+
+        let orig_cursor = self.cursor;
+        let orig_selection = self.selection.clone();
+        let orig_anchor = self.selection_anchor;
+
+        let above_line = start_line - 1;
+        let above_start = self.rope.line_to_char(above_line);
+        let block_start = self.rope.line_to_char(start_line);
+        let block_end = if end_line + 1 < self.rope.len_lines() {
+            self.rope.line_to_char(end_line + 1)
+        } else {
+            self.rope.len_chars()
+        };
+
+        let above_raw = self.rope.slice(above_start..block_start).to_string();
+        let block_raw = self.rope.slice(block_start..block_end).to_string();
+        let (above_body, above_nl) = Self::strip_trailing_nl(&above_raw);
+        let (block_body, block_nl) = Self::strip_trailing_nl(&block_raw);
+        let sep = above_nl.unwrap_or_else(|| self.preferred_newline_str());
+
+        let mut reordered = String::with_capacity(above_raw.len() + block_raw.len());
+        reordered.push_str(block_body);
+        reordered.push_str(sep);
+        reordered.push_str(above_body);
+        if let Some(nl) = block_nl {
+            reordered.push_str(nl);
+        }
+
+        let shift_up = above_raw.chars().count();
+        self.with_undo_group(|this| {
+            this.replace(above_start..block_end, &reordered);
+        });
+
+        let max_chars = self.rope.len_chars();
+        self.cursor = orig_cursor.saturating_sub(shift_up).min(max_chars);
+        self.selection = orig_selection.map(|r| {
+            let s = r.start.saturating_sub(shift_up).min(max_chars);
+            let e = r.end.saturating_sub(shift_up).min(max_chars);
+            s..e
+        });
+        self.selection_anchor = orig_anchor.map(|a| a.saturating_sub(shift_up).min(max_chars));
+        true
+    }
+
+    /// Moves the current line (or all lines touched by the active selection) down by 1 line
+    /// (`Alt+Down`), preserving cursor/selection offsets as a single Undo step.
+    pub fn move_lines_down(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let (start_line, end_line) = self.selected_line_bounds();
+        let total_lines = self.rope.len_lines();
+        let below_line = end_line + 1;
+        if below_line >= total_lines {
+            return false;
+        }
+        // Ropey reports a trailing empty line when the file ends with `\n`; don't swap past it.
+        if below_line == total_lines - 1 && self.rope.line(below_line).len_chars() == 0 {
+            return false;
+        }
+
+        let orig_cursor = self.cursor;
+        let orig_selection = self.selection.clone();
+        let orig_anchor = self.selection_anchor;
+
+        let block_start = self.rope.line_to_char(start_line);
+        let below_start = self.rope.line_to_char(below_line);
+        let below_end = if below_line + 1 < total_lines {
+            self.rope.line_to_char(below_line + 1)
+        } else {
+            self.rope.len_chars()
+        };
+
+        let block_raw = self.rope.slice(block_start..below_start).to_string();
+        let below_raw = self.rope.slice(below_start..below_end).to_string();
+        let (block_body, block_nl) = Self::strip_trailing_nl(&block_raw);
+        let (below_body, below_nl) = Self::strip_trailing_nl(&below_raw);
+        let sep = block_nl.unwrap_or_else(|| self.preferred_newline_str());
+
+        let mut reordered = String::with_capacity(block_raw.len() + below_raw.len());
+        reordered.push_str(below_body);
+        reordered.push_str(sep);
+        reordered.push_str(block_body);
+        if let Some(nl) = below_nl {
+            reordered.push_str(nl);
+        }
+
+        let shift_down = below_body.chars().count() + sep.chars().count();
+        self.with_undo_group(|this| {
+            this.replace(block_start..below_end, &reordered);
+        });
+
+        let max_chars = self.rope.len_chars();
+        self.cursor = (orig_cursor + shift_down).min(max_chars);
+        self.selection = orig_selection.map(|r| {
+            let s = (r.start + shift_down).min(max_chars);
+            let e = (r.end + shift_down).min(max_chars);
+            s..e
+        });
+        self.selection_anchor = orig_anchor.map(|a| (a + shift_down).min(max_chars));
+        true
+    }
+
+    /// Duplicates the active selection inline, or duplicates the current line directly below
+    /// (`Cmd/Ctrl+Shift+D`), as a single Undo step.
+    pub fn duplicate_line_or_selection(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
+        if let Some(range) = self.selection.clone() {
+            if range.start < range.end {
+                let text = self.rope.slice(range.clone()).to_string();
+                let len_chars = text.chars().count();
+                self.with_undo_group(|this| {
+                    this.insert(range.end, &text);
+                });
+                let new_start = range.end;
+                let new_end = range.end + len_chars;
+                self.selection_anchor = Some(new_start);
+                self.selection = Some(new_start..new_end);
+                self.cursor = new_end;
+                return true;
+            }
+        }
+
+        let line = self.rope.char_to_line(self.cursor.min(self.rope.len_chars()));
+        let line_start = self.rope.line_to_char(line);
+        let col = self.cursor.saturating_sub(line_start);
+        let line_raw = self.rope.line(line).to_string();
+        let (line_body, line_nl) = Self::strip_trailing_nl(&line_raw);
+        let sep = line_nl.unwrap_or_else(|| self.preferred_newline_str());
+
+        let insert_pos = line_start + line_body.chars().count();
+        let to_insert = format!("{}{}", sep, line_body);
+        self.with_undo_group(|this| {
+            this.insert(insert_pos, &to_insert);
+        });
+
+        let dup_line_start = insert_pos + sep.chars().count();
+        self.cursor = (dup_line_start + col.min(line_body.chars().count())).min(self.rope.len_chars());
+        self.selection = None;
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Deletes the current line or all lines touched by the active selection (`Cmd/Ctrl+Shift+K`)
+    /// as a single Undo step, clamping the cursor onto the surviving line.
+    pub fn delete_lines(&mut self) -> bool {
+        if self.read_only || self.rope.len_chars() == 0 {
+            return false;
+        }
+        let (start_line, end_line) = self.selected_line_bounds();
+        let orig_col = self.cursor.saturating_sub(self.rope.line_to_char(
+            self.rope.char_to_line(self.cursor.min(self.rope.len_chars())),
+        ));
+
+        let mut del_start = self.rope.line_to_char(start_line);
+        let del_end = if end_line + 1 < self.rope.len_lines() {
+            self.rope.line_to_char(end_line + 1)
+        } else {
+            self.rope.len_chars()
+        };
+
+        // If deleting the final line without a trailing newline, also delete the preceding newline
+        // so no stray empty line is left behind.
+        if del_end == self.rope.len_chars() && del_start > 0 {
+            let prev_line_raw = self.rope.line(start_line - 1).to_string();
+            let (_, prev_nl) = Self::strip_trailing_nl(&prev_line_raw);
+            if let Some(nl) = prev_nl {
+                del_start = del_start.saturating_sub(nl.chars().count());
+            }
+        }
+
+        if del_start >= del_end {
+            return false;
+        }
+
+        self.with_undo_group(|this| {
+            this.delete(del_start..del_end);
+        });
+
+        let target_line = start_line.min(self.line_count().saturating_sub(1));
+        let max_col = self.get_line_max_col(target_line);
+        self.cursor = self.line_col_to_char(target_line, orig_col.min(max_col));
+        self.selection = None;
+        self.selection_anchor = None;
+        true
     }
 
     pub fn toggle_case_at_cursor(&mut self) {
@@ -6170,6 +6912,169 @@ mod tests {
         assert_eq!(editor.detect_external_change(true), ExternalChangeStatus::Unchanged);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_undo_grouping_typing_word_boundaries_timeout_and_transactions() {
+        use std::time::{Duration, Instant};
+
+        let mut editor = Editor::new();
+        let t0 = Instant::now();
+
+        // 1. Typing "hello " then "world" within 600ms groups into 2 word-level Undo steps
+        for (i, ch) in "hello world".chars().enumerate() {
+            let pos = editor.cursor;
+            editor.insert_typed_at(pos, &ch.to_string(), t0 + Duration::from_millis(i as u64 * 40));
+        }
+        assert_eq!(editor.rope.to_string(), "hello world");
+        assert_eq!(editor.undo_stack.len(), 2, "Expected 2 coalesced word groups: 'hello ' and 'world'");
+
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "hello ");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "");
+        editor.redo();
+        assert_eq!(editor.rope.to_string(), "hello ");
+        editor.redo();
+        assert_eq!(editor.rope.to_string(), "hello world");
+
+        // 2. Typing pause > 600ms starts a new undo group
+        let t_pause = t0 + Duration::from_secs(2);
+        let pos = editor.cursor;
+        editor.insert_typed_at(pos, "!", t_pause);
+        assert_eq!(editor.rope.to_string(), "hello world!");
+        assert_eq!(editor.undo_stack.len(), 3);
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "hello world");
+
+        // 3. Saved boundary protection: typing after save must never mutate the saved undo entry
+        editor.saved_undo_len = editor.undo_stack.len();
+        editor.modified_since_save = false;
+        let t_after_save = t_pause + Duration::from_millis(50);
+        let pos = editor.cursor;
+        editor.insert_typed_at(pos, "x", t_after_save);
+        let pos = editor.cursor;
+        editor.insert_typed_at(pos, "y", t_after_save + Duration::from_millis(30));
+        assert!(editor.is_modified());
+        assert_eq!(editor.rope.to_string(), "hello worldxy");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "hello world");
+        assert!(!editor.is_modified(), "Undoing post-save typing group must cleanly return to saved state");
+
+        // 4. Contiguous Backspace coalescing
+        let t_bs = t_after_save + Duration::from_secs(2);
+        for i in 0..5 {
+            let c = editor.cursor;
+            editor.delete_typed_at(c - 1..c, true, t_bs + Duration::from_millis(i * 50));
+        }
+        assert_eq!(editor.rope.to_string(), "hello ");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "hello world");
+
+        // 5. Compound transaction (`with_undo_group`) undoes and redoes in a single step
+        editor.set_clean_and_test_group();
+    }
+
+    #[test]
+    fn test_tab_indent_unindent_selection_and_line_operations() {
+        let mut editor = Editor::new();
+        editor.insert(0, "alpha\nbeta\ngamma\ndelta");
+
+        // 1. Multi-line Tab indent & Shift+Tab unindent preserving selection + 1-step Undo
+        let line1_start = editor.rope.line_to_char(1);
+        let line2_end = editor.rope.line_to_char(3); // ends at col 0 of line 3 -> selects lines 1..=2
+        editor.selection = Some(line1_start..line2_end);
+        editor.cursor = line2_end;
+        assert!(editor.has_multiline_selection());
+        assert_eq!(editor.selected_line_bounds(), (1, 2));
+
+        assert!(editor.indent_selection_or_line(true, 4));
+        assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
+        assert!(editor.selection.is_some());
+
+        // Single undo reverts BOTH indented lines at once
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
+        editor.redo();
+        assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
+
+        // Shift+Tab unindents both lines in 1 undoable step
+        editor.selection = Some(editor.rope.line_to_char(1)..editor.rope.line_to_char(3));
+        assert!(editor.unindent_selection_or_line(4));
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
+        editor.redo();
+
+        // 2. Move line up & down (including final line without trailing newline)
+        editor.selection = None;
+        editor.cursor = editor.rope.line_to_char(3) + 2; // "de|lta"
+        assert!(editor.move_lines_up());
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ndelta\ngamma");
+        assert_eq!(editor.char_to_line_col(editor.cursor), (2, 2));
+        // Move back down
+        assert!(editor.move_lines_down());
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
+        // Cannot move past bottom or top
+        assert!(!editor.move_lines_down());
+        editor.cursor = 0;
+        assert!(!editor.move_lines_up());
+
+        // Multi-line move up/down with Japanese text
+        let mut jp = Editor::new();
+        jp.insert(0, "一行目\n二行目\n三行目\n");
+        jp.selection = Some(jp.rope.line_to_char(1)..jp.rope.line_to_char(3));
+        jp.cursor = jp.rope.line_to_char(3);
+        assert!(jp.move_lines_up());
+        assert_eq!(jp.rope.to_string(), "二行目\n三行目\n一行目\n");
+        jp.undo();
+        assert_eq!(jp.rope.to_string(), "一行目\n二行目\n三行目\n");
+
+        // 3. Duplicate line & duplicate selection
+        editor.selection = None;
+        editor.cursor = editor.rope.line_to_char(1) + 2; // "be|ta"
+        assert!(editor.duplicate_line_or_selection());
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\nbeta\ngamma\ndelta");
+        assert_eq!(editor.char_to_line_col(editor.cursor), (2, 2));
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
+
+        // Inline selection duplicate
+        editor.selection = Some(0..5); // "alpha"
+        editor.cursor = 5;
+        assert!(editor.duplicate_line_or_selection());
+        assert_eq!(editor.rope.to_string(), "alphaalpha\nbeta\ngamma\ndelta");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
+
+        // 4. Delete line (middle and final line without trailing newline)
+        editor.selection = None;
+        editor.cursor = editor.rope.line_to_char(1);
+        assert!(editor.delete_lines());
+        assert_eq!(editor.rope.to_string(), "alpha\ngamma\ndelta");
+        editor.cursor = editor.rope.line_to_char(2);
+        assert!(editor.delete_lines());
+        assert_eq!(editor.rope.to_string(), "alpha\ngamma");
+        editor.undo();
+        assert_eq!(editor.rope.to_string(), "alpha\ngamma\ndelta");
+    }
+}
+
+#[cfg(test)]
+impl Editor {
+    fn set_clean_and_test_group(&mut self) {
+        let mut e = Editor::new();
+        e.insert(0, "a\nb\nc");
+        e.saved_undo_len = e.undo_stack.len();
+        e.modified_since_save = false;
+        e.indent_range(0, 2, true, 2);
+        assert_eq!(e.rope.to_string(), "  a\n  b\n  c");
+        assert!(e.is_modified());
+        e.undo();
+        assert_eq!(e.rope.to_string(), "a\nb\nc");
+        assert!(!e.is_modified(), "Undoing a grouped indent_range must restore clean saved state");
+        e.redo();
+        assert_eq!(e.rope.to_string(), "  a\n  b\n  c");
     }
 }
 

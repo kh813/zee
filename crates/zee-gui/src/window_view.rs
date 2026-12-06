@@ -2317,13 +2317,15 @@ impl WindowView {
                 self.workspace.update(cx, |w, cx| {
                     let vi_mode = w.config.vi_mode;
                     if let Some(editor) = w.active_editor_mut() {
-                        if editor.vi_mode == zee_core::ViMode::VisualBlock {
-                            editor.delete_visual_block();
-                            editor.vi_mode = if vi_mode { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
-                        } else if let Some(range) = editor.selection.clone() {
-                            editor.delete(range);
-                        }
-                        editor.insert(editor.cursor, &text);
+                        editor.with_undo_group(|ed| {
+                            if ed.vi_mode == zee_core::ViMode::VisualBlock {
+                                ed.delete_visual_block();
+                                ed.vi_mode = if vi_mode { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
+                            } else if let Some(range) = ed.selection.clone() {
+                                ed.delete(range);
+                            }
+                            ed.insert(ed.cursor, &text);
+                        });
                     }
                     cx.notify();
                 });
@@ -2357,6 +2359,66 @@ impl WindowView {
         self.workspace.update(cx, |w, cx| {
             if let Some(editor) = w.active_editor_mut() {
                 editor.toggle_comment();
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.find_panel.read(cx).has_focus(window) {
+            return;
+        }
+        self.workspace.update(cx, |w, cx| {
+            if let Some(editor) = w.active_editor_mut() {
+                if editor.move_lines_up() {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.find_panel.read(cx).has_focus(window) {
+            return;
+        }
+        self.workspace.update(cx, |w, cx| {
+            if let Some(editor) = w.active_editor_mut() {
+                if editor.move_lines_down() {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_duplicate_line(&mut self, _: &DuplicateLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.find_panel.read(cx).has_focus(window) {
+            return;
+        }
+        self.workspace.update(cx, |w, cx| {
+            if let Some(editor) = w.active_editor_mut() {
+                if editor.duplicate_line_or_selection() {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.find_panel.read(cx).has_focus(window) {
+            return;
+        }
+        self.workspace.update(cx, |w, cx| {
+            if let Some(editor) = w.active_editor_mut() {
+                if editor.delete_lines() {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
+                }
             }
             cx.notify();
         });
@@ -3415,6 +3477,10 @@ impl Render for WindowView {
             .on_action(cx.listener(Self::handle_paste))
             .on_action(cx.listener(Self::handle_select_all))
             .on_action(cx.listener(Self::handle_toggle_comment))
+            .on_action(cx.listener(Self::handle_move_line_up))
+            .on_action(cx.listener(Self::handle_move_line_down))
+            .on_action(cx.listener(Self::handle_duplicate_line))
+            .on_action(cx.listener(Self::handle_delete_line))
             .on_action(cx.listener(Self::handle_format_document))
             .on_action(cx.listener(Self::handle_sort_lines))
             .on_action(cx.listener(Self::handle_find))

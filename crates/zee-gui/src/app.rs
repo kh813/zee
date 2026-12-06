@@ -64,6 +64,12 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-/", ToggleComment {}, None),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-d", DuplicateLine {}, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-k", DeleteLine {}, None),
+        KeyBinding::new("alt-up", MoveLineUp {}, None),
+        KeyBinding::new("alt-down", MoveLineDown {}, None),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-,", OpenSettings {}, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-=", ZoomIn {}, None),
@@ -140,6 +146,10 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", ToggleComment {}, None),
         #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-d", DuplicateLine {}, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-k", DeleteLine {}, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-,", OpenSettings {}, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-=", ZoomIn {}, None),
@@ -196,6 +206,10 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
             "replace" => Some(KeyBinding::new(key.as_str(), Replace {}, None)),
             "select_all" => Some(KeyBinding::new(key.as_str(), SelectAll {}, None)),
             "toggle_comment" => Some(KeyBinding::new(key.as_str(), ToggleComment {}, None)),
+            "move_line_up" => Some(KeyBinding::new(key.as_str(), MoveLineUp {}, None)),
+            "move_line_down" => Some(KeyBinding::new(key.as_str(), MoveLineDown {}, None)),
+            "duplicate_line" => Some(KeyBinding::new(key.as_str(), DuplicateLine {}, None)),
+            "delete_line" => Some(KeyBinding::new(key.as_str(), DeleteLine {}, None)),
             "next_tab" => Some(KeyBinding::new(key.as_str(), NextTab {}, None)),
             "prev_tab" => Some(KeyBinding::new(key.as_str(), PrevTab {}, None)),
             "reopen_closed_tab" => Some(KeyBinding::new(key.as_str(), ReopenClosedTab {}, None)),
@@ -1588,6 +1602,7 @@ actions!(zee, [
 
     // Edit
     Undo, Redo, Cut, Copy, Paste, Find, Replace, ProjectSearch, SelectAll, ToggleComment,
+    MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine,
     ConvertTabsToSpaces, ConvertSpacesToTabs,
     FormatDocument, SortLines,
     // Tabs

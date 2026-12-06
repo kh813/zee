@@ -847,9 +847,14 @@ zee-gui/src/
 - **Find / Replace Panel**:
   - Modern floating / inline toolbar with rounded input fields, focus rings, blinking caret at exact cursor position, selection highlight, and placeholders.
   - Full UTF-16 IME (Japanese / CJK) composition & candidate window positioning via `EntityInputHandler`, cursor navigation (`Left`/`Right`/`Home`/`End`/`Delete`/`Backspace`), and `Cmd/Ctrl+A/C/X/V` clipboard routing.
-  - Opening `Find` prefills the Find input with the active editor's single-line selection when present.
-  - Styled toggle buttons for Match Case (`Aa`), Whole Word (`\b`), and Regex (`.*`).
-  - Search count badge (`3 of 12`) and navigation action buttons.
+  - Opening `Find` prefills the Find input with the active editor's single-line selection when present; opening `Replace` with a multi-line selection auto-enables **In Selection (`Sel`)** scoping.
+  - Styled toggle buttons for Match Case (`Aa`), Whole Word (`\b`), Regex (`.*`), and In Selection (`Sel`).
+  - Inline red regex syntax error badge (`Regex error: ...`) and border highlight when an invalid regex is entered.
+  - Search count badge (`3 of 12`) and navigation action buttons; `Replace All` executes as a single atomic Undo transaction.
+- **Editing & Undo Ergonomics (GUI & TUI)**:
+  - Word-level interactive typing/backspace Undo grouping (breaking on word boundaries, newlines, cursor jumps, saves, or 600ms pauses) and atomic compound Undo transactions for multi-step operations.
+  - Multi-line `Tab` indent and `Shift+Tab` (`BackTab`) unindent preserving selection offsets.
+  - Standard line manipulation shortcuts: Move Line Up/Down (`Alt+Up`/`Alt+Down`), Duplicate Line/Selection (`Cmd/Ctrl+Shift+D`), and Delete Line(s) (`Cmd/Ctrl+Shift+K`).
 - **Modal Dialogs (About, Go to Line, Fuzzy Finder, Project Search, Unsaved Changes, External Change, File Operations, Plugin Manager, Google Drive)**:
   - Centered modern modal cards with rounded corners (`rounded-xl`), backdrop blur/dim, and elevated drop shadows.
   - All text-accepting modal dialogs support full UTF-16 IME (Japanese / CJK) composition, cursor navigation, selection, and clipboard editing (`Cmd/Ctrl+A/C/X/V`).

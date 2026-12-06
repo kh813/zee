@@ -3484,14 +3484,22 @@ impl App {
                 }
             }
             KeyCode::Up => {
-                if self.config.word_wrap {
+                if key.modifiers.contains(KeyModifiers::ALT) {
+                    if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                        buffer.move_lines_up();
+                    }
+                } else if self.config.word_wrap {
                     self.move_cursor_vup(extend_selection);
                 } else if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     buffer.move_cursor_up(extend_selection);
                 }
             }
             KeyCode::Down => {
-                if self.config.word_wrap {
+                if key.modifiers.contains(KeyModifiers::ALT) {
+                    if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                        buffer.move_lines_down();
+                    }
+                } else if self.config.word_wrap {
                     self.move_cursor_vdown(extend_selection);
                 } else if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     buffer.move_cursor_down(extend_selection);
@@ -3534,28 +3542,25 @@ impl App {
                     }
 
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                        let s = c.to_string();
                         if let Some(selection) = buffer.selection.take() {
-                            buffer.delete(selection);
+                            buffer.with_undo_group(|b| {
+                                b.delete(selection);
+                                b.insert(b.cursor, &s);
+                            });
+                        } else {
+                            buffer.insert_typed(buffer.cursor, &s);
                         }
-                        buffer.insert(buffer.cursor, &c.to_string());
                     }
                 }
             KeyCode::Backspace => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if let Some(selection) = buffer.selection.take() {
-                        buffer.delete(selection);
-                    } else if buffer.cursor > 0 {
-                        buffer.delete((buffer.cursor - 1)..buffer.cursor);
-                    }
+                    buffer.backspace_typed();
                 }
             }
             KeyCode::Delete => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if let Some(selection) = buffer.selection.take() {
-                        buffer.delete(selection);
-                    } else if buffer.cursor < buffer.rope.len_chars() {
-                        buffer.delete(buffer.cursor..(buffer.cursor + 1));
-                    }
+                    buffer.delete_forward_typed();
                 }
             }
             KeyCode::Enter => {
@@ -3566,11 +3571,25 @@ impl App {
             KeyCode::Tab => {
                 let tab_size = self.config.tab_size.max(1);
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if let Some(selection) = buffer.selection.take() {
-                        buffer.delete(selection);
+                    if buffer.has_multiline_selection() {
+                        buffer.indent_selection_or_line(true, tab_size);
+                    } else {
+                        let indent = " ".repeat(tab_size);
+                        if let Some(selection) = buffer.selection.take() {
+                            buffer.with_undo_group(|b| {
+                                b.delete(selection);
+                                b.insert(b.cursor, &indent);
+                            });
+                        } else {
+                            buffer.insert_typed(buffer.cursor, &indent);
+                        }
                     }
-                    let indent = " ".repeat(tab_size);
-                    buffer.insert(buffer.cursor, &indent);
+                }
+            }
+            KeyCode::BackTab => {
+                let tab_size = self.config.tab_size.max(1);
+                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                    buffer.unindent_selection_or_line(tab_size);
                 }
             }
             _ => {}
@@ -10918,6 +10937,35 @@ mod tests {
             !has_save_cleanup,
             "Save-time cleanup toggles belong in Settings dialog, not the File menu"
         );
+    }
+
+    #[test]
+    fn test_tui_tab_shift_tab_indent_and_alt_move_lines() {
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        app.config.tab_size = 4;
+        app.config.expand_tab = true;
+        {
+            let b = &mut app.buffers[0];
+            b.insert(0, "one\ntwo\nthree\n");
+            b.selection = Some(b.rope.line_to_char(0)..b.rope.line_to_char(2));
+            b.cursor = b.rope.line_to_char(2);
+        }
+
+        // Tab with multi-line selection indents lines 0..=1
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.buffers[0].rope.to_string(), "    one\n    two\nthree\n");
+
+        // Shift+Tab (BackTab) unindents lines 0..=1
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.buffers[0].rope.to_string(), "one\ntwo\nthree\n");
+
+        // Alt+Down moves selected lines 0..=1 down below line 2
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.buffers[0].rope.to_string(), "three\none\ntwo\n");
+
+        // Alt+Up moves them back up
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.buffers[0].rope.to_string(), "one\ntwo\nthree\n");
     }
 }
 

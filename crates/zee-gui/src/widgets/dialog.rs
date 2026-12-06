@@ -1022,25 +1022,31 @@ impl Dialog {
             event.keystroke.modifiers.control
         };
 
-        // Clipboard & Select-All shortcuts on both macOS and Windows/Linux
+        // Clipboard & Select-All shortcuts on both macOS and Windows/Linux.
+        // Always stop propagation so macOS global keybindings (Cmd+A/C/X/V -> WindowView)
+        // never fire a duplicate action after the dialog already handled the keystroke.
         if primary_mod && self.accepts_text_input() {
             match event.keystroke.key.as_str() {
                 "a" => {
                     self.handle_select_all(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "c" => {
                     self.handle_copy(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "x" => {
                     self.handle_cut(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.handle_paste(&text, cx);
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 _ => {}

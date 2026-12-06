@@ -3689,7 +3689,7 @@ impl EntityInputHandler for EditorView {
                     ed.insert(ed.cursor, text);
                 });
             } else {
-                editor.insert_with_auto_close(text, auto_close);
+                editor.insert_with_auto_close(text, auto_close && !self.pending_r);
             }
             editor.ensure_cursor_visible(30, 80, word_wrap);
             self.preedit_text = None;
@@ -4547,8 +4547,8 @@ impl EditorView {
     }
 
     /// Renders subtle rounded highlight boxes behind matching bracket pairs (`()`, `[]`, `{}`)
-    /// measured via [`Self::measure_cursor_in_visual_line`] so alignment stays pixel-exact across
-    /// ASCII, CJK, and wrapped visual lines.
+    /// measured via a single [`Self::layout_visual_line`] call per visible row so alignment stays
+    /// pixel-exact across ASCII, CJK, and wrapped visual lines without redundant text shaping.
     #[allow(clippy::too_many_arguments)]
     fn render_matching_bracket_highlights(
         &self,
@@ -4563,39 +4563,41 @@ impl EditorView {
         let Some((pos_a, pos_b)) = matching_brackets else {
             return Vec::new();
         };
+        let mut cols_on_row = Vec::new();
+        for (b_line, b_col) in [pos_a, pos_b] {
+            if b_line == line_idx && b_col >= range.start && b_col < range.end {
+                cols_on_row.push(b_col);
+            }
+        }
+        if cols_on_row.is_empty() {
+            return Vec::new();
+        }
+
+        let (v_text, layout) = self.layout_visual_line(line_idx, range, line_str, workspace, editor, window);
         let theme = &workspace.theme;
         let line_height = px(workspace.config.line_height);
         let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
         let bg = with_alpha(accent, 0.20);
         let border = with_alpha(accent, 0.72);
 
-        let mut elements = Vec::new();
-        for (b_line, b_col) in [pos_a, pos_b] {
-            if b_line == line_idx && b_col >= range.start && b_col < range.end {
-                let (bx, bw) = self.measure_cursor_in_visual_line(
-                    line_idx,
-                    b_col,
-                    range,
-                    line_str,
-                    workspace,
-                    editor,
-                    window,
-                );
-                let w = bw.unwrap_or(self.ascii_width_px).max(4.0);
-                elements.push(
-                    div()
-                        .absolute()
-                        .top(px(1.0))
-                        .left(px(bx))
-                        .w(px(w))
-                        .h(line_height - px(2.0))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .rounded_xs()
-                        .into_any_element(),
-                );
-            }
+        let mut elements = Vec::with_capacity(cols_on_row.len());
+        for b_col in cols_on_row {
+            let v_char_idx = b_col.saturating_sub(range.start);
+            let (bx, bw) = Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx);
+            let w = bw.unwrap_or(self.ascii_width_px).max(4.0);
+            elements.push(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(bx))
+                    .w(px(w))
+                    .h(line_height - px(2.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .rounded_xs()
+                    .into_any_element(),
+            );
         }
         elements
     }
@@ -4604,10 +4606,11 @@ impl EditorView {
     /// `config.show_whitespace` is enabled:
     /// - ASCII space (` `): subtle centered dot
     /// - Full-width Japanese space (`　`, U+3000): subtle hollow square
-    /// - Tab (`\t`): subtle right-pointing indicator bar
+    /// - Tab (`\t`): subtle right-pointing indicator (`→`)
     /// - End-of-line (`\n` / `\r\n` / `\r`): subtle `↵` / `␍↵` glyph after the line end
     ///
-    /// Drawn strictly as an overlay so `StyledText` glyph shaping and cursor alignment never drift.
+    /// Lays out the visual line at most ONCE per row and reuses `cursor_metrics_from_layout`
+    /// for every whitespace marker so rendering stays fast and cursor alignment never drifts.
     #[allow(clippy::too_many_arguments)]
     fn render_whitespace_overlays(
         &self,
@@ -4620,6 +4623,16 @@ impl EditorView {
         editor: &zee_core::buffer::Editor,
         window: &Window,
     ) -> Vec<AnyElement> {
+        let (_, _, v_text_slice) = Self::slice_visual_line(line_str, range);
+        let has_ws_chars = v_text_slice
+            .chars()
+            .any(|c| c == ' ' || c == '\t' || c == '\u{3000}');
+        let has_eol = is_last_vrow && eol_marker.is_some();
+        if !has_ws_chars && !has_eol {
+            return Vec::new();
+        }
+
+        let (v_text, layout) = self.layout_visual_line(line_idx, range, line_str, workspace, editor, window);
         let theme = &workspace.theme;
         let line_height_val = workspace.config.line_height;
         let line_height = px(line_height_val);
@@ -4628,21 +4641,12 @@ impl EditorView {
         let fullwidth_color = with_alpha(fg, 0.44);
 
         let mut elements = Vec::new();
-        let (_, _, v_text) = Self::slice_visual_line(line_str, range);
-        let mut char_col = range.start;
+        let mut v_char_idx = 0usize;
 
         for ch in v_text.chars() {
             match ch {
                 ' ' => {
-                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
-                        line_idx,
-                        char_col,
-                        range,
-                        line_str,
-                        workspace,
-                        editor,
-                        window,
-                    );
+                    let (cx_px, cw_opt) = Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx);
                     let cell_w = cw_opt.unwrap_or(self.ascii_width_px).max(4.0);
                     let dot = 2.5_f32;
                     elements.push(
@@ -4658,15 +4662,7 @@ impl EditorView {
                     );
                 }
                 '\u{3000}' => {
-                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
-                        line_idx,
-                        char_col,
-                        range,
-                        line_str,
-                        workspace,
-                        editor,
-                        window,
-                    );
+                    let (cx_px, cw_opt) = Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx);
                     let cell_w = cw_opt.unwrap_or(self.cjk_width_px).max(8.0);
                     let box_h = (workspace.config.font_size * 0.78).max(8.0);
                     let pad = 2.0_f32;
@@ -4684,15 +4680,7 @@ impl EditorView {
                     );
                 }
                 '\t' => {
-                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
-                        line_idx,
-                        char_col,
-                        range,
-                        line_str,
-                        workspace,
-                        editor,
-                        window,
-                    );
+                    let (cx_px, cw_opt) = Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx);
                     let cell_w = cw_opt
                         .unwrap_or(self.ascii_width_px * workspace.config.tab_size.max(1) as f32)
                         .max(8.0);
@@ -4713,20 +4701,12 @@ impl EditorView {
                 }
                 _ => {}
             }
-            char_col += 1;
+            v_char_idx += 1;
         }
 
         if is_last_vrow {
             if let Some(eol) = eol_marker {
-                let (eol_x, _) = self.measure_cursor_in_visual_line(
-                    line_idx,
-                    char_col,
-                    range,
-                    line_str,
-                    workspace,
-                    editor,
-                    window,
-                );
+                let (eol_x, _) = Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx);
                 elements.push(
                     div()
                         .absolute()

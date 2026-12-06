@@ -5975,6 +5975,36 @@ mod tests {
             install_sh.contains("CFBundleShortVersionString") && install_sh.contains("PlistBuddy"),
             "scripts/install-local-app.sh must sync Info.plist version before codesign"
         );
+
+        // 5. Audit regression guards:
+        //    - FindPanel & Dialog clipboard shortcuts must call cx.stop_propagation() to prevent
+        //      macOS double-paste / double-cut via WindowView global actions.
+        //    - EditorView::replace_text_in_range must disable auto-close during Vi `pending_r`.
+        //    - render_whitespace_overlays must lay out each line once (using cursor_metrics_from_layout)
+        //      rather than re-shaping per space character.
+        //    - WindowView::handle_save pre-save check must guard against tab switches via editor_id.
+        let fp_src = include_str!("widgets/find_panel.rs").replace("\r\n", "\n");
+        let dlg_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(
+            fp_src.matches("cx.stop_propagation();").count() >= 4,
+            "FindPanel clipboard shortcuts (Cmd/Ctrl+A/C/X/V) must stop propagation to prevent macOS double-paste"
+        );
+        assert!(
+            dlg_src.contains("self.handle_paste(&text, cx);\n                    }\n                    cx.stop_propagation();"),
+            "Dialog clipboard shortcuts must stop propagation to prevent macOS double-paste"
+        );
+        assert!(
+            ev_src.contains("editor.insert_with_auto_close(text, auto_close && !self.pending_r)"),
+            "EditorView must suppress auto-close brackets during Vi `r` (pending_r) char replace"
+        );
+        assert!(
+            ev_src.contains("Self::cursor_metrics_from_layout(&v_text, &layout, v_char_idx)"),
+            "render_whitespace_overlays must reuse a single LineLayout per visual row"
+        );
+        assert!(
+            wv_src.contains("let still_active = view\n                            .workspace\n                            .read(cx)\n                            .active_editor()\n                            .map(|e| e.id)\n                            == Some(editor_id);"),
+            "WindowView::handle_save background conflict callback must verify editor_id is still active"
+        );
     }
 }
 

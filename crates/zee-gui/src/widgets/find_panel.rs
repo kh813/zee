@@ -409,6 +409,7 @@ impl FindPanel {
             "a" => {
                 self.active_field = field;
                 self.input_for_field_mut(field).select_all();
+                cx.stop_propagation();
                 cx.notify();
                 true
             }
@@ -417,6 +418,7 @@ impl FindPanel {
                 if let Some(text) = self.input_for_field(field).copy_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+                cx.stop_propagation();
                 true
             }
             "x" => {
@@ -428,6 +430,7 @@ impl FindPanel {
                     }
                     cx.notify();
                 }
+                cx.stop_propagation();
                 true
             }
             "v" => {
@@ -439,6 +442,7 @@ impl FindPanel {
                     }
                     cx.notify();
                 }
+                cx.stop_propagation();
                 true
             }
             _ => false,

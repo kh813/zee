@@ -1612,6 +1612,16 @@ impl WindowView {
                         })
                         .await;
                     let _ = this.update(&mut cx, |view, cx| {
+                        // Guard against tab switches while the background disk stat was in flight.
+                        let still_active = view
+                            .workspace
+                            .read(cx)
+                            .active_editor()
+                            .map(|e| e.id)
+                            == Some(editor_id);
+                        if !still_active {
+                            return;
+                        }
                         if let zee_core::buffer::ExternalChangeStatus::Modified(disk_snapshot) = status {
                             let filename = path.to_string_lossy().into_owned();
                             view.show_dialog(

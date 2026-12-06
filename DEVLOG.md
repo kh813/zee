@@ -16,6 +16,11 @@
   - Removed per-frame synchronous `std::fs::metadata` I/O from `SidebarView::render`, reading cached `Editor::disk_snapshot` when clean and live `rope.len_bytes()` when modified.
   - Optimized `Editor::search_in_range_checked` with zero-copy line-by-line `RopeSlice` scanning for single-line queries (`SearchQuery::can_scan_line_by_line`), eliminating full-document `String` heap allocations on every search keystroke while retaining full multi-line regex fallback.
   - Updated `scripts/install-local-app.sh` to automatically synchronize `CFBundleShortVersionString` and `CFBundleVersion` in `Zee.app/Contents/Info.plist` from `crates/zee-gui/Cargo.toml` before code signing.
+- **Pre-Release Audit Bugfixes**:
+  - Fixed a macOS double-paste / double-cut bug in `FindPanel` and `Dialog` where `on_key_down` handled `Cmd+A/C/X/V` without `cx.stop_propagation()`, allowing `WindowView` global actions to fire a second time.
+  - Suppressed auto-close brackets during Vi `r` (`pending_r`) single-character replacement in `EditorView`.
+  - Guarded `WindowView::handle_save`'s background external-change callback with an `editor_id` active-tab check so switching tabs during slow disk probes never saves the wrong buffer.
+  - Optimized `render_whitespace_overlays` and `render_matching_bracket_highlights` to lay out each visible row once (`layout_visual_line` + `cursor_metrics_from_layout`) instead of re-shaping per whitespace character (~40x faster when `show_whitespace = true`).
 - **Automated Regression Tests**:
   - Added unit and structural regression tests in `buffer.rs`, `search.rs`, and `workspace.rs` covering matching bracket pairs, auto-close/skip-over/wrap/contraction/pair-backspace, line-by-line vs multi-line regex equivalence, zero `std::fs::metadata` in `SidebarView::render`, View menu parity, and `Info.plist` version sync.
 

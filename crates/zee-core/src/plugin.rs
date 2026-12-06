@@ -2171,6 +2171,33 @@ new = "Nova"
         assert!(bad_details.contains("Invalid commit hash"));
 
         // 5. After init: root menu has repo actions & NO init_snapshot; file menu toggles ignore/unignore
+        // Regression guard: even if caller passes stale `is_repo: false`, `git-easy` MUST inspect
+        // live `.git` presence and NEVER return `init_snapshot` for an already-initialized folder!
+        let stale_root_ctx = VcsActionContext {
+            is_repo: false,
+            ..root_uninit_custom.clone()
+        };
+        let a_stale_root = vcs.vcs_actions(&stale_root_ctx).unwrap();
+        assert!(
+            !a_stale_root.iter().any(|a| a.id == "init_snapshot"),
+            "Already-initialized .git folder must NEVER offer init_snapshot even with stale ctx.is_repo=false"
+        );
+        assert!(a_stale_root.iter().any(|a| a.id == "snapshot"));
+
+        let stale_file_ctx = VcsActionContext {
+            root: root_str.clone(),
+            target_path: note_str.clone(),
+            is_root: false,
+            is_dir: false,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "ja".to_string(),
+        };
+        let a_stale_file = vcs.vcs_actions(&stale_file_ctx).unwrap();
+        assert!(!a_stale_file.iter().any(|a| a.id == "init_snapshot"));
+        assert!(a_stale_file.iter().any(|a| a.id == "add_file"));
+        assert!(a_stale_file.iter().any(|a| a.id == "ignore_file"));
+
         let a_repo_root = vcs.vcs_actions(&root_repo).unwrap();
         assert!(!a_repo_root.iter().any(|a| a.id == "init_snapshot"));
         assert!(a_repo_root.iter().any(|a| a.id == "snapshot"));

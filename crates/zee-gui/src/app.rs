@@ -283,12 +283,20 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     app.on_action(move |_: &Open, cx| {
         let config = config_open.clone();
         let i18n = i18n_open.clone();
+        let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
         cx.spawn(|cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let files = rfd::AsyncFileDialog::new().pick_files().await;
-                if let Some(files) = files {
-                    let paths: Vec<_> = files.into_iter().map(|f| f.path().to_path_buf()).collect();
+                let chosen = match path_receiver.await {
+                    Ok(Ok(paths)) => paths,
+                    _ => None,
+                };
+                if let Some(paths) = chosen {
                     cx.update(|cx| {
                         let theme_to_use = resolve_theme(&config, cx.window_appearance());
                         cx.open_window(default_window_options(cx), move |window, cx| {

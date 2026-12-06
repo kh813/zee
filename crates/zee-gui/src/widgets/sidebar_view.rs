@@ -130,8 +130,7 @@ impl SidebarView {
             )
         };
         let is_root = path == root_path;
-        let caps = resolve_sidebar_context_vcs_capabilities(is_root, has_custom_root, is_repo);
-        let should_query_vcs = vcs_source.is_some() && (caps.can_init || caps.can_repo_actions);
+        let should_query_vcs = vcs_source.is_some();
 
         self.context_menu = Some(SidebarContextMenu {
             path: path.clone(),
@@ -145,45 +144,78 @@ impl SidebarView {
         cx.notify();
 
         if let Some(vcs) = vcs_source {
-            if should_query_vcs {
-                let action_ctx = zee_core::vcs::VcsActionContext {
-                    root: root_path.to_string_lossy().into_owned(),
-                    target_path: path.to_string_lossy().into_owned(),
-                    is_root,
-                    is_dir,
-                    has_custom_root,
-                    is_repo,
-                    lang,
-                };
-                let bg_executor = cx.background_executor().clone();
-                let allow_init = caps.can_init;
-                cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let mut cx = cx.clone();
-                    async move {
-                        let actions = bg_executor
-                            .spawn(async move {
-                                vcs.vcs_actions(&action_ctx).unwrap_or_default()
-                            })
-                            .await;
-                        // Host-side safety guard: never expose `init_snapshot` outside an
-                        // uninitialized custom workspace root even if a third-party plugin returns it.
-                        let filtered: Vec<_> = actions
-                            .into_iter()
-                            .filter(|item| allow_init || item.id != "init_snapshot")
-                            .collect();
-                        let _ = this_weak.update(&mut cx, |view, cx| {
-                            if let Some(menu) = view.context_menu.as_mut() {
-                                if menu.generation == gen {
-                                    menu.vcs_actions = filtered;
-                                    menu.vcs_loading = false;
-                                    cx.notify();
-                                }
+            let root_for_bg = root_path.clone();
+            let path_for_bg = path;
+            let bg_executor = cx.background_executor().clone();
+            cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut cx = cx.clone();
+                async move {
+                    let (live_status, filtered) = bg_executor
+                        .spawn(async move {
+                            // Always probe live VCS repo state off the UI thread so right-clicking
+                            // an already-initialized `.git` folder (or one initialized externally)
+                            // never displays a stale `git init` option or omits repo actions.
+                            let live_status = vcs.vcs_status(&root_for_bg, 50).ok();
+                            let live_is_repo = live_status
+                                .as_ref()
+                                .map(|s| s.is_repo)
+                                .unwrap_or(is_repo);
+                            let live_caps = resolve_sidebar_context_vcs_capabilities(
+                                is_root,
+                                has_custom_root,
+                                live_is_repo,
+                            );
+                            if !live_caps.can_init && !live_caps.can_repo_actions {
+                                return (live_status, Vec::new());
                             }
-                        });
-                    }
-                })
-                .detach();
-            }
+                            let action_ctx = zee_core::vcs::VcsActionContext {
+                                root: root_for_bg.to_string_lossy().into_owned(),
+                                target_path: path_for_bg.to_string_lossy().into_owned(),
+                                is_root,
+                                is_dir,
+                                has_custom_root,
+                                is_repo: live_is_repo,
+                                lang,
+                            };
+                            let actions = vcs.vcs_actions(&action_ctx).unwrap_or_default();
+                            // Host-side safety guard: never expose `init_snapshot` outside an
+                            // uninitialized custom workspace root even if a third-party plugin returns it.
+                            let allow_init = live_caps.can_init;
+                            let filtered: Vec<_> = actions
+                                .into_iter()
+                                .filter(|item| allow_init || item.id != "init_snapshot")
+                                .collect();
+                            (live_status, filtered)
+                        })
+                        .await;
+
+                    let _ = this_weak.update(&mut cx, |view, cx| {
+                        if let Some(status) = live_status {
+                            let needs_sync = {
+                                let ws = view.workspace.read(cx);
+                                ws.file_tree.root_path == root_path
+                                    && (ws.vcs_is_repo != status.is_repo
+                                        || ws.vcs_branch != status.branch
+                                        || ws.vcs_commits != status.commits)
+                            };
+                            if needs_sync {
+                                view.workspace.update(cx, |w, cx| {
+                                    w.set_vcs_status(status);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        if let Some(menu) = view.context_menu.as_mut() {
+                            if menu.generation == gen {
+                                menu.vcs_actions = filtered;
+                                menu.vcs_loading = false;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
         }
     }
 
@@ -703,7 +735,13 @@ impl SidebarView {
                     .child(badge)
             }));
 
-        if items.is_empty() {
+        // Exclude the root_node itself from the flattened list since `root_row` renders it at top.
+        let child_items: Vec<FlatFileItem> = items
+            .into_iter()
+            .filter(|item| item.path != root_path)
+            .collect();
+
+        if child_items.is_empty() {
             return div()
                 .min_w_full()
                 .flex()
@@ -726,11 +764,11 @@ impl SidebarView {
             .flex_col()
             .child(root_row)
             .children(
-                items.into_iter().map(|item| {
+                child_items.into_iter().map(|item| {
                     let path = item.path.clone();
                     let is_dir = item.is_dir;
                     let is_current = active_path.is_some_and(|p| *p == item.path);
-                    let depth_px = px((item.depth as f32) * 14.0 + 8.0);
+                    let depth_px = px((item.depth.saturating_sub(1) as f32) * 14.0 + 8.0);
 
                     let item_fg = if is_current {
                         active_fg

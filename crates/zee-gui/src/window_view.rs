@@ -105,6 +105,15 @@ impl VcsStatusCache {
         prev != self.status
     }
 
+    /// Directly stores a known-fresh VCS status (e.g. computed atomically during async folder open)
+    /// and bumps generation so any older in-flight probes are discarded.
+    pub(crate) fn set_cached(&mut self, key: (PathBuf, usize), status: zee_core::vcs::VcsStatus) {
+        self.in_flight_key = None;
+        self.cached_key = Some(key);
+        self.status = status;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Invalidates cached and in-flight state so the next refresh re-queries VCS status.
     pub(crate) fn invalidate(&mut self) {
         self.cached_key = None;
@@ -164,15 +173,25 @@ pub struct WindowView {
     focus_handle: FocusHandle,
     plugins_version: usize,
     last_menu_state: (usize, usize, usize, bool),
+    /// Tracks the last observed `workspace.file_tree.root_path` so any root-folder change
+    /// automatically invalidates and refreshes VCS status.
+    last_root_path: PathBuf,
     /// Asynchronous cache of VCS repository status so the UI thread never blocks on plugin I/O.
     vcs_status_cache: VcsStatusCache,
     /// Reentrancy guard preventing overlapping native Save / Save As dialogs on the same window.
     save_dialog_in_flight: bool,
+    /// Reentrancy guard preventing overlapping native Open File / Open Folder dialogs.
+    open_dialog_in_flight: bool,
+    /// Monotonic counter so stale background folder loads never overwrite a newer selection.
+    folder_load_generation: u64,
 }
 
 impl WindowView {
     pub fn new(config: Config, i18n: I18n, workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let plugins_version = workspace.read(cx).plugins_version;
+        let (plugins_version, initial_root_path) = {
+            let ws = workspace.read(cx);
+            (ws.plugins_version, ws.file_tree.root_path.clone())
+        };
         let editor = cx.new(|cx| EditorView::new(workspace.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(workspace.clone(), i18n.clone(), cx));
         let tab_bar = cx.new(|cx| TabBar::new(workspace.clone(), cx));
@@ -267,6 +286,7 @@ impl WindowView {
                 menu_changed = true;
             }
             let ws_ref = workspace.read(cx);
+            let current_root_path = ws_ref.file_tree.root_path.clone();
             let active_editor = ws_ref.active_editor();
             let current_state = (
                 ws_ref.active_editor_index,
@@ -274,7 +294,12 @@ impl WindowView {
                 active_editor.map(|e| e.redo_stack.len()).unwrap_or(0),
                 active_editor.map(|e| e.selection.is_some()).unwrap_or(false),
             );
-            if menu_changed || this.last_menu_state != current_state {
+            let root_changed = this.last_root_path != current_root_path;
+            if root_changed {
+                this.last_root_path = current_root_path;
+                this.vcs_status_cache.invalidate();
+            }
+            if menu_changed || root_changed || this.last_menu_state != current_state {
                 this.last_menu_state = current_state;
                 this.update_native_menus(cx);
             }
@@ -453,12 +478,7 @@ impl WindowView {
                     this.show_dialog(DialogType::NewFolder { parent_dir: parent.clone() }, None, cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::OpenAsRoot(dir) => {
-                    this.vcs_status_cache.invalidate();
-                    this.workspace.update(cx, |w, cx| {
-                        w.set_root_path(dir.clone());
-                        cx.notify();
-                    });
-                    this.update_native_menus(cx);
+                    this.open_folder_async(dir.clone(), cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::Rename(target) => {
                     this.show_dialog(DialogType::Rename { target_path: target.clone() }, None, cx);
@@ -583,8 +603,11 @@ impl WindowView {
             focus_handle,
             plugins_version,
             last_menu_state: (0, 0, 0, false),
+            last_root_path: initial_root_path,
             vcs_status_cache: VcsStatusCache::default(),
             save_dialog_in_flight: false,
+            open_dialog_in_flight: false,
+            folder_load_generation: 0,
         };
         // Prime VCS status cache asynchronously on startup without blocking the UI thread.
         view.schedule_vcs_refresh(cx);
@@ -994,60 +1017,167 @@ impl WindowView {
         }).detach();
     }
 
-    fn handle_open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let i18n = self.i18n.clone();
-        cx.spawn(|_, cx: &mut AsyncApp| {
-            let cx = cx.clone();
+    /// Loads a workspace folder tree and probes its live VCS status together on the background
+    /// executor so selecting a folder (via `Cmd+Shift+O`, sidebar context menu, or drag-and-drop)
+    /// never blocks the UI main thread on `fs::read_dir` and never leaves `vcs_is_repo` stale.
+    fn open_folder_async(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.folder_load_generation = self.folder_load_generation.wrapping_add(1);
+        let gen = self.folder_load_generation;
+        self.vcs_status_cache.invalidate();
+
+        let (show_hidden, plugins_version, vcs_source) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.file_tree.show_hidden,
+                ws.plugins_version,
+                ws.plugin_manager.vcs_plugin_source(),
+            )
+        };
+        let bg_executor = cx.background_executor().clone();
+
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
             async move {
-                let files = rfd::AsyncFileDialog::new()
-                    .pick_files()
+                let dir_bg = dir.clone();
+                let (tree, vcs_status) = bg_executor
+                    .spawn(async move {
+                        let tree = zee_core::file_tree::FileTree::new(&dir_bg, show_hidden);
+                        let vcs_status = vcs_source
+                            .and_then(|vcs| vcs.vcs_status(&dir_bg, 50).ok())
+                            .unwrap_or_default();
+                        (tree, vcs_status)
+                    })
                     .await;
-                
-                if let Some(files) = files {
-                    for file in files {
-                        let path = file.path().to_path_buf();
-                        let res = Editor::from_file(&path);
-                        let i18n_ref = i18n.clone();
-                        cx.update(|cx| {
-                            workspace.update(cx, |w, cx| {
+
+                let _ = this_weak.update(&mut cx, |view, cx| {
+                    if view.folder_load_generation != gen {
+                        return;
+                    }
+                    view.last_root_path = dir.clone();
+                    view.vcs_status_cache.set_cached((dir, plugins_version), vcs_status.clone());
+                    view.workspace.update(cx, |w, cx| {
+                        w.apply_loaded_folder(tree, vcs_status);
+                        cx.notify();
+                    });
+                    view.update_native_menus(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens GPUI's native file picker (`cx.prompt_for_paths`) and loads selected files on
+    /// `cx.background_executor()` instead of `rfd::AsyncFileDialog` (which can deadlock or freeze
+    /// macOS AppKit modal sheets) and instead of synchronous main-thread disk reads.
+    fn handle_open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_dialog_in_flight {
+            return;
+        }
+        self.open_dialog_in_flight = true;
+
+        let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        let bg_executor = cx.background_executor().clone();
+        let i18n = self.i18n.clone();
+
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let chosen = match path_receiver.await {
+                    Ok(Ok(paths)) => paths,
+                    Ok(Err(err)) => {
+                        eprintln!("Open file dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
+
+                let loaded = if let Some(paths) = chosen {
+                    bg_executor
+                        .spawn(async move {
+                            paths
+                                .into_iter()
+                                .map(|path| {
+                                    let res = Editor::from_file(&path);
+                                    (path, res)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await
+                } else {
+                    Vec::new()
+                };
+
+                let _ = this_weak.update(&mut cx, |view, cx| {
+                    view.open_dialog_in_flight = false;
+                    if !loaded.is_empty() {
+                        view.workspace.update(cx, |w, cx| {
+                            for (path, res) in loaded {
                                 match res {
                                     Ok(editor) => {
                                         w.add_editor(editor);
                                         w.update_outline();
                                     }
                                     Err(err) => {
-                                        let (title, message) = zee_core::buffer::format_open_file_error(&err, &path, &i18n_ref);
+                                        let (title, message) = zee_core::buffer::format_open_file_error(&err, &path, &i18n);
                                         w.set_alert(title, message);
                                     }
                                 }
-                                cx.notify();
-                            });
+                            }
+                            cx.notify();
                         });
+                        view.update_native_menus(cx);
                     }
-                }
+                });
             }
         }).detach();
     }
 
+    /// Opens GPUI's native folder picker (`cx.prompt_for_paths`) and loads the chosen folder +
+    /// VCS status off the UI thread via [`Self::open_folder_async`].
+    ///
+    /// # Why GPUI's `prompt_for_paths` instead of `rfd::AsyncFileDialog`
+    /// `rfd::AsyncFileDialog::pick_folder` attaches an `NSOpenPanel` sheet at
+    /// `CGShieldingWindowLevel` outside GPUI's event loop and drops its `FocusManager` /
+    /// `PolicyManager` inside the sheet completion handler, causing macOS freezes after folder
+    /// selection. GPUI's native `prompt_for_paths` avoids modal sheet conflicts across macOS,
+    /// Windows, and Linux.
     fn handle_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        cx.spawn(|_, cx: &mut AsyncApp| {
-            let cx = cx.clone();
-            async move {
-                let folder = rfd::AsyncFileDialog::new()
-                    .pick_folder()
-                    .await;
+        if self.open_dialog_in_flight {
+            return;
+        }
+        self.open_dialog_in_flight = true;
 
-                if let Some(folder) = folder {
-                    let path = folder.path().to_path_buf();
-                    cx.update(|cx| {
-                        workspace.update(cx, |w, cx| {
-                            w.set_root_path(path);
-                            cx.notify();
-                        });
-                    });
-                }
+        let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let chosen = match path_receiver.await {
+                    Ok(Ok(paths)) => paths.and_then(|mut v| v.drain(..).next()),
+                    Ok(Err(err)) => {
+                        eprintln!("Open folder dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
+
+                let _ = this_weak.update(&mut cx, |view, cx| {
+                    view.open_dialog_in_flight = false;
+                    if let Some(path) = chosen {
+                        view.open_folder_async(path, cx);
+                    }
+                });
             }
         }).detach();
     }
@@ -2994,10 +3124,7 @@ impl Render for WindowView {
                     }
                 }
                 if let Some(dir) = dir_to_open {
-                    this.workspace.update(cx, |w, cx| {
-                        w.set_root_path(dir);
-                        cx.notify();
-                    });
+                    this.open_folder_async(dir, cx);
                     opened_any = true;
                 }
                 if opened_any {

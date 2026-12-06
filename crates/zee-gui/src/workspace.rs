@@ -500,6 +500,17 @@ impl Workspace {
         self.vcs_commits.clear();
     }
 
+    /// Applies a workspace folder tree and initial VCS status that were loaded off the UI thread
+    /// (`cx.background_executor()`), avoiding synchronous `fs::read_dir` / VCS probes on the main
+    /// thread and eliminating any stale `vcs_is_repo == false` window after opening a folder.
+    pub fn apply_loaded_folder(&mut self, tree: FileTree, vcs_status: zee_core::vcs::VcsStatus) {
+        self.file_tree = tree;
+        self.has_custom_root = true;
+        self.sidebar_visible = true;
+        self.sidebar_tab = SidebarTab::Files;
+        self.set_vcs_status(vcs_status);
+    }
+
     /// Returns `true` whenever a `vcs_provider` Lua plugin is installed so the sidebar `History`
     /// tab is available both before and after initializing version control in a folder.
     pub fn should_show_vcs_history_tab(&self) -> bool {
@@ -5257,6 +5268,105 @@ mod tests {
         let i18n_ja = zee_core::I18n::load("ja");
         assert_eq!(i18n_en.get("sidebar.history_tab"), "History");
         assert_eq!(i18n_ja.get("sidebar.history_tab"), "History");
+    }
+
+    #[test]
+    fn test_open_and_open_folder_use_native_gpui_prompts_and_async_vcs_sync() {
+        use crate::window_view::VcsStatusCache;
+        use zee_core::vcs::{VcsCommitItem, VcsStatus};
+
+        // 1. Atomic apply_loaded_folder updates tree + VCS status in one step without stale `is_repo=false`
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_apply_loaded_folder_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("README.md"), "# Test\n").unwrap();
+
+        let tree = zee_core::file_tree::FileTree::new(&temp_dir, false);
+        let status = VcsStatus {
+            is_repo: true,
+            branch: "main".to_string(),
+            commits: vec![VcsCommitItem {
+                hash: "abc1234".to_string(),
+                author: "Dev".to_string(),
+                time_ago: "just now".to_string(),
+                message: "Initial".to_string(),
+            }],
+        };
+        let mut ws = Workspace::new(Config::default());
+        ws.apply_loaded_folder(tree, status.clone());
+        assert!(ws.has_custom_root);
+        assert!(ws.sidebar_visible);
+        assert_eq!(ws.sidebar_tab, SidebarTab::Files);
+        assert_eq!(ws.file_tree.root_path, temp_dir);
+        assert!(ws.vcs_is_repo);
+        assert_eq!(ws.vcs_branch, "main");
+        assert_eq!(ws.vcs_commits.len(), 1);
+
+        // 2. VcsStatusCache::set_cached stores fresh status and invalidates older in-flight tokens
+        let mut cache = VcsStatusCache::default();
+        let key = (temp_dir.clone(), 0usize);
+        let old_gen = cache.begin_refresh(key.clone());
+        cache.set_cached(key.clone(), status.clone());
+        assert!(!cache.needs_refresh(&key));
+        assert_eq!(cache.status_for(&key), status);
+        assert!(
+            !cache.apply_result(key.clone(), old_gen, VcsStatus::default()),
+            "Older in-flight probe must not overwrite freshly cached folder VCS status"
+        );
+        assert_eq!(cache.status_for(&key), status);
+
+        // 3. Structural regression guards: Open & OpenFolder MUST use GPUI native prompt_for_paths
+        //    (never rfd::AsyncFileDialog, which caused macOS sheet freezes) and load off UI thread.
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let open_start = window_view_src
+            .find("fn handle_open(")
+            .expect("handle_open must exist");
+        let open_gdrive_start = window_view_src
+            .find("fn handle_open_gdrive(")
+            .expect("handle_open_gdrive must follow handle_open_folder");
+        let open_section = &window_view_src[open_start..open_gdrive_start];
+        let open_code_only: String = open_section
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !open_code_only.contains("rfd::AsyncFileDialog"),
+            "handle_open and handle_open_folder must NOT use rfd::AsyncFileDialog"
+        );
+        assert!(
+            open_section.contains("cx.prompt_for_paths(")
+                && open_section.contains("self.open_dialog_in_flight")
+                && open_section.contains("view.open_folder_async("),
+            "handle_open / handle_open_folder must use GPUI prompt_for_paths, open_dialog_in_flight guard, and open_folder_async"
+        );
+
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(
+            !app_src.contains("rfd::AsyncFileDialog"),
+            "app.rs global Open handler must use GPUI prompt_for_paths instead of rfd::AsyncFileDialog"
+        );
+
+        // 4. SidebarView::open_context_menu must probe live vcs_status off the UI thread so
+        //    already-initialized `.git` folders never show stale `git init` on right-click.
+        let sidebar_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+        let ctx_menu_start = sidebar_src
+            .find("fn open_context_menu(")
+            .expect("open_context_menu must exist");
+        let toggle_outline_start = sidebar_src
+            .find("fn toggle_outline_node(")
+            .expect("toggle_outline_node must follow open_context_menu");
+        let ctx_menu_section = &sidebar_src[ctx_menu_start..toggle_outline_start];
+        assert!(
+            ctx_menu_section.contains("vcs.vcs_status(&root_for_bg")
+                && ctx_menu_section.contains("w.set_vcs_status(status)"),
+            "SidebarView::open_context_menu must probe live vcs_status asynchronously and sync Workspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 

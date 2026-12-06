@@ -3615,10 +3615,13 @@ impl EntityInputHandler for EditorView {
         if workspace.modal_open {
             return false;
         }
-        if !workspace.config.vi_mode {
+        if workspace.config.vi_mode && workspace.vi_cmd.is_some() {
             return true;
         }
-        if workspace.vi_cmd.is_some() {
+        if workspace.active_editor().map(|e| e.read_only).unwrap_or(false) {
+            return false;
+        }
+        if !workspace.config.vi_mode {
             return true;
         }
         let is_insert = workspace.active_editor().map(|e| e.vi_mode == zee_core::ViMode::Insert).unwrap_or(true);

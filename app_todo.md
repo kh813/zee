@@ -53,6 +53,14 @@
 - [x] Auto-update pre-signing on macOS, empty-session overwrite guard, immediate Unsaved Changes re-prompt on Save As cancel, and persistent "Restart Now" banner
 - [x] Release binary size optimization (~42–46% reduction via `lto = "fat"`, `arboard` cleanup, `toml` unification, and OS `native-certs`)
 
+### Recent Polish Completed (v0.4.11 – v0.4.14 prep)
+- [x] Decoupled Git into a generic `capabilities.vcs_provider = true` Lua plugin contract and removed core `git.rs` (`v0.4.11`)
+- [x] Migrated Open/OpenFolder to GPUI native prompts + async folder/VCS loading and multi-repo parent folder support (`v0.4.12`)
+- [x] Fixed last-tab close keeping the window open, multi-window session persistence/restoration across restarts & quits, and GitHub Actions ThinLTO build speedup (`v0.4.13`)
+- [x] Full Japanese IME (`EntityInputHandler`), cursor navigation, selection, and clipboard support across `FindPanel` and all modal `Dialog` text inputs (`SingleLineInput`), plus Find prefill from editor selection
+- [x] User-facing localized Save Error dialogs (aborting pending close/quit on write failure) and complete removal of `rfd` crate dependency
+- [x] OS `read_only` permission detection & edit guards (`zee-core` + `zee-gui`), plus non-blocking external file change detection (auto-reload when clean, conflict dialog on focus regain / pre-save)
+
 ### Editing & Selection Enhancements
 - [ ] **Rectangular / Column Selection (矩形選択 - 今後予定)**:
   - [ ] Core `ViMode::VisualBlock` foundation is already implemented in `zee-core` (`Ctrl+v`, `delete_visual_block`, `insert_visual_block`, `y`/`d`/`c`/`I`/`A`)

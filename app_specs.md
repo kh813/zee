@@ -845,12 +845,20 @@ zee-gui/src/
   - Modern segmented pill design with distinct interactive sections.
   - Interactive click handlers: clicking line/col opens "Go to Line", clicking encoding, line endings, or syntax displays relevant pickers/actions.
 - **Find / Replace Panel**:
-  - Modern floating / inline toolbar with rounded input fields, focus rings, and placeholders.
-  - Styzee toggle buttons for Match Case (`Aa`), Whole Word (`\b`), and Regex (`.*`).
+  - Modern floating / inline toolbar with rounded input fields, focus rings, blinking caret at exact cursor position, selection highlight, and placeholders.
+  - Full UTF-16 IME (Japanese / CJK) composition & candidate window positioning via `EntityInputHandler`, cursor navigation (`Left`/`Right`/`Home`/`End`/`Delete`/`Backspace`), and `Cmd/Ctrl+A/C/X/V` clipboard routing.
+  - Opening `Find` prefills the Find input with the active editor's single-line selection when present.
+  - Styled toggle buttons for Match Case (`Aa`), Whole Word (`\b`), and Regex (`.*`).
   - Search count badge (`3 of 12`) and navigation action buttons.
-- **Modal Dialogs (About, Go to Line, Unsaved Changes)**:
+- **Modal Dialogs (About, Go to Line, Fuzzy Finder, Project Search, Unsaved Changes, External Change, File Operations, Plugin Manager, Google Drive)**:
   - Centered modern modal cards with rounded corners (`rounded-xl`), backdrop blur/dim, and elevated drop shadows.
-  - Platform-standard primary and secondary action buttons with hover states.
+  - All text-accepting modal dialogs support full UTF-16 IME (Japanese / CJK) composition, cursor navigation, selection, and clipboard editing (`Cmd/Ctrl+A/C/X/V`).
+  - All OS file/folder pickers use GPUI native `prompt_for_paths` / `prompt_for_new_path` (no `rfd` dependency).
+  - Disk save failures always present a localized modal error dialog and abort pending close/quit actions.
+- **Read-Only Protection & External File Change Detection**:
+  - Opening or reloading a file captures OS metadata (`modified`, `len`, `read_only`) into `DiskMetadataSnapshot`. Read-only files display `[RO]`, block mutating edits, and guide `Cmd/Ctrl+S` users to `Save As` (which clears `read_only` once saved to a writable path).
+  - On window focus regain and tab switch, Zee checks the active file off the UI thread: clean buffers auto-reload seamlessly, while modified buffers prompt with `Reload from Disk` / `Keep Local Changes` (remembering acknowledged versions until the file changes again).
+  - Before saving (`Cmd/Ctrl+S`), Zee performs a background disk conflict check and prompts (`Overwrite` / `Reload from Disk` / `Cancel`) if the file diverged on disk.
 - **Scrollbar**:
   - Smooth semi-transparent scroll thumb overlay with hover feedback.
 - **Line Layout & Text Rendering**:

@@ -237,6 +237,64 @@ pub struct EditDelta {
     pub line_range: Range<usize>,
 }
 
+/// Snapshot of a backing file's OS metadata captured when opened, reloaded, or saved by Zee.
+///
+/// Used for two purposes without blocking the UI thread:
+/// 1. Synchronizing `Editor::read_only` with OS file permissions (`permissions().readonly()`).
+/// 2. Detecting external modifications on disk (auto-reload when clean; conflict prompt when dirty
+///    or right before saving).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskMetadataSnapshot {
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
+    pub read_only: bool,
+}
+
+impl DiskMetadataSnapshot {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            read_only: meta.permissions().readonly(),
+        }
+    }
+
+    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+        std::fs::metadata(path).map(|m| Self::from_metadata(&m))
+    }
+
+    /// Compares content-relevant metadata (`modified` timestamp and byte `len`) while ignoring
+    /// permission-only toggles so external `chmod` alone does not trigger a false conflict dialog.
+    pub fn same_disk_version(&self, other: &Self) -> bool {
+        self.modified == other.modified && self.len == other.len
+    }
+}
+
+/// Result of comparing an open buffer's last known [`DiskMetadataSnapshot`] with the current file
+/// on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalChangeStatus {
+    /// Buffer is untitled / has no backing file on disk.
+    NoBackingFile,
+    /// Disk file matches the last known snapshot (or matches an external version the user
+    /// explicitly chose to ignore during passive focus checks).
+    Unchanged,
+    /// File on disk was modified outside Zee since it was opened, reloaded, or saved.
+    Modified(DiskMetadataSnapshot),
+    /// File on disk was deleted or moved away.
+    Deleted,
+}
+
+/// Decoded file contents and disk metadata read off the UI thread so GUI auto-reload and
+/// conflict reload never perform blocking filesystem I/O on the main thread.
+#[derive(Debug, Clone)]
+pub struct ReloadPayload {
+    pub content: String,
+    pub encoding: Encoding,
+    pub line_ending: LineEnding,
+    pub disk_snapshot: Option<DiskMetadataSnapshot>,
+}
+
 pub struct Editor {
     /// Process-unique identifier for correlating async tasks (e.g. background save) with this
     /// exact buffer instance regardless of tab index changes.
@@ -246,6 +304,11 @@ pub struct Editor {
     pub encoding: Encoding,
     pub line_ending: LineEnding,
     pub read_only: bool,
+    /// Last known on-disk metadata captured on open, reload, or save.
+    pub disk_snapshot: Option<DiskMetadataSnapshot>,
+    /// Disk metadata for an external modification the user explicitly chose to keep local edits
+    /// over, preventing repeated focus-change prompts until the file changes again on disk.
+    pub acknowledged_external_snapshot: Option<DiskMetadataSnapshot>,
     pub pinned: bool,
     pub vi_mode: crate::ViMode,
     
@@ -288,6 +351,8 @@ impl Editor {
             encoding: Encoding::Utf8,
             line_ending: LineEnding::os_default(),
             read_only: false,
+            disk_snapshot: None,
+            acknowledged_external_snapshot: None,
             pinned: false,
             vi_mode: crate::ViMode::Insert,
             undo_stack: Vec::new(),
@@ -379,6 +444,8 @@ impl Editor {
         }
 
         let mut file = File::open(&path)?;
+        let disk_snapshot = file.metadata().ok().map(|m| DiskMetadataSnapshot::from_metadata(&m));
+        let is_read_only = disk_snapshot.map(|s| s.read_only).unwrap_or(false);
 
         // Peek up to 8 KiB before reading the entire file so extensionless binaries (ELF/Mach-O)
         // are rejected early without loading large binary payloads into memory.
@@ -417,7 +484,9 @@ impl Editor {
             path: Some(path.clone()),
             encoding,
             line_ending,
-            read_only: false,
+            read_only: is_read_only,
+            disk_snapshot,
+            acknowledged_external_snapshot: None,
             pinned: false,
             vi_mode: crate::ViMode::Insert,
             undo_stack: Vec::new(),
@@ -453,14 +522,16 @@ impl Editor {
         Ok(editor)
     }
 
-    pub fn reload_from_disk(&mut self) -> Result<()> {
-        let path = self.path.clone().ok_or_else(|| anyhow::anyhow!("Buffer has no associated file path"))?;
-        let mut file = File::open(&path)?;
+    /// Reads and decodes a file from disk into a [`ReloadPayload`] without touching any UI state.
+    ///
+    /// Safe to execute on a background thread (`cx.background_executor()`).
+    pub fn read_reload_payload(path: &Path) -> Result<ReloadPayload> {
+        let mut file = File::open(path)?;
+        let disk_snapshot = file.metadata().ok().map(|m| DiskMetadataSnapshot::from_metadata(&m));
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
 
         let (encoding, content) = Self::decode_bytes(&bytes);
-
         let line_ending = if content.contains("\r\n") {
             LineEnding::Crlf
         } else if content.contains('\r') {
@@ -469,9 +540,26 @@ impl Editor {
             LineEnding::Lf
         };
 
-        self.rope = Rope::from_str(&content);
-        self.encoding = encoding;
-        self.line_ending = line_ending;
+        Ok(ReloadPayload {
+            content,
+            encoding,
+            line_ending,
+            disk_snapshot,
+        })
+    }
+
+    /// Applies a pre-decoded [`ReloadPayload`] to this editor on the UI/caller thread,
+    /// refreshing syntax caches, disk metadata snapshot, and `read_only` status while clamping
+    /// the cursor into bounds.
+    pub fn apply_reload_payload(&mut self, payload: ReloadPayload) {
+        self.rope = Rope::from_str(&payload.content);
+        self.encoding = payload.encoding;
+        self.line_ending = payload.line_ending;
+        self.disk_snapshot = payload.disk_snapshot;
+        self.acknowledged_external_snapshot = None;
+        if let Some(snap) = payload.disk_snapshot {
+            self.read_only = snap.read_only;
+        }
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.saved_undo_len = 0;
@@ -486,17 +574,88 @@ impl Editor {
         self.update_line_states(0, line_count);
 
         if self.syntax_highlighter.is_none() {
-            let first_line = if self.rope.len_lines() > 0 {
-                Some(self.rope.line(0).to_string())
-            } else {
-                None
-            };
-            if let Some(highlighter) = Self::detect_syntax_with_content(&path, first_line.as_deref()) {
-                self.update_syntax(Some(highlighter));
+            if let Some(path) = self.path.clone() {
+                let first_line = if self.rope.len_lines() > 0 {
+                    Some(self.rope.line(0).to_string())
+                } else {
+                    None
+                };
+                if let Some(highlighter) = Self::detect_syntax_with_content(&path, first_line.as_deref()) {
+                    self.update_syntax(Some(highlighter));
+                }
             }
         }
+    }
 
+    pub fn reload_from_disk(&mut self) -> Result<()> {
+        let path = self.path.clone().ok_or_else(|| anyhow::anyhow!("Buffer has no associated file path"))?;
+        let payload = Self::read_reload_payload(&path)?;
+        self.apply_reload_payload(payload);
         Ok(())
+    }
+
+    /// Pure classification helper for external file modifications (headless unit-testable).
+    ///
+    /// When `acknowledged` is `Some(ack)` (passive focus checks), a disk snapshot matching `ack`
+    /// is treated as `Unchanged` so Zee does not repeatedly prompt for the same external edit.
+    /// Pre-save conflict checks pass `acknowledged = None` so `Cmd+S` always warns before
+    /// overwriting a diverged file on disk.
+    pub fn classify_external_change(
+        baseline: Option<DiskMetadataSnapshot>,
+        acknowledged: Option<DiskMetadataSnapshot>,
+        current: std::result::Result<DiskMetadataSnapshot, std::io::ErrorKind>,
+    ) -> ExternalChangeStatus {
+        let Some(base) = baseline else {
+            return ExternalChangeStatus::NoBackingFile;
+        };
+        match current {
+            Ok(disk) => {
+                if base.same_disk_version(&disk) {
+                    ExternalChangeStatus::Unchanged
+                } else if acknowledged.map(|ack| ack.same_disk_version(&disk)).unwrap_or(false) {
+                    ExternalChangeStatus::Unchanged
+                } else {
+                    ExternalChangeStatus::Modified(disk)
+                }
+            }
+            Err(std::io::ErrorKind::NotFound) => ExternalChangeStatus::Deleted,
+            Err(_) => ExternalChangeStatus::Unchanged,
+        }
+    }
+
+    /// Background-safe disk metadata probe for external change detection.
+    pub fn check_external_change_on_disk(
+        path: &Path,
+        baseline: Option<DiskMetadataSnapshot>,
+        acknowledged: Option<DiskMetadataSnapshot>,
+    ) -> ExternalChangeStatus {
+        let current = DiskMetadataSnapshot::from_path(path).map_err(|e| e.kind());
+        Self::classify_external_change(baseline, acknowledged, current)
+    }
+
+    /// Checks whether this editor's backing file has changed on disk.
+    ///
+    /// Pass `ignore_acknowledged = true` before saving to always catch conflicts even if the
+    /// user previously clicked "Keep Local Changes" on focus regain.
+    pub fn detect_external_change(&self, ignore_acknowledged: bool) -> ExternalChangeStatus {
+        let Some(path) = self.path.as_deref() else {
+            return ExternalChangeStatus::NoBackingFile;
+        };
+        let ack = if ignore_acknowledged {
+            None
+        } else {
+            self.acknowledged_external_snapshot
+        };
+        Self::check_external_change_on_disk(path, self.disk_snapshot, ack)
+    }
+
+    /// Updates the editor's recorded on-disk metadata after a successful write or permission sync.
+    pub fn update_disk_snapshot(&mut self, snapshot: Option<DiskMetadataSnapshot>) {
+        self.disk_snapshot = snapshot;
+        self.acknowledged_external_snapshot = None;
+        if let Some(snap) = snapshot {
+            self.read_only = snap.read_only;
+        }
     }
 
     pub fn detect_syntax(path: &Path) -> Option<crate::syntax::SyntaxHighlighter> {
@@ -1883,6 +2042,9 @@ impl Editor {
     }
 
     pub fn delete_visual_block(&mut self) -> Option<EditDelta> {
+        if self.read_only {
+            return None;
+        }
         let ranges = self.get_visual_block_ranges();
         if ranges.is_empty() { return None; }
 
@@ -1914,6 +2076,9 @@ impl Editor {
     }
 
     pub fn insert_visual_block(&mut self, text: &str, is_append: bool) {
+        if self.read_only {
+            return;
+        }
         if let Some(anchor) = self.selection_anchor {
             let (anchor_line, anchor_col) = self.char_to_line_col(anchor);
             let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor);
@@ -1942,6 +2107,14 @@ impl Editor {
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> EditDelta {
+        if self.read_only {
+            return EditDelta {
+                char_range: range.start..range.start,
+                old_text: String::new(),
+                new_text: String::new(),
+                line_range: 0..0,
+            };
+        }
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(range.start);
         let old_text = self.rope.slice(range.clone()).to_string();
@@ -1970,6 +2143,9 @@ impl Editor {
     }
 
     pub fn transform_selection_or_buffer(&mut self, transform_fn: impl FnOnce(&str) -> String) {
+        if self.read_only {
+            return;
+        }
         if let Some(range) = self.selection.clone() {
             if range.start < range.end {
                 let text = self.rope.slice(range.clone()).to_string();
@@ -2019,6 +2195,9 @@ impl Editor {
     }
 
     pub fn insert_newline_with_auto_indent(&mut self, tab_size: usize, expand_tab: bool) {
+        if self.read_only {
+            return;
+        }
         if let Some(range) = self.selection.clone() {
             self.delete(range);
         }
@@ -2140,6 +2319,9 @@ impl Editor {
     }
 
     pub fn toggle_comment(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         use crate::syntax::CommentSyntax;
 
         let comment_syntax = self.syntax_highlighter.as_ref()
@@ -2366,6 +2548,14 @@ impl Editor {
     }
 
     pub fn insert(&mut self, pos: usize, text: &str) -> EditDelta {
+        if self.read_only {
+            return EditDelta {
+                char_range: pos..pos,
+                old_text: String::new(),
+                new_text: String::new(),
+                line_range: 0..0,
+            };
+        }
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(pos);
         let old_text = "".to_string();
@@ -2406,6 +2596,14 @@ impl Editor {
     }
 
     pub fn delete(&mut self, range: Range<usize>) -> EditDelta {
+        if self.read_only {
+            return EditDelta {
+                char_range: range.start..range.start,
+                old_text: String::new(),
+                new_text: String::new(),
+                line_range: 0..0,
+            };
+        }
         let old_line_count = self.rope.len_lines();
         let old_line_start = self.rope.char_to_line(range.start);
         let old_text = self.rope.slice(range.clone()).to_string();
@@ -2466,6 +2664,9 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> Option<EditDelta> {
+        if self.read_only {
+            return None;
+        }
         if let Some(delta) = self.undo_stack.pop() {
             let inverse = self.invert_delta(&delta);
             
@@ -2491,6 +2692,9 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> Option<EditDelta> {
+        if self.read_only {
+            return None;
+        }
         if let Some(delta) = self.redo_stack.pop() {
             let inverse = self.invert_delta(&delta);
             
@@ -2732,6 +2936,16 @@ impl Editor {
         Ok(())
     }
 
+    /// Writes `payload` to disk (safe on any background thread) and captures the resulting
+    /// [`DiskMetadataSnapshot`] so callers can refresh external-change baselines without extra
+    /// main-thread `stat` calls.
+    pub fn write_save_payload_to_disk_with_snapshot(
+        payload: &SavePayload,
+    ) -> Result<Option<DiskMetadataSnapshot>> {
+        Self::write_save_payload_to_disk(payload)?;
+        Ok(DiskMetadataSnapshot::from_path(&payload.target_path).ok())
+    }
+
     /// Phase 3 of the two-phase save pipeline (runs on the UI/caller thread after disk I/O).
     ///
     /// Updates `self.path` and clears the dirty state ONLY if the buffer has not been edited
@@ -2786,7 +3000,7 @@ impl Editor {
     /// encoding, line-ending conversion, dirty-flag handling, and syntax detection behavior.
     pub fn save_as<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         let payload = self.prepare_save_payload(path.as_ref().to_path_buf(), false, false);
-        Self::write_save_payload_to_disk(&payload)?;
+        let disk_snapshot = Self::write_save_payload_to_disk_with_snapshot(&payload)?;
         let detected_syntax = if payload.needs_syntax_detection {
             Self::detect_syntax(&payload.target_path)
         } else {
@@ -2798,6 +3012,7 @@ impl Editor {
             payload.snapshot_fingerprint,
             detected_syntax,
         );
+        self.update_disk_snapshot(disk_snapshot);
         Ok(())
     }
 
@@ -5797,6 +6012,164 @@ mod tests {
             ensure_default_extension(PathBuf::from("/tmp/scratch"), Some(&rs_hl)),
             PathBuf::from("/tmp/scratch.rs")
         );
+    }
+
+    #[test]
+    fn test_read_only_os_permission_detection_and_edit_guards() {
+        let dir = std::env::temp_dir().join(format!("zee_test_ro_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ro_path = dir.join("readonly_sample.rs");
+        let writable_copy = dir.join("writable_copy.rs");
+
+        // Ensure writable first in case a prior run left it read-only
+        if ro_path.exists() {
+            if let Ok(meta) = std::fs::metadata(&ro_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&ro_path, perms);
+            }
+        }
+        std::fs::write(&ro_path, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+
+        let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_path, perms).unwrap();
+
+        let mut editor = Editor::from_file(&ro_path).expect("Opening read-only file must succeed");
+        assert!(editor.read_only, "Editor::from_file must detect OS read-only permission");
+        assert!(
+            editor.disk_snapshot.as_ref().map(|s| s.read_only).unwrap_or(false),
+            "disk_snapshot must capture read_only=true"
+        );
+
+        let orig = editor.rope.to_string();
+        // Every mutating operation must be a no-op on a read-only buffer
+        editor.insert(0, "PREFIX");
+        editor.delete(0..3);
+        editor.replace(0..2, "XX");
+        editor.insert_newline_with_auto_indent(4, true);
+        assert!(!editor.toggle_comment());
+        editor.transform_selection_or_buffer(|s| s.to_uppercase());
+        assert!(editor.undo().is_none());
+        assert!(editor.redo().is_none());
+        assert_eq!(editor.rope.to_string(), orig);
+        assert!(!editor.is_modified());
+        assert!(editor.undo_stack.is_empty());
+
+        // Saving a copy via Save As to a writable path must clear read_only
+        editor.save_as(&writable_copy).expect("Save As to writable path must succeed");
+        assert!(!editor.read_only, "Save As to writable file must clear read_only");
+        editor.insert(0, "// editable\n");
+        assert!(editor.rope.to_string().starts_with("// editable\n"));
+        assert!(editor.is_modified());
+
+        // Cleanup (restore writable permission first so Windows/macOS deletion succeeds)
+        if let Ok(meta) = std::fs::metadata(&ro_path) {
+            let mut p = meta.permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&ro_path, p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_file_change_detection_auto_reload_and_acknowledgement() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let snap_v1 = DiskMetadataSnapshot {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(1000)),
+            len: 42,
+            read_only: false,
+        };
+        let snap_v1_ro = DiskMetadataSnapshot {
+            read_only: true,
+            ..snap_v1
+        };
+        let snap_v2 = DiskMetadataSnapshot {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(2000)),
+            len: 55,
+            read_only: false,
+        };
+        let snap_v3 = DiskMetadataSnapshot {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(3000)),
+            len: 60,
+            read_only: false,
+        };
+
+        // 1. Pure state-machine classification checks
+        assert_eq!(
+            Editor::classify_external_change(None, None, Ok(snap_v1)),
+            ExternalChangeStatus::NoBackingFile
+        );
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), None, Ok(snap_v1)),
+            ExternalChangeStatus::Unchanged
+        );
+        // Permission-only change (chmod) must NOT be treated as a content modification
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), None, Ok(snap_v1_ro)),
+            ExternalChangeStatus::Unchanged
+        );
+        // Real external modification
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), None, Ok(snap_v2)),
+            ExternalChangeStatus::Modified(snap_v2)
+        );
+        // Acknowledged external version suppresses passive focus re-prompt...
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), Some(snap_v2), Ok(snap_v2)),
+            ExternalChangeStatus::Unchanged
+        );
+        // ...until a newer external edit arrives...
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), Some(snap_v2), Ok(snap_v3)),
+            ExternalChangeStatus::Modified(snap_v3)
+        );
+        // ...and pre-save conflict check (acknowledged = None) still detects v2!
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), None, Ok(snap_v2)),
+            ExternalChangeStatus::Modified(snap_v2)
+        );
+        // Deleted file on disk
+        assert_eq!(
+            Editor::classify_external_change(Some(snap_v1), None, Err(std::io::ErrorKind::NotFound)),
+            ExternalChangeStatus::Deleted
+        );
+
+        // 2. Real filesystem roundtrip with ReloadPayload
+        let dir = std::env::temp_dir().join(format!("zee_test_extchange_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("watched.txt");
+        std::fs::write(&file_path, "initial content\n").unwrap();
+
+        let mut editor = Editor::from_file(&file_path).unwrap();
+        assert_eq!(editor.detect_external_change(false), ExternalChangeStatus::Unchanged);
+
+        // External process overwrites file with different length
+        std::fs::write(&file_path, "externally updated content with more bytes\n").unwrap();
+        match editor.detect_external_change(false) {
+            ExternalChangeStatus::Modified(disk_snap) => {
+                // Acknowledge once -> passive check becomes Unchanged, pre-save check still Modified
+                editor.acknowledged_external_snapshot = Some(disk_snap);
+                assert_eq!(editor.detect_external_change(false), ExternalChangeStatus::Unchanged);
+                assert_eq!(
+                    editor.detect_external_change(true),
+                    ExternalChangeStatus::Modified(disk_snap)
+                );
+            }
+            other => panic!("Expected ExternalChangeStatus::Modified, got {:?}", other),
+        }
+
+        // Background-safe ReloadPayload reload refreshes content, baseline snapshot, and cursor bounds
+        editor.cursor = 1000;
+        let payload = Editor::read_reload_payload(&file_path).unwrap();
+        editor.apply_reload_payload(payload);
+        assert_eq!(editor.rope.to_string(), "externally updated content with more bytes\n");
+        assert!(editor.cursor <= editor.rope.len_chars());
+        assert!(editor.acknowledged_external_snapshot.is_none());
+        assert_eq!(editor.detect_external_change(true), ExternalChangeStatus::Unchanged);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

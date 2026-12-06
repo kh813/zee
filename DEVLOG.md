@@ -1,5 +1,25 @@
 # zee Devlog
 
+## 2026-12-06
+
+### Text Editor Reliability & Japanese Input Polish (GUI & Core — v0.4.14 prep)
+- **Full Japanese IME, Cursor Navigation, Selection & Clipboard in Find/Replace & Modal Dialogs**:
+  - Introduced reusable, headless-testable `SingleLineInput` (`crates/zee-gui/src/widgets/text_input.rs`) with proper UTF-16 ↔ UTF-8 conversion (supporting ASCII, CJK, and emoji surrogate pairs), live IME preedit underline, selection highlight, cursor movement (`Left`/`Right`/`Home`/`End`/`Shift+Arrow`), forward `Delete`/`Backspace`, and single-line newline sanitization.
+  - Implemented `gpui::EntityInputHandler` and `window.handle_input` on both `FindPanel` (Find & Replace inputs) and `Dialog` (Project Search, Fuzzy Finder, Go to Line, New File, New Folder, Rename, Plugin Manager search/registry URL, Google Drive search/OAuth setup), completely eliminating ASCII-only `k.len() == 1` key traps.
+  - Routed `Cmd/Ctrl+A`, `Cmd/Ctrl+C`, `Cmd/Ctrl+X`, and `Cmd/Ctrl+V` in `WindowView` to `FindPanel` whenever a Find/Replace input is focused so clipboard shortcuts never bleed into the background editor.
+  - Opening `FindPanel` (`Cmd/Ctrl+F`) now prefills the Find field with the active editor's single-line selection when present.
+- **Explicit Save Error Dialogs & Full Removal of `rfd`**:
+  - Fixed silent save failures in `WindowView` (`DialogEvent::Save` and `spawn_async_save`): disk write errors now display a localized modal error dialog (`dialog.save_error_title` / `dialog.save_error_body`) and abort follow-up `CloseTab` / `CloseWindow` / `Quit` actions so unsaved edits are never lost.
+  - Migrated the last 4 `rfd::AsyncFileDialog` call sites (Backup Export/Import in `window_view.rs`, Google OAuth JSON picker and local plugin installer in `dialog.rs`) to GPUI's native `cx.prompt_for_paths` / `cx.prompt_for_new_path` with background-executor I/O, and removed the `rfd` crate dependency from `crates/zee-gui/Cargo.toml`.
+- **OS Read-Only Permission Integration & Edit Guards (`zee-core` & `zee-gui`)**:
+  - `Editor::from_file` and `Editor::reload_from_disk` now capture `DiskMetadataSnapshot` (`modified`, `len`, `read_only`) from OS file metadata and synchronize `Editor::read_only` automatically (surfacing `[RO]` in TabBar/TUI).
+  - Enforced `read_only` guards across mutating `Editor` methods (`insert`, `delete`, `replace`, `undo`, `redo`, visual-block edits, auto-indent newline, `toggle_comment`, `transform_selection_or_buffer`) and `EditorView::accepts_text_input`. Attempting `Cmd/Ctrl+S` on a read-only file shows a localized notice directing the user to `Save As`, and saving to a writable copy clears `read_only`.
+- **External File Modification Detection (Auto-Reload & Save Conflict Warning)**:
+  - Added non-blocking background metadata probing on window activation (`cx.observe_window_activation`) and tab switch (`TabBarEvent::Select`): unmodified buffers auto-reload cleanly via `ReloadPayload` off the UI thread, while modified buffers prompt with `DialogType::ExternalChange` (`Reload from Disk` vs `Keep Local Changes`, remembering the acknowledged disk version to prevent prompt spam).
+  - Added pre-save conflict detection in `WindowView::handle_save` (ignoring acknowledged passive dismissals) so `Cmd/Ctrl+S` always prompts (`Overwrite` / `Reload from Disk` / `Cancel`) before overwriting an externally changed file.
+- **Automated Regression Tests**:
+  - Added unit and regression tests in `text_input.rs`, `find_panel.rs`, `buffer.rs`, and `workspace.rs` covering Japanese IME UTF-16 composition/surrogates, cursor/selection/clipboard editing, OS read-only detection & edit guards, external change classification/reload/acknowledgement, localized save error formatting, zero `rfd::` usage, and GPUI `EntityInputHandler` / `observe_window_activation` wiring.
+
 ## 2026-10-06
 
 ### Vi Command Mode Japanese IME Inline Input & Robust Test Suite (GUI & CLI / TUI)

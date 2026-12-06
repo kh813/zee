@@ -761,6 +761,69 @@ impl Workspace {
         true
     }
 
+    /// Updates the recorded on-disk metadata snapshot for the editor matching `editor_id`
+    /// after an async save completes (also refreshes `read_only` from the newly written file).
+    pub fn update_editor_disk_snapshot_by_id(
+        &mut self,
+        editor_id: u64,
+        snapshot: Option<zee_core::buffer::DiskMetadataSnapshot>,
+    ) -> bool {
+        let Some(editor) = self.editor_by_id_mut(editor_id) else {
+            return false;
+        };
+        editor.update_disk_snapshot(snapshot);
+        true
+    }
+
+    /// Applies a background-decoded [`zee_core::buffer::ReloadPayload`] to the editor matching
+    /// `editor_id`. When `only_if_clean` is `true`, refuses to overwrite if the user started
+    /// typing while the background reload was in flight.
+    pub fn apply_reloaded_editor_by_id(
+        &mut self,
+        editor_id: u64,
+        payload: zee_core::buffer::ReloadPayload,
+        only_if_clean: bool,
+    ) -> bool {
+        let Some(editor) = self.editor_by_id_mut(editor_id) else {
+            return false;
+        };
+        if only_if_clean && editor.is_modified() {
+            return false;
+        }
+        editor.apply_reload_payload(payload);
+        if self.active_editor().map(|e| e.id) == Some(editor_id) {
+            self.update_outline();
+        }
+        true
+    }
+
+    /// Records that the user intentionally chose to keep local modifications over the
+    /// externally changed file version `disk_snapshot` so passive focus checks do not re-prompt.
+    pub fn acknowledge_external_change_by_id(
+        &mut self,
+        editor_id: u64,
+        disk_snapshot: zee_core::buffer::DiskMetadataSnapshot,
+    ) -> bool {
+        let Some(editor) = self.editor_by_id_mut(editor_id) else {
+            return false;
+        };
+        editor.acknowledged_external_snapshot = Some(disk_snapshot);
+        true
+    }
+
+    /// Synchronizes an editor's `read_only` flag from a fresh on-disk metadata probe.
+    pub fn sync_editor_read_only_by_id(&mut self, editor_id: u64, read_only: bool) -> bool {
+        let Some(editor) = self.editor_by_id_mut(editor_id) else {
+            return false;
+        };
+        if editor.read_only != read_only {
+            editor.read_only = read_only;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Synchronously saves the active editor to its existing path.
     ///
     /// Kept for unit tests and non-interactive paths; interactive GUI handlers should use
@@ -5601,6 +5664,133 @@ mod tests {
                 && app_src.contains("all_windows.into_iter().rev()")
                 && app_src.contains("display_id: find_display_id_for_bounds("),
             "app.rs must persist all windows on OS quit, merge window_stack+windows, and restore back-to-front with display_id"
+        );
+    }
+
+    #[test]
+    fn test_workspace_external_reload_acknowledge_and_read_only_sync_by_id() {
+        let mut ws = Workspace::new(Config::default());
+        let dir = std::env::temp_dir().join(format!("zee_test_ws_ext_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path_a = dir.join("a.txt");
+        std::fs::write(&path_a, "hello\n").unwrap();
+
+        ws.add_editor(Editor::from_file(&path_a).unwrap());
+        let editor_a_id = ws.active_editor().unwrap().id;
+        ws.new_tab(); // switch away from Tab A to verify ID-based targeting
+
+        // Simulate external update and clean auto-reload (only_if_clean = true)
+        std::fs::write(&path_a, "updated from outside\n").unwrap();
+        let payload = Editor::read_reload_payload(&path_a).unwrap();
+        let disk_snap = payload.disk_snapshot.expect("disk snapshot must be captured");
+        assert!(
+            ws.apply_reloaded_editor_by_id(editor_a_id, payload.clone(), true),
+            "Clean buffer must auto-reload by editor_id even when another tab is active"
+        );
+        assert_eq!(
+            ws.editors.iter().find(|e| e.id == editor_a_id).unwrap().rope.to_string(),
+            "updated from outside\n"
+        );
+
+        // If user edited the buffer, only_if_clean = true must NOT clobber their work
+        ws.editors.iter_mut().find(|e| e.id == editor_a_id).unwrap().insert(0, "LOCAL ");
+        assert!(
+            !ws.apply_reloaded_editor_by_id(editor_a_id, payload.clone(), true),
+            "Auto-reload (only_if_clean=true) must never overwrite unsaved local edits"
+        );
+
+        // Acknowledge external change and sync read-only state by ID
+        assert!(ws.acknowledge_external_change_by_id(editor_a_id, disk_snap));
+        assert_eq!(
+            ws.editors.iter().find(|e| e.id == editor_a_id).unwrap().acknowledged_external_snapshot,
+            Some(disk_snap)
+        );
+        assert!(ws.sync_editor_read_only_by_id(editor_a_id, true));
+        assert!(ws.editors.iter().find(|e| e.id == editor_a_id).unwrap().read_only);
+
+        // Explicit conflict reload (only_if_clean = false) forces reload and clears acknowledged snapshot
+        assert!(ws.apply_reloaded_editor_by_id(editor_a_id, payload, false));
+        let ed = ws.editors.iter().find(|e| e.id == editor_a_id).unwrap();
+        assert_eq!(ed.rope.to_string(), "updated from outside\n");
+        assert!(!ed.is_modified());
+        assert!(ed.acknowledged_external_snapshot.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_error_dialog_zero_rfd_and_ime_wiring_guards() {
+        // 1. Save error dialog formatting in English and Japanese
+        let en = zee_core::i18n::I18n::load("en");
+        let (title_en, msg_en) = crate::window_view::WindowView::format_save_error_dialog(
+            &en,
+            std::path::Path::new("/readonly/test.txt"),
+            "Permission denied",
+        );
+        assert_eq!(title_en, "Failed to Save File");
+        assert!(msg_en.contains("/readonly/test.txt") && msg_en.contains("Permission denied"));
+
+        let ja = zee_core::i18n::I18n::load("ja");
+        let (title_ja, msg_ja) = crate::window_view::WindowView::format_save_error_dialog(
+            &ja,
+            std::path::Path::new("/readonly/日本語.txt"),
+            "Permission denied",
+        );
+        assert_eq!(title_ja, "ファイルの保存に失敗しました");
+        assert!(msg_ja.contains("/readonly/日本語.txt") && msg_ja.contains("Permission denied"));
+
+        // 2. Zero rfd::AsyncFileDialog usage anywhere in GUI production code or Cargo.toml
+        let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let dialog_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        let cargo_toml = include_str!("../Cargo.toml").replace("\r\n", "\n");
+        for (name, src) in [("window_view.rs", &window_view_src), ("dialog.rs", &dialog_src)] {
+            let code_only: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code_only.contains("rfd::"),
+                "{} must not call rfd:: (all file pickers must use GPUI native prompt_for_paths / prompt_for_new_path)",
+                name
+            );
+        }
+        assert!(
+            !cargo_toml.contains("\nrfd "),
+            "crates/zee-gui/Cargo.toml must not depend on rfd"
+        );
+
+        // 3. Save failure must show an error dialog in both async save paths (never silent eprintln!)
+        assert!(
+            window_view_src.matches("show_save_error_dialog(").count() >= 2,
+            "Both DialogEvent::Save and spawn_async_save must display show_save_error_dialog on disk write failure"
+        );
+
+        // 4. WindowView must route Cut/Copy/Paste/SelectAll to FindPanel when focused
+        assert!(
+            window_view_src.matches("self.find_panel.read(cx).has_focus(window)").count() >= 4,
+            "WindowView must forward Cut, Copy, Paste, and SelectAll to FindPanel when FindPanel has focus"
+        );
+
+        // 5. WindowView must hook window activation for external file change checks & check read_only/conflict on save
+        assert!(
+            window_view_src.contains("cx.observe_window_activation(window,")
+                && window_view_src.contains("schedule_external_change_check(cx)")
+                && window_view_src.contains("DialogType::ExternalChange")
+                && window_view_src.contains("dialog.read_only_title"),
+            "WindowView must check external disk modifications on window activation and guard read-only/conflicts on save"
+        );
+
+        // 6. Dialog must implement EntityInputHandler, wire window.handle_input, and never use k.len() == 1
+        let dialog_prod = dialog_src.split("#[cfg(test)]").next().unwrap_or(&dialog_src);
+        assert!(
+            dialog_prod.contains("impl EntityInputHandler for Dialog")
+                && dialog_prod.contains("window.handle_input("),
+            "Dialog must implement EntityInputHandler and wire GPUI window.handle_input for Japanese IME support"
+        );
+        assert!(
+            !dialog_prod.contains("k.len() == 1"),
+            "Dialog must not filter text input to ASCII-only `k.len() == 1`"
         );
     }
 }

@@ -3,6 +3,7 @@ use crate::workspace::Workspace;
 use crate::app::Quit;
 use zee_core::i18n::I18n;
 use crate::widgets::{led_color_to_gpui, ui_font_family, with_alpha};
+use crate::widgets::text_input::SingleLineInput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsavedChangesIntent {
@@ -10,6 +11,14 @@ pub enum UnsavedChangesIntent {
     CloseTab,
     CloseWindow,
     Reload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalChangeIntent {
+    /// Detected on window focus regain / tab switch while the buffer has unsaved edits.
+    FocusDetected,
+    /// Detected right before saving (`Cmd/Ctrl+S`) so the user can choose Overwrite, Reload, or Cancel.
+    SaveConflict,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +42,12 @@ pub enum DialogType {
     #[allow(dead_code)]
     SaveAs,
     UnsavedChanges { filename: String, intent: UnsavedChangesIntent },
+    ExternalChange {
+        editor_id: u64,
+        filename: String,
+        intent: ExternalChangeIntent,
+        disk_snapshot: zee_core::buffer::DiskMetadataSnapshot,
+    },
     #[allow(dead_code)]
     Message { title: String, message: String },
     Settings,
@@ -57,8 +72,9 @@ pub struct Dialog {
     workspace: Entity<Workspace>,
     i18n: I18n,
     dialog_type: DialogType,
-    input_text: String,
+    input: SingleLineInput,
     focus_handle: FocusHandle,
+    last_dialog_bounds: Option<Bounds<Pixels>>,
     // File browser state
     current_dir: std::path::PathBuf,
     files: Vec<FileEntry>,
@@ -72,14 +88,14 @@ pub struct Dialog {
     settings_dropdown: Option<SettingsDropdown>,
     // Plugin Manager state
     plugin_tab: usize,
-    plugin_search_query: String,
+    plugin_search_query: SingleLineInput,
     plugin_installed_scroll_handle: ScrollHandle,
     plugin_registry_scroll_handle: ScrollHandle,
     registry_plugins: Option<Vec<zee_core::plugin::RegistryPlugin>>,
     registry_loading: bool,
     registry_error: Option<String>,
     plugin_show_add_repo: bool,
-    plugin_new_repo_url: String,
+    plugin_new_repo_url: SingleLineInput,
     plugin_installing_id: Option<String>,
     plugin_installing_name: Option<String>,
     plugin_install_anim_tick: usize,
@@ -90,10 +106,10 @@ pub struct Dialog {
     gdrive_error: Option<String>,
     gdrive_current_folder_id: Option<String>,
     gdrive_folder_stack: Vec<(Option<String>, String)>, // (id, display_name)
-    gdrive_search_query: String,
+    gdrive_search_query: SingleLineInput,
     gdrive_show_setup: bool,
-    gdrive_client_id_input: String,
-    gdrive_client_secret_input: String,
+    gdrive_client_id_input: SingleLineInput,
+    gdrive_client_secret_input: SingleLineInput,
     gdrive_setup_active_input: usize, // 0 for client_id, 1 for client_secret
     gdrive_info_message: Option<String>,
     gdrive_pending_reload: bool,
@@ -163,8 +179,9 @@ impl Dialog {
             workspace,
             i18n,
             dialog_type,
-            input_text,
+            input: SingleLineInput::from_text(input_text),
             focus_handle: cx.focus_handle(),
+            last_dialog_bounds: None,
             current_dir,
             files: Vec::new(),
             selected_idx: 0,
@@ -173,14 +190,14 @@ impl Dialog {
             update_status: if is_update { Some(UpdateStatus::Checking) } else { None },
             settings_dropdown: None,
             plugin_tab: 0,
-            plugin_search_query: String::new(),
+            plugin_search_query: SingleLineInput::new(),
             plugin_installed_scroll_handle: ScrollHandle::new(),
             plugin_registry_scroll_handle: ScrollHandle::new(),
             registry_plugins: None,
             registry_loading: false,
             registry_error: None,
             plugin_show_add_repo: false,
-            plugin_new_repo_url: String::new(),
+            plugin_new_repo_url: SingleLineInput::new(),
             plugin_installing_id: None,
             plugin_installing_name: None,
             plugin_install_anim_tick: 0,
@@ -190,10 +207,14 @@ impl Dialog {
             gdrive_error: None,
             gdrive_current_folder_id: None,
             gdrive_folder_stack: vec![(None, "My Drive".to_string())],
-            gdrive_search_query: String::new(),
+            gdrive_search_query: SingleLineInput::new(),
             gdrive_show_setup: false,
-            gdrive_client_id_input: zee_core::gdrive::GDriveManager::get_client_id().unwrap_or_default(),
-            gdrive_client_secret_input: zee_core::gdrive::GDriveManager::get_client_secret().unwrap_or_default(),
+            gdrive_client_id_input: SingleLineInput::from_text(
+                zee_core::gdrive::GDriveManager::get_client_id().unwrap_or_default(),
+            ),
+            gdrive_client_secret_input: SingleLineInput::from_text(
+                zee_core::gdrive::GDriveManager::get_client_secret().unwrap_or_default(),
+            ),
             gdrive_setup_active_input: 0,
             gdrive_info_message: None,
             gdrive_pending_reload: false,
@@ -555,10 +576,10 @@ impl Dialog {
         cx.notify();
 
         let parent_id = self.gdrive_current_folder_id.clone();
-        let search_query = if self.gdrive_search_query.trim().is_empty() {
+        let search_query = if self.gdrive_search_query.text().trim().is_empty() {
             None
         } else {
-            Some(self.gdrive_search_query.trim().to_string())
+            Some(self.gdrive_search_query.text().trim().to_string())
         };
 
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -598,8 +619,8 @@ impl Dialog {
         if trimmed.starts_with('{') {
             match zee_core::gdrive::GDriveManager::parse_oauth_credentials_json(trimmed) {
                 Ok((id, sec)) => {
-                    self.gdrive_client_id_input = id;
-                    self.gdrive_client_secret_input = sec;
+                    self.gdrive_client_id_input.set_text(id);
+                    self.gdrive_client_secret_input.set_text(sec);
                     self.gdrive_error = None;
                     self.gdrive_info_message = Some(self.i18n.get("gdrive.json_loaded_success").to_string());
                     cx.notify();
@@ -617,22 +638,36 @@ impl Dialog {
     }
 
     fn load_gdrive_json_from_file(&mut self, cx: &mut Context<Self>) {
+        let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let file = rfd::AsyncFileDialog::new()
-                    .add_filter("Google OAuth JSON (*.json)", &["json"])
-                    .pick_file()
-                    .await;
+                let chosen = match path_receiver.await {
+                    Ok(Ok(paths)) => paths.and_then(|mut v| v.drain(..).next()),
+                    Ok(Err(err)) => {
+                        eprintln!("OAuth JSON dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
 
-                if let Some(file) = file {
-                    let path = file.path().to_path_buf();
-                    let res = zee_core::gdrive::GDriveManager::parse_oauth_credentials_file(&path);
+                if let Some(path) = chosen {
+                    let res = bg_executor
+                        .spawn(async move {
+                            zee_core::gdrive::GDriveManager::parse_oauth_credentials_file(&path)
+                        })
+                        .await;
                     let _ = this.update(&mut cx.clone(), |this, cx| {
                         match res {
                             Ok((id, sec)) => {
-                                this.gdrive_client_id_input = id;
-                                this.gdrive_client_secret_input = sec;
+                                this.gdrive_client_id_input.set_text(id);
+                                this.gdrive_client_secret_input.set_text(sec);
                                 this.gdrive_error = None;
                                 this.gdrive_info_message = Some(this.i18n.get("gdrive.json_loaded_success").to_string());
                             }
@@ -657,14 +692,120 @@ impl Dialog {
                 }
                 let field = target_field.unwrap_or(self.gdrive_setup_active_input);
                 if field == 0 {
-                    self.gdrive_client_id_input = trimmed.to_string();
+                    self.gdrive_client_id_input.set_text(trimmed);
                 } else {
-                    self.gdrive_client_secret_input = trimmed.to_string();
+                    self.gdrive_client_secret_input.set_text(trimmed);
                 }
                 self.gdrive_error = None;
                 self.gdrive_info_message = None;
                 cx.notify();
             }
+        }
+    }
+
+    /// Returns `true` when the currently active dialog accepts text / IME input.
+    fn accepts_text_input(&self) -> bool {
+        matches!(
+            self.dialog_type,
+            DialogType::GoToLine
+                | DialogType::FuzzyFinder
+                | DialogType::ProjectSearch
+                | DialogType::OpenFile
+                | DialogType::SaveAs
+                | DialogType::NewFile { .. }
+                | DialogType::NewFolder { .. }
+                | DialogType::Rename { .. }
+                | DialogType::PluginManager
+                | DialogType::GoogleDrive
+        )
+    }
+
+    fn active_input(&self) -> Option<&SingleLineInput> {
+        match &self.dialog_type {
+            DialogType::PluginManager => Some(if self.plugin_show_add_repo {
+                &self.plugin_new_repo_url
+            } else {
+                &self.plugin_search_query
+            }),
+            DialogType::GoogleDrive => {
+                if self.gdrive_show_setup {
+                    Some(if self.gdrive_setup_active_input == 0 {
+                        &self.gdrive_client_id_input
+                    } else {
+                        &self.gdrive_client_secret_input
+                    })
+                } else {
+                    Some(&self.gdrive_search_query)
+                }
+            }
+            DialogType::GoToLine
+            | DialogType::FuzzyFinder
+            | DialogType::ProjectSearch
+            | DialogType::OpenFile
+            | DialogType::SaveAs
+            | DialogType::NewFile { .. }
+            | DialogType::NewFolder { .. }
+            | DialogType::Rename { .. } => Some(&self.input),
+            _ => None,
+        }
+    }
+
+    fn active_input_mut(&mut self) -> Option<&mut SingleLineInput> {
+        match &self.dialog_type {
+            DialogType::PluginManager => Some(if self.plugin_show_add_repo {
+                &mut self.plugin_new_repo_url
+            } else {
+                &mut self.plugin_search_query
+            }),
+            DialogType::GoogleDrive => {
+                if self.gdrive_show_setup {
+                    Some(if self.gdrive_setup_active_input == 0 {
+                        &mut self.gdrive_client_id_input
+                    } else {
+                        &mut self.gdrive_client_secret_input
+                    })
+                } else {
+                    Some(&mut self.gdrive_search_query)
+                }
+            }
+            DialogType::GoToLine
+            | DialogType::FuzzyFinder
+            | DialogType::ProjectSearch
+            | DialogType::OpenFile
+            | DialogType::SaveAs
+            | DialogType::NewFile { .. }
+            | DialogType::NewFolder { .. }
+            | DialogType::Rename { .. } => Some(&mut self.input),
+            _ => None,
+        }
+    }
+
+    fn on_active_input_changed(&mut self, cx: &mut Context<Self>) {
+        match &self.dialog_type {
+            DialogType::FuzzyFinder => {
+                self.fuzzy_filtered_files = zee_core::fuzzy::filter_and_rank_files(
+                    self.input.text(),
+                    &self.fuzzy_workspace_files,
+                )
+                .into_iter()
+                .take(50)
+                .map(|(p, _)| p.clone())
+                .collect();
+                self.fuzzy_selected_idx = 0;
+            }
+            DialogType::ProjectSearch => {
+                let root = self.workspace.read(cx).file_tree.root_path.clone();
+                let q = zee_core::search::SearchQuery {
+                    pattern: self.input.text().to_string(),
+                    flags: Default::default(),
+                };
+                self.project_search_matches = zee_core::search::search_project(&root, &q, 100);
+                self.project_search_selected_idx = 0;
+            }
+            DialogType::GoogleDrive if !self.gdrive_show_setup => {
+                self.load_gdrive_files(cx);
+            }
+            _ => {}
         }
     }
 
@@ -674,156 +815,61 @@ impl Dialog {
             return;
         }
 
-        match &self.dialog_type {
-            DialogType::GoogleDrive => {
-                if self.gdrive_show_setup {
-                    if !self.apply_oauth_json_text(trimmed, cx) {
-                        if self.gdrive_setup_active_input == 0 {
-                            self.gdrive_client_id_input.push_str(trimmed);
-                        } else {
-                            self.gdrive_client_secret_input.push_str(trimmed);
-                        }
-                        self.gdrive_error = None;
-                        cx.notify();
-                    }
-                } else {
-                    self.gdrive_search_query.push_str(trimmed);
-                    self.load_gdrive_files(cx);
-                }
+        if matches!(self.dialog_type, DialogType::GoogleDrive) && self.gdrive_show_setup {
+            if self.apply_oauth_json_text(trimmed, cx) {
+                return;
             }
-            DialogType::PluginManager => {
-                if self.plugin_show_add_repo {
-                    self.plugin_new_repo_url.push_str(trimmed);
-                } else {
-                    self.plugin_search_query.push_str(trimmed);
-                }
-                cx.notify();
-            }
-            DialogType::FuzzyFinder => {
-                self.input_text.push_str(trimmed);
-                self.fuzzy_filtered_files = zee_core::fuzzy::filter_and_rank_files(&self.input_text, &self.fuzzy_workspace_files)
-                    .into_iter()
-                    .take(50)
-                    .map(|(p, _)| p.clone())
-                    .collect();
-                self.fuzzy_selected_idx = 0;
-                cx.notify();
-            }
-            DialogType::ProjectSearch => {
-                self.input_text.push_str(trimmed);
-                let root = self.workspace.read(cx).file_tree.root_path.clone();
-                let q = zee_core::search::SearchQuery {
-                    pattern: self.input_text.clone(),
-                    flags: Default::default(),
-                };
-                self.project_search_matches = zee_core::search::search_project(&root, &q, 100);
-                self.project_search_selected_idx = 0;
-                cx.notify();
-            }
-            _ => {
-                self.input_text.push_str(trimmed);
-                cx.notify();
-            }
+            self.gdrive_error = None;
+        }
+
+        if let Some(input) = self.active_input_mut() {
+            input.insert_text(trimmed);
+            self.cursor_blink_visible = true;
+            self.on_active_input_changed(cx);
+            cx.notify();
         }
     }
 
     pub fn handle_copy(&mut self, cx: &mut Context<Self>) {
-        match &self.dialog_type {
-            DialogType::GoogleDrive => {
-                if self.gdrive_show_setup {
-                    let val = if self.gdrive_setup_active_input == 0 {
-                        self.gdrive_client_id_input.clone()
-                    } else {
-                        self.gdrive_client_secret_input.clone()
-                    };
-                    if !val.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(val));
-                        self.gdrive_info_message = Some(self.i18n.get("gdrive.key_copied").to_string());
-                        cx.notify();
-                    }
-                } else if !self.gdrive_search_query.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.gdrive_search_query.clone()));
-                }
-            }
-            DialogType::PluginManager => {
-                let val = if self.plugin_show_add_repo {
-                    &self.plugin_new_repo_url
-                } else {
-                    &self.plugin_search_query
-                };
-                if !val.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
-                }
-            }
-            _ => {
-                if !self.input_text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.input_text.clone()));
-                }
+        if let Some(val) = self.active_input().and_then(|i| i.copy_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(val));
+            if matches!(self.dialog_type, DialogType::GoogleDrive) && self.gdrive_show_setup {
+                self.gdrive_info_message = Some(self.i18n.get("gdrive.key_copied").to_string());
+                cx.notify();
             }
         }
     }
 
     pub fn handle_cut(&mut self, cx: &mut Context<Self>) {
-        match &self.dialog_type {
-            DialogType::GoogleDrive => {
-                if self.gdrive_show_setup {
-                    if self.gdrive_setup_active_input == 0 {
-                        if !self.gdrive_client_id_input.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(self.gdrive_client_id_input.clone()));
-                            self.gdrive_client_id_input.clear();
-                            cx.notify();
-                        }
-                    } else if !self.gdrive_client_secret_input.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.gdrive_client_secret_input.clone()));
-                        self.gdrive_client_secret_input.clear();
-                        cx.notify();
-                    }
-                } else if !self.gdrive_search_query.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.gdrive_search_query.clone()));
-                    self.gdrive_search_query.clear();
-                    self.load_gdrive_files(cx);
-                }
-            }
-            DialogType::PluginManager => {
-                if self.plugin_show_add_repo {
-                    if !self.plugin_new_repo_url.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.plugin_new_repo_url.clone()));
-                        self.plugin_new_repo_url.clear();
-                        cx.notify();
-                    }
-                } else if !self.plugin_search_query.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.plugin_search_query.clone()));
-                    self.plugin_search_query.clear();
-                    cx.notify();
-                }
-            }
-            _ => {
-                if !self.input_text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.input_text.clone()));
-                    self.input_text.clear();
-                    cx.notify();
-                }
-            }
+        if let Some(val) = self.active_input_mut().and_then(|i| i.cut_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(val));
+            self.cursor_blink_visible = true;
+            self.on_active_input_changed(cx);
+            cx.notify();
         }
     }
 
-    pub fn handle_select_all(&mut self, _cx: &mut Context<Self>) {
-        // Absorbs select-all so background editor doesn't select everything
+    pub fn handle_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = self.active_input_mut() {
+            input.select_all();
+            self.cursor_blink_visible = true;
+            cx.notify();
+        }
     }
 
     fn save_gdrive_setup_and_connect(&mut self, cx: &mut Context<Self>) {
-        let client_id = self.gdrive_client_id_input.trim();
-        let client_secret = self.gdrive_client_secret_input.trim();
+        let client_id = self.gdrive_client_id_input.text().trim().to_string();
+        let client_secret = self.gdrive_client_secret_input.text().trim().to_string();
         if client_id.is_empty() {
             self.gdrive_error = Some(self.i18n.get("gdrive.credentials_missing").to_string());
             cx.notify();
             return;
         }
 
-        let _ = zee_core::config::Config::save_gdrive_credentials(client_id, client_secret);
+        let _ = zee_core::config::Config::save_gdrive_credentials(&client_id, &client_secret);
         self.workspace.update(cx, |w, _| {
-            w.config.gdrive_client_id = Some(client_id.to_string());
-            w.config.gdrive_client_secret = if client_secret.is_empty() { None } else { Some(client_secret.to_string()) };
+            w.config.gdrive_client_id = Some(client_id.clone());
+            w.config.gdrive_client_secret = if client_secret.is_empty() { None } else { Some(client_secret.clone()) };
         });
 
         self.gdrive_show_setup = false;
@@ -970,33 +1016,100 @@ impl Dialog {
 
     fn handle_keydown(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.cursor_blink_visible = true;
+        let primary_mod = if cfg!(target_os = "macos") {
+            event.keystroke.modifiers.platform
+        } else {
+            event.keystroke.modifiers.control
+        };
+
+        // Clipboard & Select-All shortcuts on both macOS and Windows/Linux
+        if primary_mod && self.accepts_text_input() {
+            match event.keystroke.key.as_str() {
+                "a" => {
+                    self.handle_select_all(cx);
+                    return;
+                }
+                "c" => {
+                    self.handle_copy(cx);
+                    return;
+                }
+                "x" => {
+                    self.handle_cut(cx);
+                    return;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.handle_paste(&text, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Never intercept Enter/Escape/arrows while an OS IME composition is active
+        if self.active_input().map(|i| i.is_composing()).unwrap_or(false) {
+            return;
+        }
+
+        let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "tab" => {
                 if matches!(self.dialog_type, DialogType::UnsavedChanges { .. }) {
-                    if event.keystroke.modifiers.shift {
+                    if shift {
                         self.button_idx = (self.button_idx + 2) % 3; // 0->2, 1->0, 2->1
                     } else {
                         self.button_idx = (self.button_idx + 1) % 3;
+                    }
+                } else if let DialogType::ExternalChange { intent, .. } = &self.dialog_type {
+                    let count = match intent {
+                        ExternalChangeIntent::FocusDetected => 2,
+                        ExternalChangeIntent::SaveConflict => 3,
+                    };
+                    if shift {
+                        self.button_idx = (self.button_idx + count - 1) % count;
+                    } else {
+                        self.button_idx = (self.button_idx + 1) % count;
                     }
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) && self.gdrive_show_setup {
                     self.gdrive_setup_active_input = (self.gdrive_setup_active_input + 1) % 2;
                 }
             }
             "left" => {
-                if matches!(self.dialog_type, DialogType::UnsavedChanges { .. }) {
+                if matches!(self.dialog_type, DialogType::UnsavedChanges { .. } | DialogType::ExternalChange { .. }) {
                     self.button_idx = self.button_idx.saturating_sub(1);
+                } else if let Some(input) = self.active_input_mut() {
+                    input.move_left(shift);
                 }
             }
             "right" => {
                 if matches!(self.dialog_type, DialogType::UnsavedChanges { .. }) {
                     self.button_idx = (self.button_idx + 1).min(2);
+                } else if let DialogType::ExternalChange { intent, .. } = &self.dialog_type {
+                    let max_idx = match intent {
+                        ExternalChangeIntent::FocusDetected => 1,
+                        ExternalChangeIntent::SaveConflict => 2,
+                    };
+                    self.button_idx = (self.button_idx + 1).min(max_idx);
+                } else if let Some(input) = self.active_input_mut() {
+                    input.move_right(shift);
+                }
+            }
+            "home" => {
+                if let Some(input) = self.active_input_mut() {
+                    input.move_home(shift);
+                }
+            }
+            "end" => {
+                if let Some(input) = self.active_input_mut() {
+                    input.move_end(shift);
                 }
             }
             "up" => {
                 if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) {
                     self.selected_idx = self.selected_idx.saturating_sub(1);
                     if !self.files.is_empty() {
-                        self.input_text = self.files[self.selected_idx].name.clone();
+                        self.input.set_text(self.files[self.selected_idx].name.clone());
                     }
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
@@ -1015,7 +1128,7 @@ impl Dialog {
                 if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs)
                     && !self.files.is_empty() {
                         self.selected_idx = (self.selected_idx + 1).min(self.files.len() - 1);
-                        self.input_text = self.files[self.selected_idx].name.clone();
+                        self.input.set_text(self.files[self.selected_idx].name.clone());
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
                         self.gdrive_setup_active_input = 1;
@@ -1033,63 +1146,38 @@ impl Dialog {
                     }
                 }
             }
-            "v" if event.keystroke.modifiers.platform || event.keystroke.modifiers.control => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.handle_paste(&text, cx);
-                }
-            }
             "backspace" => {
-                if matches!(self.dialog_type, DialogType::PluginManager) {
-                    if self.plugin_show_add_repo {
-                        self.plugin_new_repo_url.pop();
-                    } else {
-                        self.plugin_search_query.pop();
-                    }
-                } else if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) && event.keystroke.modifiers.platform {
+                if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) && event.keystroke.modifiers.platform {
                     if let Some(parent) = self.current_dir.parent() {
                         self.current_dir = parent.to_path_buf();
                         self.refresh_files();
                     }
-                } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
-                    if self.gdrive_show_setup {
-                        if self.gdrive_setup_active_input == 0 {
-                            self.gdrive_client_id_input.pop();
-                        } else {
-                            self.gdrive_client_secret_input.pop();
-                        }
-                    } else if !self.gdrive_search_query.is_empty() {
-                        self.gdrive_search_query.pop();
-                        self.load_gdrive_files(cx);
-                    } else if self.gdrive_folder_stack.len() > 1 {
-                        self.gdrive_folder_stack.pop();
-                        self.gdrive_current_folder_id = self.gdrive_folder_stack.last().and_then(|(id, _)| id.clone());
-                        self.load_gdrive_files(cx);
+                } else if matches!(self.dialog_type, DialogType::GoogleDrive)
+                    && !self.gdrive_show_setup
+                    && self.gdrive_search_query.is_empty()
+                    && self.gdrive_folder_stack.len() > 1
+                {
+                    self.gdrive_folder_stack.pop();
+                    self.gdrive_current_folder_id = self.gdrive_folder_stack.last().and_then(|(id, _)| id.clone());
+                    self.load_gdrive_files(cx);
+                } else if let Some(input) = self.active_input_mut() {
+                    if input.backspace() {
+                        self.on_active_input_changed(cx);
                     }
-                } else if matches!(self.dialog_type, DialogType::FuzzyFinder) {
-                    self.input_text.pop();
-                    self.fuzzy_filtered_files = zee_core::fuzzy::filter_and_rank_files(&self.input_text, &self.fuzzy_workspace_files)
-                        .into_iter()
-                        .take(50)
-                        .map(|(p, _)| p.clone())
-                        .collect();
-                    self.fuzzy_selected_idx = 0;
-                } else if matches!(self.dialog_type, DialogType::ProjectSearch) {
-                    self.input_text.pop();
-                    let root = self.workspace.read(cx).file_tree.root_path.clone();
-                    let q = zee_core::search::SearchQuery {
-                        pattern: self.input_text.clone(),
-                        flags: Default::default(),
-                    };
-                    self.project_search_matches = zee_core::search::search_project(&root, &q, 100);
-                    self.project_search_selected_idx = 0;
-                } else {
-                    self.input_text.pop();
+                }
+            }
+            "delete" => {
+                if let Some(input) = self.active_input_mut() {
+                    if input.delete_forward() {
+                        self.on_active_input_changed(cx);
+                    }
                 }
             }
             "enter" => {
                 if matches!(self.dialog_type, DialogType::PluginManager) {
                     if self.plugin_show_add_repo {
-                        let url = std::mem::take(&mut self.plugin_new_repo_url);
+                        let url = self.plugin_new_repo_url.text().to_string();
+                        self.plugin_new_repo_url.clear();
                         self.plugin_show_add_repo = false;
                         if !url.trim().is_empty() {
                             self.workspace.update(cx, |w, _| {
@@ -1118,6 +1206,30 @@ impl Dialog {
                             self.close(cx);
                         }
                         _ => self.close(cx),
+                    }
+                } else if let DialogType::ExternalChange { editor_id, intent, disk_snapshot, .. } = &self.dialog_type {
+                    let editor_id = *editor_id;
+                    let disk_snapshot = *disk_snapshot;
+                    match (intent, self.button_idx) {
+                        (ExternalChangeIntent::FocusDetected, 0) => {
+                            cx.emit(DialogEvent::ExternalReload { editor_id });
+                            self.close(cx);
+                        }
+                        (ExternalChangeIntent::FocusDetected, _) => {
+                            cx.emit(DialogEvent::ExternalKeepLocal { editor_id, disk_snapshot });
+                            self.close(cx);
+                        }
+                        (ExternalChangeIntent::SaveConflict, 0) => {
+                            cx.emit(DialogEvent::ExternalOverwrite { editor_id });
+                            self.close(cx);
+                        }
+                        (ExternalChangeIntent::SaveConflict, 1) => {
+                            cx.emit(DialogEvent::ExternalReload { editor_id });
+                            self.close(cx);
+                        }
+                        (ExternalChangeIntent::SaveConflict, _) => {
+                            self.close(cx);
+                        }
                     }
                 } else {
                     self.confirm(cx);
@@ -1148,47 +1260,7 @@ impl Dialog {
                     self.close(cx);
                 }
             }
-            k if (k.chars().count() == 1 || k.len() == 1) && !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control => {
-                if matches!(self.dialog_type, DialogType::PluginManager) {
-                    if self.plugin_show_add_repo {
-                        self.plugin_new_repo_url.push_str(k);
-                    } else {
-                        self.plugin_search_query.push_str(k);
-                    }
-                } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
-                    if self.gdrive_show_setup {
-                        if self.gdrive_setup_active_input == 0 {
-                            self.gdrive_client_id_input.push_str(k);
-                        } else {
-                            self.gdrive_client_secret_input.push_str(k);
-                        }
-                    } else {
-                        self.gdrive_search_query.push_str(k);
-                        self.load_gdrive_files(cx);
-                    }
-                } else if matches!(self.dialog_type, DialogType::FuzzyFinder) {
-                    self.input_text.push_str(k);
-                    self.fuzzy_filtered_files = zee_core::fuzzy::filter_and_rank_files(&self.input_text, &self.fuzzy_workspace_files)
-                        .into_iter()
-                        .take(50)
-                        .map(|(p, _)| p.clone())
-                        .collect();
-                    self.fuzzy_selected_idx = 0;
-                } else if matches!(self.dialog_type, DialogType::ProjectSearch) {
-                    self.input_text.push_str(k);
-                    let root = self.workspace.read(cx).file_tree.root_path.clone();
-                    let q = zee_core::search::SearchQuery {
-                        pattern: self.input_text.clone(),
-                        flags: Default::default(),
-                    };
-                    self.project_search_matches = zee_core::search::search_project(&root, &q, 100);
-                    self.project_search_selected_idx = 0;
-                } else {
-                    self.input_text.push_str(k);
-                }
-            }
             _ => {}
-
         }
         cx.notify();
     }
@@ -1196,7 +1268,7 @@ impl Dialog {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         match &self.dialog_type {
             DialogType::GoToLine => {
-                if let Ok(line) = self.input_text.parse::<usize>() {
+                if let Ok(line) = self.input.text().trim().parse::<usize>() {
                     self.workspace.update(cx, |w, _| {
                         if let Some(editor) = w.active_editor_mut() {
                             editor.cursor = editor.rope.line_to_char(line.saturating_sub(1));
@@ -1226,14 +1298,14 @@ impl Dialog {
                 }
             }
             DialogType::OpenFile | DialogType::SaveAs => {
-                if !self.files.is_empty() && self.files[self.selected_idx].is_dir && self.input_text == self.files[self.selected_idx].name {
-                    self.current_dir.push(&self.input_text);
-                    self.input_text.clear();
+                if !self.files.is_empty() && self.files[self.selected_idx].is_dir && self.input.text() == self.files[self.selected_idx].name {
+                    self.current_dir.push(self.input.text());
+                    self.input.clear();
                     self.refresh_files();
                     return;
                 }
 
-                let mut filename = self.input_text.trim().to_string();
+                let mut filename = self.input.text().trim().to_string();
                 if matches!(self.dialog_type, DialogType::SaveAs) && !filename.is_empty() && !filename.contains('.') {
                     filename.push_str(".txt");
                 }
@@ -1251,7 +1323,7 @@ impl Dialog {
                 }
             }
             DialogType::NewFile { parent_dir } => {
-                let filename = self.input_text.trim().to_string();
+                let filename = self.input.text().trim().to_string();
                 if !filename.is_empty() {
                     cx.emit(DialogEvent::CreateFile {
                         parent_dir: parent_dir.clone(),
@@ -1260,7 +1332,7 @@ impl Dialog {
                 }
             }
             DialogType::NewFolder { parent_dir } => {
-                let folder_name = self.input_text.trim().to_string();
+                let folder_name = self.input.text().trim().to_string();
                 if !folder_name.is_empty() {
                     cx.emit(DialogEvent::CreateFolder {
                         parent_dir: parent_dir.clone(),
@@ -1269,7 +1341,7 @@ impl Dialog {
                 }
             }
             DialogType::Rename { target_path } => {
-                let new_name = self.input_text.trim().to_string();
+                let new_name = self.input.text().trim().to_string();
                 if !new_name.is_empty() {
                     cx.emit(DialogEvent::RenameItem {
                         target_path: target_path.clone(),
@@ -1298,6 +1370,9 @@ pub enum DialogEvent {
     Confirm,
     Save(UnsavedChangesIntent),
     DontSave(UnsavedChangesIntent),
+    ExternalReload { editor_id: u64 },
+    ExternalKeepLocal { editor_id: u64, disk_snapshot: zee_core::buffer::DiskMetadataSnapshot },
+    ExternalOverwrite { editor_id: u64 },
     ExportConfig,
     ExportAll,
     ImportBackup,
@@ -1308,6 +1383,106 @@ pub enum DialogEvent {
 }
 
 impl EventEmitter<DialogEvent> for Dialog {}
+
+impl EntityInputHandler for Dialog {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, adjusted) = self.active_input()?.text_for_range_utf16(range_utf16)?;
+        *actual_range = Some(adjusted);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (range, reversed) = self.active_input()?.selected_range_utf16();
+        Some(UTF16Selection { range, reversed })
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        self.active_input()?.marked_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.active_input_mut() {
+            input.unmark_text();
+            self.on_active_input_changed(cx);
+            cx.notify();
+        }
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        Dialog::accepts_text_input(self)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(input) = self.active_input_mut() {
+            input.replace_text_in_range_utf16(replacement_range, text);
+            self.cursor_blink_visible = true;
+            self.on_active_input_changed(cx);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_to_replace: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(input) = self.active_input_mut() {
+            input.replace_and_mark_text_in_range_utf16(
+                range_to_replace,
+                new_text,
+                new_selected_range_utf16,
+            );
+            self.cursor_blink_visible = true;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let input = self.active_input()?;
+        let dialog_bounds = self.last_dialog_bounds.unwrap_or(element_bounds);
+        // Position the IME candidate popup cleanly inside the dialog input area
+        let anchor_bounds = Bounds {
+            origin: Point::new(dialog_bounds.origin.x + px(20.0), dialog_bounds.origin.y + px(56.0)),
+            size: Size::new((dialog_bounds.size.width - px(40.0)).max(px(120.0)), px(32.0)),
+        };
+        Some(input.ime_bounds_for_range(range_utf16, anchor_bounds, 13.0, 12.0))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
 
 impl Render for Dialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1320,6 +1495,9 @@ impl Render for Dialog {
         let (width, height) = self.dialog_dimensions();
         let dialog_width = px(width);
         let dialog_max_h = px(height);
+        let entity_for_ime = cx.entity().clone();
+        let focus_for_ime = self.focus_handle.clone();
+        let wants_ime = self.accepts_text_input();
 
         div()
             .occlude()
@@ -1351,6 +1529,7 @@ impl Render for Dialog {
             }))
             .child(
                 div()
+                    .relative()
                     .occlude()
                     .w(dialog_width)
                     .max_h(dialog_max_h)
@@ -1379,6 +1558,28 @@ impl Render for Dialog {
                     .on_mouse_up(MouseButton::Right, cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
+                    .child(
+                        canvas(
+                            move |_bounds, _window, _cx| {},
+                            move |bounds, (), window, cx| {
+                                entity_for_ime.update(cx, |this, _| {
+                                    this.last_dialog_bounds = Some(bounds);
+                                });
+                                if wants_ime && focus_for_ime.is_focused(window) {
+                                    window.handle_input(
+                                        &focus_for_ime,
+                                        ElementInputHandler::new(bounds, entity_for_ime.clone()),
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h_full(),
+                    )
                     .child(self.render_content(cx))
             )
     }
@@ -1390,6 +1591,8 @@ impl Dialog {
         let theme = &workspace.theme;
         let fg = led_color_to_gpui(theme.editor.foreground);
         let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
+        let caret_color = led_color_to_gpui(theme.editor.cursor);
+        let selection_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.75);
         let button_bg = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.1);
         let button_hover = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.2);
         let border_color = with_alpha(led_color_to_gpui(theme.editor.line_number), 0.35);
@@ -1738,18 +1941,15 @@ impl Dialog {
                             .px_3()
                             .flex()
                             .items_center()
-                            .child(
-                                if self.input_text.is_empty() {
-                                    div()
-                                        .text_color(with_alpha(led_color_to_gpui(theme.editor.foreground), 0.45))
-                                        .text_size(px(13.0))
-                                        .child("Enter line number...")
-                                } else {
-                                    div()
-                                        .text_size(px(13.0))
-                                        .child(self.input_text.clone())
-                                }
-                            )
+                            .child(self.input.render_content(
+                                "Enter line number...",
+                                true,
+                                self.cursor_blink_visible,
+                                13.0,
+                                fg,
+                                caret_color,
+                                selection_bg,
+                            ))
                     )
                     .child(
                         div()
@@ -1864,7 +2064,15 @@ impl Dialog {
                                     .flex()
                                     .items_center()
                                     .text_size(px(12.0))
-                                    .child(self.input_text.clone())
+                                    .child(self.input.render_content(
+                                        "",
+                                        true,
+                                        self.cursor_blink_visible,
+                                        12.0,
+                                        fg,
+                                        caret_color,
+                                        selection_bg,
+                                    ))
                             )
                     )
                     .child(
@@ -1998,6 +2206,156 @@ impl Dialog {
                                     .child(self.i18n.get("dialog.cancel").to_string())
                             )
                     )
+            }
+            DialogType::ExternalChange { editor_id, filename, intent, disk_snapshot } => {
+                let button_idx = self.button_idx;
+                let editor_id = *editor_id;
+                let disk_snapshot = *disk_snapshot;
+                let intent = *intent;
+                let body = match intent {
+                    ExternalChangeIntent::FocusDetected => {
+                        self.i18n.get("dialog.external_change_message").replace("{filename}", filename)
+                    }
+                    ExternalChangeIntent::SaveConflict => {
+                        self.i18n.get("dialog.external_change_save_conflict").replace("{filename}", filename)
+                    }
+                };
+
+                let buttons = match intent {
+                    ExternalChangeIntent::FocusDetected => div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .mt_3()
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if button_idx == 0 { accent } else { button_bg })
+                                .text_color(if button_idx == 0 { gpui::rgb(0xffffff) } else { fg })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if button_idx == 0 { gpui::rgb(0xffffff) } else { hsla(0., 0., 0., 0.).into() })
+                                .hover(move |s| if button_idx != 0 { s.bg(button_hover) } else { s })
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.emit(DialogEvent::ExternalReload { editor_id });
+                                    this.close(cx);
+                                }))
+                                .child(self.i18n.get("dialog.external_change_reload").to_string()),
+                        )
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(button_bg)
+                                .text_color(fg)
+                                .text_size(px(12.5))
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if button_idx == 1 { gpui::rgb(0xffffff) } else { hsla(0., 0., 0., 0.).into() })
+                                .hover(move |s| s.bg(button_hover))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.emit(DialogEvent::ExternalKeepLocal { editor_id, disk_snapshot });
+                                    this.close(cx);
+                                }))
+                                .child(self.i18n.get("dialog.external_change_keep").to_string()),
+                        ),
+                    ExternalChangeIntent::SaveConflict => div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .mt_3()
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if button_idx == 0 { gpui::rgb(0xd32f2f) } else { button_bg })
+                                .text_color(if button_idx == 0 { gpui::rgb(0xffffff) } else { fg })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if button_idx == 0 { gpui::rgb(0xffffff) } else { hsla(0., 0., 0., 0.).into() })
+                                .hover(move |s| if button_idx != 0 { s.bg(button_hover) } else { s })
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.emit(DialogEvent::ExternalOverwrite { editor_id });
+                                    this.close(cx);
+                                }))
+                                .child(self.i18n.get("dialog.external_change_overwrite").to_string()),
+                        )
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if button_idx == 1 { accent } else { button_bg })
+                                .text_color(if button_idx == 1 { gpui::rgb(0xffffff) } else { fg })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if button_idx == 1 { gpui::rgb(0xffffff) } else { hsla(0., 0., 0., 0.).into() })
+                                .hover(move |s| if button_idx != 1 { s.bg(button_hover) } else { s })
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.emit(DialogEvent::ExternalReload { editor_id });
+                                    this.close(cx);
+                                }))
+                                .child(self.i18n.get("dialog.external_change_reload").to_string()),
+                        )
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(button_bg)
+                                .text_color(fg)
+                                .text_size(px(12.5))
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(if button_idx == 2 { gpui::rgb(0xffffff) } else { hsla(0., 0., 0., 0.).into() })
+                                .hover(move |s| s.bg(button_hover))
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
+                                .child(self.i18n.get("dialog.cancel").to_string()),
+                        ),
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.i18n.get("dialog.external_change_title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(with_alpha(led_color_to_gpui(theme.editor.foreground), 0.8))
+                            .child(body),
+                    )
+                    .child(buttons)
             }
             DialogType::Message { title, message } => {
                 div()
@@ -3848,50 +4206,21 @@ impl Dialog {
                                     .text_color(with_alpha(fg, 0.5))
                                     .child("🔍")
                             )
-                            .child({
-                                let cursor_color = if self.cursor_blink_visible {
-                                    fg
-                                } else {
-                                    gpui::rgba(0x00000000)
-                                };
+                            .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .flex_grow()
-                                    .text_size(px(12.5))
-                                    .child(if self.plugin_search_query.is_empty() {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_color(cursor_color)
-                                                    .child("|")
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(with_alpha(fg, 0.45))
-                                                    .child(self.i18n.get("dialog.plugin.search_placeholder").to_string())
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_color(fg)
-                                                    .child(self.plugin_search_query.clone())
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(cursor_color)
-                                                    .child("|")
-                                            )
-                                            .into_any_element()
-                                    })
-                            })
+                                    .child(self.plugin_search_query.render_content(
+                                        self.i18n.get("dialog.plugin.search_placeholder"),
+                                        !self.plugin_show_add_repo,
+                                        self.cursor_blink_visible,
+                                        12.5,
+                                        fg,
+                                        caret_color,
+                                        selection_bg,
+                                    ))
+                            )
                             .children(if !self.plugin_search_query.is_empty() {
                                 Some(
                                     div()
@@ -3914,10 +4243,10 @@ impl Dialog {
                     .child(if self.plugin_tab == 0 {
                         // TAB 0: Installed Plugins
                         let filtered_plugins: Vec<_> = plugins.into_iter().filter(|manifest| {
-                            if self.plugin_search_query.trim().is_empty() {
+                            if self.plugin_search_query.text().trim().is_empty() {
                                 return true;
                             }
-                            let q = self.plugin_search_query.trim().to_lowercase();
+                            let q = self.plugin_search_query.text().trim().to_lowercase();
                             manifest.name.to_lowercase().contains(&q)
                                 || manifest.description.as_deref().unwrap_or("").to_lowercase().contains(&q)
                                 || manifest.id.to_lowercase().contains(&q)
@@ -3950,17 +4279,31 @@ impl Dialog {
                                             .hover(|s| s.opacity(0.9))
                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                 let workspace = this.workspace.clone();
+                                                let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+                                                    files: true,
+                                                    directories: false,
+                                                    multiple: false,
+                                                    prompt: None,
+                                                });
+                                                let bg_executor = cx.background_executor().clone();
                                                 cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
                                                     let cx = cx.clone();
                                                     async move {
-                                                        let file = rfd::AsyncFileDialog::new()
-                                                            .add_filter("Plugins (*.lua, *.toml, *.zip)", &["lua", "toml", "zip"])
-                                                            .pick_file()
-                                                            .await;
+                                                        let chosen = match path_receiver.await {
+                                                            Ok(Ok(paths)) => paths.and_then(|mut v| v.drain(..).next()),
+                                                            Ok(Err(err)) => {
+                                                                eprintln!("Local plugin dialog error: {}", err);
+                                                                None
+                                                            }
+                                                            Err(_) => None,
+                                                        };
 
-                                                        if let Some(file) = file {
-                                                            let path = file.path().to_path_buf();
-                                                            let res = zee_core::plugin::PluginManager::install_plugin_from_path(&path);
+                                                        if let Some(path) = chosen {
+                                                            let res = bg_executor
+                                                                .spawn(async move {
+                                                                    zee_core::plugin::PluginManager::install_plugin_from_path(&path)
+                                                                })
+                                                                .await;
                                                             let _ = this.update(&mut cx.clone(), |this, cx| {
                                                                 match res {
                                                                     Ok(_) => {
@@ -4031,7 +4374,7 @@ impl Dialog {
                                             .border_color(chip_border)
                                             .rounded_md()
                                             .child(if filtered_plugins.is_empty() {
-                                                if self.plugin_search_query.trim().is_empty() {
+                                                if self.plugin_search_query.text().trim().is_empty() {
                                                     div()
                                                         .h_full()
                                                         .w_full()
@@ -4249,10 +4592,10 @@ impl Dialog {
                         let (filtered_reg_list, filtered_reg_count) = match registry_plugins.as_ref() {
                             Some(list) => {
                                 let f: Vec<_> = list.iter().filter(|p| {
-                                    if self.plugin_search_query.trim().is_empty() {
+                                    if self.plugin_search_query.text().trim().is_empty() {
                                         return true;
                                     }
-                                    let q = self.plugin_search_query.trim().to_lowercase();
+                                    let q = self.plugin_search_query.text().trim().to_lowercase();
                                     p.name.to_lowercase().contains(&q)
                                         || p.description.as_deref().unwrap_or("").to_lowercase().contains(&q)
                                         || p.id.to_lowercase().contains(&q)
@@ -4378,7 +4721,6 @@ impl Dialog {
                                             }))
                                     )
                                     .children(if self.plugin_show_add_repo {
-                                        let input_val = self.plugin_new_repo_url.clone();
                                         let placeholder = self.i18n.get("dialog.plugin.repo_placeholder").to_string();
                                         let add_btn_text = self.i18n.get("dialog.plugin.repo_add").to_string();
                                         let cancel_btn_text = self.i18n.get("dialog.plugin.repo_cancel").to_string();
@@ -4403,29 +4745,15 @@ impl Dialog {
                                                         .bg(input_bg)
                                                         .border_1()
                                                         .border_color(chip_border)
-                                                        .text_size(px(11.5))
-                                                        .child(if input_val.is_empty() {
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .child(
-                                                                    div()
-                                                                        .text_color(fg)
-                                                                        .child("|")
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_color(with_alpha(fg, 0.4))
-                                                                        .child(placeholder)
-                                                                )
-                                                                .into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .text_color(fg)
-                                                                .child(format!("{}|", input_val))
-                                                                .into_any_element()
-                                                        })
+                                                        .child(self.plugin_new_repo_url.render_content(
+                                                            &placeholder,
+                                                            true,
+                                                            self.cursor_blink_visible,
+                                                            11.5,
+                                                            fg,
+                                                            caret_color,
+                                                            selection_bg,
+                                                        ))
                                                 )
                                                 .child(
                                                     div()
@@ -4442,7 +4770,8 @@ impl Dialog {
                                                         .cursor_pointer()
                                                         .hover(|s| s.opacity(0.9))
                                                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                                            let url = std::mem::take(&mut this.plugin_new_repo_url);
+                                                            let url = this.plugin_new_repo_url.text().to_string();
+                                                            this.plugin_new_repo_url.clear();
                                                             this.plugin_show_add_repo = false;
                                                             if !url.trim().is_empty() {
                                                                 this.workspace.update(cx, |w, _| {
@@ -4527,7 +4856,7 @@ impl Dialog {
                                                     .into_any_element()
                                             } else if let Some(ref reg_list) = filtered_reg_list {
                                                 if reg_list.is_empty() {
-                                                    if self.plugin_search_query.trim().is_empty() {
+                                                    if self.plugin_search_query.text().trim().is_empty() {
                                                         div()
                                                             .h_full()
                                                             .w_full()
@@ -4819,18 +5148,15 @@ impl Dialog {
                             .px_3()
                             .flex()
                             .items_center()
-                            .child(
-                                if self.input_text.is_empty() {
-                                    div()
-                                        .text_color(with_alpha(fg, 0.45))
-                                        .text_size(px(13.0))
-                                        .child("example.txt")
-                                } else {
-                                    div()
-                                        .text_size(px(13.0))
-                                        .child(self.input_text.clone())
-                                }
-                            )
+                            .child(self.input.render_content(
+                                "example.txt",
+                                true,
+                                self.cursor_blink_visible,
+                                13.0,
+                                fg,
+                                caret_color,
+                                selection_bg,
+                            ))
                     )
                     .child(
                         div()
@@ -4908,18 +5234,15 @@ impl Dialog {
                             .px_3()
                             .flex()
                             .items_center()
-                            .child(
-                                if self.input_text.is_empty() {
-                                    div()
-                                        .text_color(with_alpha(fg, 0.45))
-                                        .text_size(px(13.0))
-                                        .child("new_folder")
-                                } else {
-                                    div()
-                                        .text_size(px(13.0))
-                                        .child(self.input_text.clone())
-                                }
-                            )
+                            .child(self.input.render_content(
+                                "new_folder",
+                                true,
+                                self.cursor_blink_visible,
+                                13.0,
+                                fg,
+                                caret_color,
+                                selection_bg,
+                            ))
                     )
                     .child(
                         div()
@@ -4997,18 +5320,15 @@ impl Dialog {
                             .px_3()
                             .flex()
                             .items_center()
-                            .child(
-                                if self.input_text.is_empty() {
-                                    div()
-                                        .text_color(with_alpha(fg, 0.45))
-                                        .text_size(px(13.0))
-                                        .child("new_name")
-                                } else {
-                                    div()
-                                        .text_size(px(13.0))
-                                        .child(self.input_text.clone())
-                                }
-                            )
+                            .child(self.input.render_content(
+                                "new_name",
+                                true,
+                                self.cursor_blink_visible,
+                                13.0,
+                                fg,
+                                caret_color,
+                                selection_bg,
+                            ))
                     )
                     .child(
                         div()
@@ -5478,15 +5798,15 @@ impl Dialog {
                                                                     this.gdrive_setup_active_input = 0;
                                                                     cx.notify();
                                                                 }))
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.5))
-                                                                        .child(if self.gdrive_client_id_input.is_empty() {
-                                                                            div().text_color(with_alpha(fg, 0.4)).child("123456789-...apps.googleusercontent.com")
-                                                                        } else {
-                                                                            div().child(self.gdrive_client_id_input.clone())
-                                                                        })
-                                                                )
+                                                                .child(self.gdrive_client_id_input.render_content(
+                                                                    "123456789-...apps.googleusercontent.com",
+                                                                    self.gdrive_setup_active_input == 0,
+                                                                    self.cursor_blink_visible,
+                                                                    11.5,
+                                                                    fg,
+                                                                    caret_color,
+                                                                    selection_bg,
+                                                                ))
                                                         )
                                                         .child(
                                                             div()
@@ -5521,7 +5841,7 @@ impl Dialog {
                                                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     if !this.gdrive_client_id_input.is_empty() {
-                                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.gdrive_client_id_input.clone()));
+                                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.gdrive_client_id_input.text().to_string()));
                                                                         this.gdrive_info_message = Some(this.i18n.get("gdrive.key_copied").to_string());
                                                                         cx.notify();
                                                                     }
@@ -5563,7 +5883,7 @@ impl Dialog {
                                                                         .child(if self.gdrive_client_secret_input.is_empty() {
                                                                             div().text_color(with_alpha(fg, 0.4)).child("GOCSPX-...")
                                                                         } else {
-                                                                            div().child("•".repeat(self.gdrive_client_secret_input.len().min(30)))
+                                                                            div().child("•".repeat(self.gdrive_client_secret_input.text().chars().count().min(30)))
                                                                         })
                                                                 )
                                                         )
@@ -5600,7 +5920,7 @@ impl Dialog {
                                                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     if !this.gdrive_client_secret_input.is_empty() {
-                                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.gdrive_client_secret_input.clone()));
+                                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.gdrive_client_secret_input.text().to_string()));
                                                                         this.gdrive_info_message = Some(this.i18n.get("gdrive.key_copied").to_string());
                                                                         cx.notify();
                                                                     }
@@ -5818,13 +6138,15 @@ impl Dialog {
                                         .child(
                                             div()
                                                 .flex_grow()
-                                                .text_size(px(11.5))
-                                                .text_color(if self.gdrive_search_query.is_empty() { with_alpha(fg, 0.4) } else { fg })
-                                                .child(if self.gdrive_search_query.is_empty() {
-                                                    self.i18n.get("gdrive.search_placeholder").to_string()
-                                                } else {
-                                                    format!("{}|", self.gdrive_search_query)
-                                                })
+                                                .child(self.gdrive_search_query.render_content(
+                                                    self.i18n.get("gdrive.search_placeholder"),
+                                                    !self.gdrive_show_setup,
+                                                    self.cursor_blink_visible,
+                                                    11.5,
+                                                    fg,
+                                                    caret_color,
+                                                    selection_bg,
+                                                ))
                                         )
                                         .children(if !self.gdrive_search_query.is_empty() {
                                             Some(
@@ -6091,6 +6413,8 @@ impl Dialog {
         let theme = &workspace.theme;
         let fg = led_color_to_gpui(theme.editor.foreground);
         let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
+        let caret_color = led_color_to_gpui(theme.editor.cursor);
+        let selection_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.75);
         let button_bg = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.1);
         let button_hover = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.2);
         let border_color = with_alpha(led_color_to_gpui(theme.editor.line_number), 0.35);
@@ -6120,7 +6444,7 @@ impl Dialog {
                     .justify_center()
                     .text_color(with_alpha(fg, 0.45))
                     .text_size(px(13.0))
-                    .child(if self.input_text.is_empty() { "No files in workspace" } else { "No matching files" })
+                    .child(if self.input.is_empty() { "No files in workspace" } else { "No matching files" })
             );
         } else {
             for (i, path) in self.fuzzy_filtered_files.iter().enumerate() {
@@ -6210,18 +6534,15 @@ impl Dialog {
                     .px_3()
                     .flex()
                     .items_center()
-                    .child(
-                        if self.input_text.is_empty() {
-                            div()
-                                .text_color(with_alpha(fg, 0.45))
-                                .text_size(px(13.0))
-                                .child(self.i18n.get("dialog.fuzzy_finder_placeholder").to_string())
-                        } else {
-                            div()
-                                .text_size(px(13.0))
-                                .child(self.input_text.clone())
-                        }
-                    )
+                    .child(self.input.render_content(
+                        self.i18n.get("dialog.fuzzy_finder_placeholder"),
+                        true,
+                        self.cursor_blink_visible,
+                        13.0,
+                        fg,
+                        caret_color,
+                        selection_bg,
+                    ))
             )
             .child(list)
             .child(
@@ -6259,6 +6580,8 @@ impl Dialog {
         let theme = &workspace.theme;
         let fg = led_color_to_gpui(theme.editor.foreground);
         let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
+        let caret_color = led_color_to_gpui(theme.editor.cursor);
+        let selection_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.75);
         let button_bg = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.1);
         let button_hover = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.2);
         let border_color = with_alpha(led_color_to_gpui(theme.editor.line_number), 0.35);
@@ -6279,7 +6602,7 @@ impl Dialog {
             .flex_col()
             .gap_0p5();
 
-        if self.input_text.is_empty() {
+        if self.input.is_empty() {
             list = list.child(
                 div()
                     .p_4()
@@ -6375,18 +6698,15 @@ impl Dialog {
                     .px_3()
                     .flex()
                     .items_center()
-                    .child(
-                        if self.input_text.is_empty() {
-                            div()
-                                .text_color(with_alpha(fg, 0.45))
-                                .text_size(px(13.0))
-                                .child(self.i18n.get("dialog.project_search_placeholder").to_string())
-                        } else {
-                            div()
-                                .text_size(px(13.0))
-                                .child(self.input_text.clone())
-                        }
-                    )
+                    .child(self.input.render_content(
+                        self.i18n.get("dialog.project_search_placeholder"),
+                        true,
+                        self.cursor_blink_visible,
+                        13.0,
+                        fg,
+                        caret_color,
+                        selection_bg,
+                    ))
             )
             .child(list)
             .child(

@@ -45,7 +45,7 @@ use zee_core::buffer::Editor;
 #[cfg(not(target_os = "macos"))]
 use crate::widgets::menu_bar::{MenuBar, SubmenuId};
 
-use crate::widgets::dialog::{Dialog, DialogType, DialogEvent, UnsavedChangesIntent};
+use crate::widgets::dialog::{Dialog, DialogType, DialogEvent, UnsavedChangesIntent, ExternalChangeIntent};
 
 /// Caches VCS repository status (`is_repo`, branch, recent commits) keyed by
 /// `(root_path, plugins_version)` so the UI main thread never blocks on VCS plugin probes.
@@ -182,6 +182,8 @@ pub struct WindowView {
     save_dialog_in_flight: bool,
     /// Reentrancy guard preventing overlapping native Open File / Open Folder dialogs.
     open_dialog_in_flight: bool,
+    /// Reentrancy guard preventing overlapping background external-file-change probes.
+    external_check_in_flight: bool,
     /// Monotonic counter so stale background folder loads never overwrite a newer selection.
     folder_load_generation: u64,
 }
@@ -355,6 +357,12 @@ impl WindowView {
             let _ = state.save();
         }).detach();
 
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.schedule_external_change_check(cx);
+            }
+        }).detach();
+
         // Set initial dynamic OS window title
         let initial_window_title = workspace.read(cx).compute_window_title();
         window.set_window_title(&initial_window_title);
@@ -425,6 +433,7 @@ impl WindowView {
                         cx.notify();
                     });
                     this.update_native_menus(cx);
+                    this.schedule_external_change_check(cx);
                 }
                 TabBarEvent::New => {
                     this.tab_context_menu = None;
@@ -624,6 +633,7 @@ impl WindowView {
             vcs_status_cache: VcsStatusCache::default(),
             save_dialog_in_flight: false,
             open_dialog_in_flight: false,
+            external_check_in_flight: false,
             folder_load_generation: 0,
         };
         // Prime VCS status cache asynchronously on startup without blocking the UI thread.
@@ -763,7 +773,7 @@ impl WindowView {
                                 let needs_syntax_detection = payload.needs_syntax_detection;
                                 let (write_res, detected_syntax) = bg_executor
                                     .spawn(async move {
-                                        let write_res = Editor::write_save_payload_to_disk(&payload);
+                                        let write_res = Editor::write_save_payload_to_disk_with_snapshot(&payload);
                                         let detected_syntax = if write_res.is_ok() && needs_syntax_detection {
                                             Editor::detect_syntax(&payload.target_path)
                                         } else {
@@ -778,25 +788,35 @@ impl WindowView {
                                     })
                                     .await;
 
-                                if let Err(err) = write_res {
-                                    eprintln!("Failed to save {:?}: {}", target_path, err);
-                                } else {
-                                    let _ = this_weak.update(&mut cx, |view, cx| {
-                                        view.workspace.update(cx, |w, cx| {
-                                            w.complete_editor_save(
-                                                editor_id,
-                                                target_path.clone(),
-                                                snapshot_undo_len,
-                                                snapshot_fingerprint,
-                                                detected_syntax,
-                                            );
-                                            if intent == UnsavedChangesIntent::Reload {
-                                                let _ = w.reload_active_editor();
-                                            }
-                                            cx.notify();
+                                match write_res {
+                                    Err(err) => {
+                                        let err_msg = err.to_string();
+                                        eprintln!("Failed to save {:?}: {}", target_path, err_msg);
+                                        let _ = this_weak.update(&mut cx, |view, cx| {
+                                            view.show_save_error_dialog(&target_path, &err_msg, cx);
                                         });
-                                        view.update_native_menus(cx);
-                                    });
+                                        // Abort follow-up CloseTab / CloseWindow / Quit so unsaved work is never lost
+                                        return;
+                                    }
+                                    Ok(disk_snapshot) => {
+                                        let _ = this_weak.update(&mut cx, |view, cx| {
+                                            view.workspace.update(cx, |w, cx| {
+                                                w.complete_editor_save(
+                                                    editor_id,
+                                                    target_path.clone(),
+                                                    snapshot_undo_len,
+                                                    snapshot_fingerprint,
+                                                    detected_syntax,
+                                                );
+                                                w.update_editor_disk_snapshot_by_id(editor_id, disk_snapshot);
+                                                if intent == UnsavedChangesIntent::Reload {
+                                                    let _ = w.reload_active_editor();
+                                                }
+                                                cx.notify();
+                                            });
+                                            view.update_native_menus(cx);
+                                        });
+                                    }
                                 }
                             } else if intent == UnsavedChangesIntent::Reload {
                                 let _ = this_weak.update(&mut cx, |view, cx| {
@@ -884,6 +904,28 @@ impl WindowView {
                             });
                         }
                     }).detach();
+                }
+                DialogEvent::ExternalReload { editor_id } => {
+                    let editor_id = *editor_id;
+                    this.dismiss_dialog(cx);
+                    this.spawn_async_reload_by_id(editor_id, false, cx);
+                }
+                DialogEvent::ExternalKeepLocal { editor_id, disk_snapshot } => {
+                    let editor_id = *editor_id;
+                    let disk_snapshot = *disk_snapshot;
+                    this.workspace.update(cx, |w, cx| {
+                        w.acknowledge_external_change_by_id(editor_id, disk_snapshot);
+                        cx.notify();
+                    });
+                    this.dismiss_dialog(cx);
+                }
+                DialogEvent::ExternalOverwrite { editor_id } => {
+                    let editor_id = *editor_id;
+                    this.dismiss_dialog(cx);
+                    let is_active = this.workspace.read(cx).active_editor().map(|e| e.id) == Some(editor_id);
+                    if is_active {
+                        this.spawn_async_save(None, cx);
+                    }
                 }
                 DialogEvent::ExportConfig => {
                     this.dismiss_dialog(cx);
@@ -1228,7 +1270,7 @@ impl WindowView {
             async move {
                 let (write_res, detected_syntax) = bg_executor
                     .spawn(async move {
-                        let write_res = Editor::write_save_payload_to_disk(&payload);
+                        let write_res = Editor::write_save_payload_to_disk_with_snapshot(&payload);
                         let detected_syntax = if write_res.is_ok() && needs_syntax_detection {
                             Editor::detect_syntax(&payload.target_path)
                         } else {
@@ -1244,7 +1286,7 @@ impl WindowView {
                     .await;
 
                 match write_res {
-                    Ok(()) => {
+                    Ok(disk_snapshot) => {
                         let _ = this.update(&mut cx, |view, cx| {
                             view.workspace.update(cx, |w, cx| {
                                 w.complete_editor_save(
@@ -1254,17 +1296,41 @@ impl WindowView {
                                     snapshot_fingerprint,
                                     detected_syntax,
                                 );
+                                w.update_editor_disk_snapshot_by_id(editor_id, disk_snapshot);
                                 cx.notify();
                             });
                             view.update_native_menus(cx);
                         });
                     }
                     Err(err) => {
-                        eprintln!("Failed to save {:?}: {}", target_path, err);
+                        let err_msg = err.to_string();
+                        eprintln!("Failed to save {:?}: {}", target_path, err_msg);
+                        let _ = this.update(&mut cx, |view, cx| {
+                            view.show_save_error_dialog(&target_path, &err_msg, cx);
+                        });
                     }
                 }
             }
         }).detach();
+    }
+
+    /// Formats a localized user-facing save error title and message for disk write failures.
+    pub(crate) fn format_save_error_dialog(
+        i18n: &I18n,
+        path: &std::path::Path,
+        err_msg: &str,
+    ) -> (String, String) {
+        let title = i18n.get("dialog.save_error_title").to_string();
+        let message = i18n
+            .get("dialog.save_error_body")
+            .replace("{path}", &path.to_string_lossy())
+            .replace("{error}", err_msg);
+        (title, message)
+    }
+
+    fn show_save_error_dialog(&mut self, path: &std::path::Path, err_msg: &str, cx: &mut Context<Self>) {
+        let (title, message) = Self::format_save_error_dialog(&self.i18n, path, err_msg);
+        self.show_dialog(DialogType::Message { title, message }, None, cx);
     }
 
     /// Opens GPUI's native Save As dialog (`cx.prompt_for_new_path`) and saves the active buffer
@@ -1330,21 +1396,234 @@ impl WindowView {
         }).detach();
     }
 
-    fn handle_save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
-        let (has_editor, has_path) = {
+    /// Reloads the buffer matching `editor_id` off the UI thread so disk reads never stall rendering.
+    ///
+    /// When `only_if_clean` is `true` (auto-reload on focus regain), aborts silently if the user
+    /// modified the buffer while the background read was in flight.
+    fn spawn_async_reload_by_id(&mut self, editor_id: u64, only_if_clean: bool, cx: &mut Context<Self>) {
+        let path = {
             let ws = self.workspace.read(cx);
-            match ws.active_editor() {
-                Some(editor) => (true, editor.path.is_some()),
-                None => (false, false),
-            }
+            ws.editors
+                .iter()
+                .find(|e| e.id == editor_id)
+                .and_then(|e| e.path.clone())
         };
-        if !has_editor {
+        let Some(path) = path else {
+            return;
+        };
+        let bg_executor = cx.background_executor().clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let res = bg_executor
+                    .spawn(async move { Editor::read_reload_payload(&path) })
+                    .await;
+                if let Ok(payload) = res {
+                    let _ = this.update(&mut cx, |view, cx| {
+                        let updated = view.workspace.update(cx, |w, cx| {
+                            let applied = w.apply_reloaded_editor_by_id(editor_id, payload, only_if_clean);
+                            if applied {
+                                cx.notify();
+                            }
+                            applied
+                        });
+                        if updated {
+                            view.update_native_menus(cx);
+                        }
+                    });
+                }
+            }
+        }).detach();
+    }
+
+    /// Probes the active editor's backing file off the UI thread when the window regains focus
+    /// or tabs are switched:
+    /// - Clean buffer + external modification -> auto-reload off-thread seamlessly.
+    /// - Dirty buffer + external modification -> prompt with [`DialogType::ExternalChange`]
+    ///   (unless the user already chose to keep local changes for that exact disk version).
+    /// - Permission-only change (`chmod`) -> sync `read_only` badge without prompting.
+    fn schedule_external_change_check(&mut self, cx: &mut Context<Self>) {
+        if self.external_check_in_flight || self.dialog.is_some() {
             return;
         }
-        if has_path {
-            self.spawn_async_save(None, cx);
-        } else {
+        let probe_info = {
+            let ws = self.workspace.read(cx);
+            ws.active_editor().and_then(|ed| {
+                let path = ed.path.clone()?;
+                let baseline = ed.disk_snapshot?;
+                Some((
+                    ed.id,
+                    path,
+                    baseline,
+                    ed.acknowledged_external_snapshot,
+                    ed.is_modified(),
+                    ed.read_only,
+                ))
+            })
+        };
+        let Some((editor_id, path, baseline, acknowledged, was_modified, prev_read_only)) = probe_info else {
+            return;
+        };
+
+        self.external_check_in_flight = true;
+        let bg_executor = cx.background_executor().clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let (status, current_read_only, reload_payload) = bg_executor
+                    .spawn(async move {
+                        let current_meta = zee_core::buffer::DiskMetadataSnapshot::from_path(&path);
+                        let current_ro = current_meta.as_ref().ok().map(|m| m.read_only);
+                        let status = Editor::classify_external_change(
+                            Some(baseline),
+                            acknowledged,
+                            current_meta.map_err(|e| e.kind()),
+                        );
+                        // Pre-read on the background thread when the buffer was clean so auto-reload
+                        // needs zero main-thread I/O.
+                        let reload_payload = if !was_modified
+                            && matches!(status, zee_core::buffer::ExternalChangeStatus::Modified(_))
+                        {
+                            Editor::read_reload_payload(&path).ok()
+                        } else {
+                            None
+                        };
+                        (status, current_ro, reload_payload)
+                    })
+                    .await;
+
+                let _ = this.update(&mut cx, |view, cx| {
+                    view.external_check_in_flight = false;
+
+                    // Sync OS read-only permission changes even when content is unchanged
+                    if let Some(ro) = current_read_only {
+                        if ro != prev_read_only {
+                            let changed = view.workspace.update(cx, |w, cx| {
+                                let c = w.sync_editor_read_only_by_id(editor_id, ro);
+                                if c {
+                                    cx.notify();
+                                }
+                                c
+                            });
+                            if changed {
+                                view.update_native_menus(cx);
+                            }
+                        }
+                    }
+
+                    if let zee_core::buffer::ExternalChangeStatus::Modified(disk_snapshot) = status {
+                        let still_clean = view
+                            .workspace
+                            .read(cx)
+                            .editors
+                            .iter()
+                            .find(|e| e.id == editor_id)
+                            .map(|e| !e.is_modified())
+                            .unwrap_or(false);
+
+                        if still_clean {
+                            if let Some(payload) = reload_payload {
+                                view.workspace.update(cx, |w, cx| {
+                                    w.apply_reloaded_editor_by_id(editor_id, payload, true);
+                                    cx.notify();
+                                });
+                                view.update_native_menus(cx);
+                            } else {
+                                view.spawn_async_reload_by_id(editor_id, true, cx);
+                            }
+                        } else if view.dialog.is_none() {
+                            let filename = view
+                                .workspace
+                                .read(cx)
+                                .editors
+                                .iter()
+                                .find(|e| e.id == editor_id)
+                                .and_then(|e| e.path.as_ref())
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| view.i18n.get("status.no_name").to_string());
+                            view.show_dialog(
+                                DialogType::ExternalChange {
+                                    editor_id,
+                                    filename,
+                                    intent: ExternalChangeIntent::FocusDetected,
+                                    disk_snapshot,
+                                },
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn handle_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        let save_info = {
+            let ws = self.workspace.read(cx);
+            ws.active_editor().map(|editor| {
+                (
+                    editor.id,
+                    editor.path.clone(),
+                    editor.read_only,
+                    editor.disk_snapshot,
+                )
+            })
+        };
+        let Some((editor_id, path_opt, is_read_only, baseline)) = save_info else {
+            return;
+        };
+
+        let Some(path) = path_opt else {
             self.prompt_and_save_as(cx);
+            return;
+        };
+
+        if is_read_only {
+            let filename = path.to_string_lossy().into_owned();
+            let title = self.i18n.get("dialog.read_only_title").to_string();
+            let message = self
+                .i18n
+                .get("dialog.read_only_message")
+                .replace("{filename}", &filename);
+            self.show_dialog(DialogType::Message { title, message }, Some(window), cx);
+            return;
+        }
+
+        // Pre-save conflict check off the UI thread (ignoring `acknowledged_external_snapshot`
+        // so Cmd+S always warns before overwriting an externally modified file).
+        if let Some(base) = baseline {
+            let path_for_bg = path.clone();
+            let bg_executor = cx.background_executor().clone();
+            cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut cx = cx.clone();
+                async move {
+                    let status = bg_executor
+                        .spawn(async move {
+                            Editor::check_external_change_on_disk(&path_for_bg, Some(base), None)
+                        })
+                        .await;
+                    let _ = this.update(&mut cx, |view, cx| {
+                        if let zee_core::buffer::ExternalChangeStatus::Modified(disk_snapshot) = status {
+                            let filename = path.to_string_lossy().into_owned();
+                            view.show_dialog(
+                                DialogType::ExternalChange {
+                                    editor_id,
+                                    filename,
+                                    intent: ExternalChangeIntent::SaveConflict,
+                                    disk_snapshot,
+                                },
+                                None,
+                                cx,
+                            );
+                        } else {
+                            view.spawn_async_save(None, cx);
+                        }
+                    });
+                }
+            }).detach();
+        } else {
+            self.spawn_async_save(None, cx);
         }
     }
 
@@ -1958,10 +2237,16 @@ impl WindowView {
         });
     }
 
-    fn handle_cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &self.dialog {
             dialog.update(cx, |d, cx| {
                 d.handle_cut(cx);
+            });
+            return;
+        }
+        if self.find_panel.read(cx).has_focus(window) {
+            self.find_panel.update(cx, |fp, cx| {
+                fp.handle_cut(window, cx);
             });
             return;
         }
@@ -1986,10 +2271,16 @@ impl WindowView {
         }
     }
 
-    fn handle_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &self.dialog {
             dialog.update(cx, |d, cx| {
                 d.handle_copy(cx);
+            });
+            return;
+        }
+        if self.find_panel.read(cx).has_focus(window) {
+            self.find_panel.update(cx, |fp, cx| {
+                fp.handle_copy(window, cx);
             });
             return;
         }
@@ -2006,13 +2297,19 @@ impl WindowView {
         }
     }
 
-    fn handle_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(text) = item.text() {
                 let text = text.clone();
                 if let Some(dialog) = &self.dialog {
                     dialog.update(cx, |d, cx| {
                         d.handle_paste(&text, cx);
+                    });
+                    return;
+                }
+                if self.find_panel.read(cx).has_focus(window) {
+                    self.find_panel.update(cx, |fp, cx| {
+                        fp.handle_paste(&text, window, cx);
                     });
                     return;
                 }
@@ -2034,10 +2331,16 @@ impl WindowView {
         }
     }
 
-    fn handle_select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &self.dialog {
             dialog.update(cx, |d, cx| {
                 d.handle_select_all(cx);
+            });
+            return;
+        }
+        if self.find_panel.read(cx).has_focus(window) {
+            self.find_panel.update(cx, |fp, cx| {
+                fp.handle_select_all(window, cx);
             });
             return;
         }
@@ -2721,21 +3024,28 @@ impl WindowView {
 
     fn trigger_export(include_plugins: bool, _i18n: I18n, cx: &mut Context<Self>) {
         let default_name = if include_plugins { "zee-backup.zip" } else { "zee-config.zip" };
+        let default_dir = zee_core::file_tree::user_root_dir();
+        let path_receiver = cx.prompt_for_new_path(&default_dir, Some(default_name));
+        let bg_executor = cx.background_executor().clone();
         let view_handle = cx.entity().clone();
         cx.spawn(move |_, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let file = rfd::AsyncFileDialog::new()
-                    .set_file_name(default_name)
-                    .add_filter("Zip Archive", &["zip"])
-                    .add_filter("Tar Gz Archive", &["tar.gz", "tgz"])
-                    .save_file()
-                    .await;
+                let chosen = match path_receiver.await {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(err)) => {
+                        eprintln!("Export backup dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
 
-                if let Some(file) = file {
-                    let path = file.path().to_path_buf();
-                    let res = zee_core::export_backup(&path, include_plugins);
-                    cx.update(|cx| {
+                if let Some(path) = chosen {
+                    let path_for_bg = path.clone();
+                    let res = bg_executor
+                        .spawn(async move { zee_core::export_backup(&path_for_bg, include_plugins) })
+                        .await;
+                    let _ = cx.update(|cx| {
                         view_handle.update(cx, |this, cx| {
                             match res {
                                 Ok(report) => {
@@ -2759,19 +3069,32 @@ impl WindowView {
     }
 
     fn trigger_import(_i18n: I18n, cx: &mut Context<Self>) {
+        let path_receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let bg_executor = cx.background_executor().clone();
         let view_handle = cx.entity().clone();
         cx.spawn(move |_, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let file = rfd::AsyncFileDialog::new()
-                    .add_filter("Zee Backup / Config", &["zip", "tar.gz", "tgz", "toml"])
-                    .pick_file()
-                    .await;
+                let chosen = match path_receiver.await {
+                    Ok(Ok(paths)) => paths.and_then(|mut v| v.drain(..).next()),
+                    Ok(Err(err)) => {
+                        eprintln!("Import backup dialog error: {}", err);
+                        None
+                    }
+                    Err(_) => None,
+                };
 
-                if let Some(file) = file {
-                    let path = file.path().to_path_buf();
-                    let res = zee_core::import_backup(&path);
-                    cx.update(|cx| {
+                if let Some(path) = chosen {
+                    let path_for_bg = path.clone();
+                    let res = bg_executor
+                        .spawn(async move { zee_core::import_backup(&path_for_bg) })
+                        .await;
+                    let _ = cx.update(|cx| {
                         view_handle.update(cx, |this, cx| {
                             match res {
                                 Ok(report) => {

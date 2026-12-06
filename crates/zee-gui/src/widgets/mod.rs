@@ -5,6 +5,7 @@ pub mod find_panel;
 pub mod status_bar;
 pub mod dialog;
 pub mod sidebar_view;
+pub mod text_input;
 
 use gpui::Rgba;
 use zee_core::theme::Color as LedColor;

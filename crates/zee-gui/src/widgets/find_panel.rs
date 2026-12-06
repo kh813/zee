@@ -1,19 +1,40 @@
+//! In-buffer Find & Replace panel with full UTF-16 IME (Japanese/CJK) support,
+//! cursor navigation, selection, and clipboard editing (`Cmd/Ctrl+A/C/X/V`).
+//!
+//! # Input Architecture
+//! Both the Find and Replace fields are backed by [`SingleLineInput`] and wired to
+//! GPUI's [`EntityInputHandler`] via per-field `canvas` overlays that call
+//! `window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx)`.
+//! Printable characters (ASCII, symbols, and Japanese IME composition/commit) flow
+//! exclusively through `EntityInputHandler` so there is never double-insertion or
+//! ASCII-only `k.len() == 1` filtering.
+
 use gpui::*;
 use crate::workspace::Workspace;
 use zee_core::search::{SearchQuery, SearchFlags};
 use crate::widgets::{led_color_to_gpui, ui_font_family, with_alpha};
+use crate::widgets::text_input::SingleLineInput;
 
 #[derive(Clone, Debug)]
 pub enum FindPanelEvent {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveField {
+    Find,
+    Replace,
+}
+
 pub struct FindPanel {
     workspace: Entity<Workspace>,
-    find_text: String,
-    replace_text: String,
+    find_input: SingleLineInput,
+    replace_input: SingleLineInput,
     find_focus: FocusHandle,
     replace_focus: FocusHandle,
+    active_field: ActiveField,
+    last_find_bounds: Option<Bounds<Pixels>>,
+    last_replace_bounds: Option<Bounds<Pixels>>,
     is_replace_mode: bool,
     match_case: bool,
     whole_word: bool,
@@ -30,6 +51,12 @@ impl FindPanel {
         self.is_visible
     }
 
+    /// Returns `true` when the Find panel is visible and either of its input fields holds focus.
+    pub fn has_focus(&self, window: &Window) -> bool {
+        self.is_visible
+            && (self.find_focus.is_focused(window) || self.replace_focus.is_focused(window))
+    }
+
     /// Determines whether the caret slot should be rendered and whether it is currently
     /// opaque (visible phase of the blink cycle).
     pub fn caret_state(is_focused: bool, blink_visible: bool) -> (bool, bool) {
@@ -44,6 +71,16 @@ impl FindPanel {
     /// (when a search query already exists) or focus the Find input first (when empty).
     pub fn initial_focus_is_replace(replace_mode: bool, find_text: &str) -> bool {
         replace_mode && !find_text.is_empty()
+    }
+
+    /// Extracts a single-line selection from the active editor suitable for prefilling
+    /// the Find box when opening `Cmd/Ctrl+F`. Multi-line selections are ignored.
+    pub fn extract_prefill_from_selection(selected_text: Option<&str>) -> Option<String> {
+        let sel = selected_text?;
+        if sel.is_empty() || sel.contains('\n') || sel.contains('\r') {
+            return None;
+        }
+        Some(sel.to_string())
     }
 
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
@@ -71,10 +108,13 @@ impl FindPanel {
 
         Self {
             workspace,
-            find_text: String::new(),
-            replace_text: String::new(),
+            find_input: SingleLineInput::new(),
+            replace_input: SingleLineInput::new(),
             find_focus: cx.focus_handle(),
             replace_focus: cx.focus_handle(),
+            active_field: ActiveField::Find,
+            last_find_bounds: None,
+            last_replace_bounds: None,
             is_replace_mode: false,
             match_case: false,
             whole_word: false,
@@ -85,14 +125,56 @@ impl FindPanel {
         }
     }
 
+    fn resolved_active_field(&self, window: &Window) -> ActiveField {
+        if self.replace_focus.is_focused(window) {
+            ActiveField::Replace
+        } else if self.find_focus.is_focused(window) {
+            ActiveField::Find
+        } else {
+            self.active_field
+        }
+    }
+
+    fn input_for_field(&self, field: ActiveField) -> &SingleLineInput {
+        match field {
+            ActiveField::Find => &self.find_input,
+            ActiveField::Replace => &self.replace_input,
+        }
+    }
+
+    fn input_for_field_mut(&mut self, field: ActiveField) -> &mut SingleLineInput {
+        match field {
+            ActiveField::Find => &mut self.find_input,
+            ActiveField::Replace => &mut self.replace_input,
+        }
+    }
+
     pub fn show(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Prefill Find box with active editor's single-line selection if present.
+        let selected_prefill = {
+            let ws = self.workspace.read(cx);
+            ws.active_editor().and_then(|ed| {
+                let range = ed.selection.clone()?;
+                let s = ed.rope.slice(range).to_string();
+                Self::extract_prefill_from_selection(Some(&s))
+            })
+        };
+        if let Some(prefill) = selected_prefill {
+            self.find_input.set_text(prefill);
+            self.find_input.select_all();
+        } else if !self.find_input.is_empty() && !replace {
+            self.find_input.select_all();
+        }
+
         self.is_visible = true;
         self.is_replace_mode = replace;
         self.replace_status = None;
         self.cursor_blink_visible = true;
-        if Self::initial_focus_is_replace(replace, &self.find_text) {
+        if Self::initial_focus_is_replace(replace, self.find_input.text()) {
+            self.active_field = ActiveField::Replace;
             self.replace_focus.focus(window, cx);
         } else {
+            self.active_field = ActiveField::Find;
             self.find_focus.focus(window, cx);
         }
         let vp = window.viewport_size();
@@ -102,7 +184,7 @@ impl FindPanel {
             w.sync_viewport_from_window_size(vp.width / px(1.0), vp.height / px(1.0));
             cx.notify();
         });
-        if !self.find_text.is_empty() {
+        if !self.find_input.is_empty() {
             self.run_search(window, cx);
         }
         cx.notify();
@@ -110,6 +192,8 @@ impl FindPanel {
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.is_visible = false;
+        self.find_input.unmark_text();
+        self.replace_input.unmark_text();
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = false;
             w.find_panel_replace_mode = false;
@@ -121,7 +205,7 @@ impl FindPanel {
 
     fn current_query(&self) -> SearchQuery {
         SearchQuery {
-            pattern: self.find_text.clone(),
+            pattern: self.find_input.text().to_string(),
             flags: SearchFlags {
                 match_case: self.match_case,
                 whole_word: self.whole_word,
@@ -174,7 +258,7 @@ impl FindPanel {
 
     fn handle_search_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.current_query();
-        let replace_text = self.replace_text.clone();
+        let replace_text = self.replace_input.text().to_string();
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
@@ -196,7 +280,7 @@ impl FindPanel {
 
     fn handle_search_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.current_query();
-        let replace_text = self.replace_text.clone();
+        let replace_text = self.replace_input.text().to_string();
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
@@ -218,103 +302,318 @@ impl FindPanel {
         cx.notify();
     }
 
+    pub fn handle_copy(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let field = self.resolved_active_field(window);
+        if let Some(text) = self.input_for_field(field).copy_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub fn handle_cut(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let field = self.resolved_active_field(window);
+        if let Some(text) = self.input_for_field_mut(field).cut_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.cursor_blink_visible = true;
+            if field == ActiveField::Find {
+                self.run_search(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        let field = self.resolved_active_field(window);
+        self.input_for_field_mut(field).insert_text(text);
+        self.cursor_blink_visible = true;
+        if field == ActiveField::Find {
+            self.run_search(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_select_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let field = self.resolved_active_field(window);
+        self.input_for_field_mut(field).select_all();
+        self.cursor_blink_visible = true;
+        cx.notify();
+    }
+
+    fn handle_field_shortcuts(
+        &mut self,
+        field: ActiveField,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let primary_mod = if cfg!(target_os = "macos") {
+            event.keystroke.modifiers.platform
+        } else {
+            event.keystroke.modifiers.control
+        };
+        if !primary_mod {
+            return false;
+        }
+
+        match event.keystroke.key.as_str() {
+            "a" => {
+                self.active_field = field;
+                self.input_for_field_mut(field).select_all();
+                cx.notify();
+                true
+            }
+            "c" => {
+                self.active_field = field;
+                if let Some(text) = self.input_for_field(field).copy_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                true
+            }
+            "x" => {
+                self.active_field = field;
+                if let Some(text) = self.input_for_field_mut(field).cut_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if field == ActiveField::Find {
+                        self.run_search(window, cx);
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            "v" => {
+                self.active_field = field;
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.input_for_field_mut(field).insert_text(&text);
+                    if field == ActiveField::Find {
+                        self.run_search(window, cx);
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_find_keydown(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::Find;
+        self.cursor_blink_visible = true;
+
+        if self.handle_field_shortcuts(ActiveField::Find, event, window, cx) {
+            return;
+        }
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
             return;
         }
-        self.cursor_blink_visible = true;
+        // Let the OS IME commit/cancel active composition before Find handles Enter/Escape.
+        if self.find_input.is_composing() {
+            return;
+        }
+
+        let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "enter" => {
-                if event.keystroke.modifiers.shift {
+                if shift {
                     self.handle_search_prev(window, cx);
                 } else {
                     self.handle_search_next(window, cx);
                 }
             }
-            "tab"
-                if self.is_replace_mode => {
-                    self.replace_focus.focus(window, cx);
-                }
+            "tab" if self.is_replace_mode => {
+                self.active_field = ActiveField::Replace;
+                self.replace_focus.focus(window, cx);
+            }
             "escape" => self.hide(cx),
             "backspace" => {
-                self.find_text.pop();
-                self.run_search(window, cx);
+                if self.find_input.backspace() {
+                    self.run_search(window, cx);
+                }
             }
-            k if k.len() == 1 => {
-                self.find_text.push_str(k);
-                self.run_search(window, cx);
+            "delete" => {
+                if self.find_input.delete_forward() {
+                    self.run_search(window, cx);
+                }
             }
+            "left" => self.find_input.move_left(shift),
+            "right" => self.find_input.move_right(shift),
+            "home" => self.find_input.move_home(shift),
+            "end" => self.find_input.move_end(shift),
             _ => {}
         }
         cx.notify();
     }
 
     fn handle_replace_keydown(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::Replace;
+        self.cursor_blink_visible = true;
+
+        if self.handle_field_shortcuts(ActiveField::Replace, event, window, cx) {
+            return;
+        }
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
             return;
         }
-        self.cursor_blink_visible = true;
+        if self.replace_input.is_composing() {
+            return;
+        }
+
+        let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "enter" => {
                 self.handle_search_replace(window, cx);
             }
             "tab" => {
+                self.active_field = ActiveField::Find;
                 self.find_focus.focus(window, cx);
             }
             "escape" => self.hide(cx),
             "backspace" => {
-                self.replace_text.pop();
+                self.replace_input.backspace();
             }
-            k if k.len() == 1 => {
-                self.replace_text.push_str(k);
+            "delete" => {
+                self.replace_input.delete_forward();
             }
+            "left" => self.replace_input.move_left(shift),
+            "right" => self.replace_input.move_right(shift),
+            "home" => self.replace_input.move_home(shift),
+            "end" => self.replace_input.move_end(shift),
             _ => {}
         }
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_input_field_content(
-        text: &str,
+        input: &SingleLineInput,
         placeholder: &str,
         is_focused: bool,
         blink_visible: bool,
         fg: Rgba,
         caret_color: Rgba,
+        selection_bg: Rgba,
     ) -> Div {
-        let (show_caret, caret_opaque) = Self::caret_state(is_focused, blink_visible);
-        let active_caret_bg = if caret_opaque {
-            caret_color
-        } else {
-            gpui::rgba(0x00000000)
-        };
-        let make_caret = || {
-            div()
-                .flex_none()
-                .w(px(2.0))
-                .h(px(14.0))
-                .rounded_xs()
-                .bg(active_caret_bg)
-        };
+        let (_show_caret, caret_opaque) = Self::caret_state(is_focused, blink_visible);
+        input.render_content(
+            placeholder,
+            is_focused,
+            caret_opaque,
+            12.0,
+            fg,
+            caret_color,
+            selection_bg,
+        )
+    }
+}
 
-        if text.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(1.0))
-                .children(if show_caret { Some(make_caret()) } else { None })
-                .child(
-                    div()
-                        .text_color(with_alpha(fg, 0.45))
-                        .text_size(px(12.0))
-                        .child(placeholder.to_string()),
-                )
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .child(div().text_size(px(12.0)).text_color(fg).child(text.to_string()))
-                .children(if show_caret { Some(make_caret()) } else { None })
+impl EntityInputHandler for FindPanel {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let field = self.resolved_active_field(window);
+        let (text, adjusted) = self.input_for_field(field).text_for_range_utf16(range_utf16)?;
+        *actual_range = Some(adjusted);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if !self.is_visible {
+            return None;
         }
+        let field = self.resolved_active_field(window);
+        let (range, reversed) = self.input_for_field(field).selected_range_utf16();
+        Some(UTF16Selection { range, reversed })
+    }
+
+    fn marked_text_range(&self, window: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        let field = self.resolved_active_field(window);
+        self.input_for_field(field).marked_range_utf16()
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.resolved_active_field(window);
+        self.input_for_field_mut(field).unmark_text();
+        if field == ActiveField::Find {
+            self.run_search(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.has_focus(window)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_visible {
+            return;
+        }
+        let field = self.resolved_active_field(window);
+        self.active_field = field;
+        self.cursor_blink_visible = true;
+        self.input_for_field_mut(field).replace_text_in_range_utf16(replacement_range, text);
+        if field == ActiveField::Find {
+            self.run_search(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_to_replace: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_visible {
+            return;
+        }
+        let field = self.resolved_active_field(window);
+        self.active_field = field;
+        self.cursor_blink_visible = true;
+        self.input_for_field_mut(field).replace_and_mark_text_in_range_utf16(
+            range_to_replace,
+            new_text,
+            new_selected_range_utf16,
+        );
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let field = self.resolved_active_field(window);
+        let box_bounds = match field {
+            ActiveField::Find => self.last_find_bounds.unwrap_or(element_bounds),
+            ActiveField::Replace => self.last_replace_bounds.unwrap_or(element_bounds),
+        };
+        Some(self.input_for_field(field).ime_bounds_for_range(range_utf16, box_bounds, 12.0, 10.0))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -332,6 +631,7 @@ impl Render for FindPanel {
         let input_bg = led_color_to_gpui(theme.editor.background);
         let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
         let caret_color = led_color_to_gpui(theme.editor.cursor);
+        let selection_bg = with_alpha(led_color_to_gpui(theme.editor.selection), 0.75);
         let button_bg = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.08);
         let button_hover = with_alpha(led_color_to_gpui(theme.ui.status_bar_fg), 0.18);
 
@@ -340,7 +640,7 @@ impl Render for FindPanel {
         } else {
             (0, None)
         };
-        let match_badge = if self.find_text.is_empty() {
+        let match_badge = if self.find_input.is_empty() {
             "".to_string()
         } else if match_count == 0 {
             "No results".to_string()
@@ -356,6 +656,11 @@ impl Render for FindPanel {
 
         let is_find_focused = self.find_focus.is_focused(window);
         let is_replace_focused = self.replace_focus.is_focused(window);
+
+        let entity_for_find = cx.entity().clone();
+        let find_focus_for_ime = self.find_focus.clone();
+        let entity_for_replace = cx.entity().clone();
+        let replace_focus_for_ime = self.replace_focus.clone();
 
         div()
             .w_full()
@@ -376,6 +681,7 @@ impl Render for FindPanel {
                     .gap_2()
                     .child(
                         div()
+                            .relative()
                             .flex_grow()
                             .h(px(28.0))
                             .flex()
@@ -389,22 +695,48 @@ impl Render for FindPanel {
                             .cursor_text()
                             .track_focus(&self.find_focus)
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                this.active_field = ActiveField::Find;
                                 this.find_focus.focus(window, cx);
                                 this.cursor_blink_visible = true;
                                 cx.notify();
                             }))
                             .on_key_down(cx.listener(Self::handle_find_keydown))
+                            .child(
+                                canvas(
+                                    move |_bounds, _window, _cx| {},
+                                    move |bounds, (), window, cx| {
+                                        entity_for_find.update(cx, |this, _| {
+                                            this.last_find_bounds = Some(bounds);
+                                        });
+                                        if find_focus_for_ime.is_focused(window) {
+                                            window.handle_input(
+                                                &find_focus_for_ime,
+                                                ElementInputHandler::new(bounds, entity_for_find.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h_full(),
+                            )
                             .child(Self::render_input_field_content(
-                                &self.find_text,
+                                &self.find_input,
                                 "Find...",
                                 is_find_focused,
                                 self.cursor_blink_visible,
                                 fg,
                                 caret_color,
+                                selection_bg,
                             ))
                             .children(if !match_badge.is_empty() {
                                 Some(
                                     div()
+                                        .flex_none()
+                                        .pl_2()
                                         .text_size(px(10.5))
                                         .text_color(if match_count == 0 { gpui::rgb(0xe53935) } else { with_alpha(fg, 0.65) })
                                         .child(match_badge)
@@ -537,6 +869,7 @@ impl Render for FindPanel {
                     .gap_2()
                     .child(
                         div()
+                            .relative()
                             .flex_grow()
                             .h(px(28.0))
                             .flex()
@@ -550,20 +883,46 @@ impl Render for FindPanel {
                             .cursor_text()
                             .track_focus(&self.replace_focus)
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                this.active_field = ActiveField::Replace;
                                 this.replace_focus.focus(window, cx);
                                 this.cursor_blink_visible = true;
                                 cx.notify();
                             }))
                             .on_key_down(cx.listener(Self::handle_replace_keydown))
+                            .child(
+                                canvas(
+                                    move |_bounds, _window, _cx| {},
+                                    move |bounds, (), window, cx| {
+                                        entity_for_replace.update(cx, |this, _| {
+                                            this.last_replace_bounds = Some(bounds);
+                                        });
+                                        if replace_focus_for_ime.is_focused(window) {
+                                            window.handle_input(
+                                                &replace_focus_for_ime,
+                                                ElementInputHandler::new(bounds, entity_for_replace.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h_full(),
+                            )
                             .child(Self::render_input_field_content(
-                                &self.replace_text,
+                                &self.replace_input,
                                 "Replace with...",
                                 is_replace_focused,
                                 self.cursor_blink_visible,
                                 fg,
                                 caret_color,
+                                selection_bg,
                             ))
                             .children(self.replace_status.as_ref().map(|status| div()
+                                        .flex_none()
+                                        .pl_2()
                                         .text_size(px(10.5))
                                         .text_color(with_alpha(fg, 0.7))
                                         .child(status.clone())))
@@ -633,10 +992,17 @@ mod tests {
         assert!(!FindPanel::initial_focus_is_replace(false, "needle"));
         assert!(!FindPanel::initial_focus_is_replace(true, ""));
         assert!(FindPanel::initial_focus_is_replace(true, "needle"));
+
+        // Prefill extraction from active editor selection
+        assert_eq!(FindPanel::extract_prefill_from_selection(None), None);
+        assert_eq!(FindPanel::extract_prefill_from_selection(Some("")), None);
+        assert_eq!(FindPanel::extract_prefill_from_selection(Some("日本語検索")), Some("日本語検索".to_string()));
+        assert_eq!(FindPanel::extract_prefill_from_selection(Some("line1\nline2")), None);
+        assert_eq!(FindPanel::extract_prefill_from_selection(Some("line1\r\nline2")), None);
     }
 
     #[test]
-    fn test_find_panel_renders_caret_and_click_focus_in_find_and_replace_inputs() {
+    fn test_find_panel_supports_ime_clipboard_and_caret_rendering() {
         let src = include_str!("find_panel.rs").replace("\r\n", "\n");
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
 
@@ -665,6 +1031,27 @@ mod tests {
             "Clicking the Replace input box must focus it and show the caret immediately"
         );
 
+        let code_only: String = prod_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Must implement EntityInputHandler and wire window.handle_input for both fields (Japanese IME support)
+        assert!(
+            code_only.contains("impl EntityInputHandler for FindPanel"),
+            "FindPanel must implement EntityInputHandler for Japanese/CJK IME input"
+        );
+        assert_eq!(
+            code_only.matches("window.handle_input(").count(),
+            2,
+            "Both Find and Replace inputs must register GPUI ElementInputHandler via window.handle_input"
+        );
+        assert!(
+            !code_only.contains("k.len() == 1"),
+            "FindPanel must never restrict typing to single-byte ASCII (`k.len() == 1`)"
+        );
+
         // Caret blink loop must toggle visibility while the panel is open
         assert!(
             prod_src.contains("this.cursor_blink_visible = !this.cursor_blink_visible;"),
@@ -672,4 +1059,3 @@ mod tests {
         );
     }
 }
-

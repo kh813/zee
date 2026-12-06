@@ -355,6 +355,16 @@ impl I18n {
         m.insert("dialog.overwrite_prompt".to_string(), "File already exists. Overwrite?".to_string());
         m.insert("dialog.unsaved_changes_title".to_string(), "Unsaved Changes".to_string());
         m.insert("dialog.unsaved_changes".to_string(), "Unsaved changes in \"{filename}\".".to_string());
+        m.insert("dialog.save_error_title".to_string(), "Failed to Save File".to_string());
+        m.insert("dialog.save_error_body".to_string(), "Could not save \"{path}\":\n\n{error}".to_string());
+        m.insert("dialog.external_change_title".to_string(), "File Changed on Disk".to_string());
+        m.insert("dialog.external_change_message".to_string(), "\"{filename}\" has been modified outside Zee. Reload from disk (discarding unsaved changes) or keep your local edits?".to_string());
+        m.insert("dialog.external_change_save_conflict".to_string(), "\"{filename}\" was modified on disk after it was opened. Overwrite the file on disk, reload from disk, or cancel?".to_string());
+        m.insert("dialog.external_change_reload".to_string(), "Reload from Disk".to_string());
+        m.insert("dialog.external_change_keep".to_string(), "Keep Local Changes".to_string());
+        m.insert("dialog.external_change_overwrite".to_string(), "Overwrite".to_string());
+        m.insert("dialog.read_only_title".to_string(), "Read-Only File".to_string());
+        m.insert("dialog.read_only_message".to_string(), "\"{filename}\" is read-only. Use Save As to save a writable copy.".to_string());
 
         m.insert("dialog.file_browser.name".to_string(), "Name".to_string());
         m.insert("dialog.file_browser.size".to_string(), "Size".to_string());
@@ -685,6 +695,16 @@ impl I18n {
         m.insert("dialog.overwrite_prompt".to_string(), "ファイルが既に存在します。上書きしますか？".to_string());
         m.insert("dialog.unsaved_changes_title".to_string(), "保存されていない変更".to_string());
         m.insert("dialog.unsaved_changes".to_string(), "\"{filename}\" は変更されています。保存しますか？".to_string());
+        m.insert("dialog.save_error_title".to_string(), "ファイルの保存に失敗しました".to_string());
+        m.insert("dialog.save_error_body".to_string(), "\"{path}\" を保存できませんでした:\n\n{error}".to_string());
+        m.insert("dialog.external_change_title".to_string(), "外部でファイルが変更されました".to_string());
+        m.insert("dialog.external_change_message".to_string(), "\"{filename}\" は外部で変更されました。ディスクから再読み込み（未保存の変更を破棄）しますか、それとも現在の編集を維持しますか？".to_string());
+        m.insert("dialog.external_change_save_conflict".to_string(), "\"{filename}\" は開いた後に外部で変更されています。ディスク上のファイルを上書きしますか、再読み込みしますか？".to_string());
+        m.insert("dialog.external_change_reload".to_string(), "再読み込み".to_string());
+        m.insert("dialog.external_change_keep".to_string(), "編集を維持".to_string());
+        m.insert("dialog.external_change_overwrite".to_string(), "上書き保存".to_string());
+        m.insert("dialog.read_only_title".to_string(), "読み取り専用ファイル".to_string());
+        m.insert("dialog.read_only_message".to_string(), "\"{filename}\" は読み取り専用です。保存するには「名前を付けて保存」で別の場所に保存してください。".to_string());
 
         m.insert("dialog.file_browser.name".to_string(), "名前".to_string());
         m.insert("dialog.file_browser.size".to_string(), "サイズ".to_string());

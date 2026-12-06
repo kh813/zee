@@ -28,8 +28,10 @@ split-debuginfo = "unpacked"
 [profile.release]
 strip = true
 opt-level = "s"
-codegen-units = 1
-lto = "fat"
+# Parallel ThinLTO dramatically cuts Windows/macOS GitHub Actions release link time
+# (from ~2.5-3.5m down to ~1m) with minimal binary size overhead (~2-5%).
+codegen-units = 16
+lto = "thin"
 panic = "abort"
 
 # Fast optimized profile for local Zee.app iteration (no LTO link wait; ~4-5x faster local rebuilds)

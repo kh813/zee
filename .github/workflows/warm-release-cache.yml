@@ -4,8 +4,9 @@ on:
   push:
     branches: [ "main" ]
     paths:
+      # Only re-warm release caches when workspace dependencies, release profile, or Rust toolchain change
+      # (not on every routine version-bump Cargo.lock edit right before running release.yml).
       - "Cargo.toml"
-      - "Cargo.lock"
       - "rust-toolchain.toml"
   schedule:
     # Refresh weekly so GitHub Actions 7-day cache TTL never evicts main's release caches
@@ -19,6 +20,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
 

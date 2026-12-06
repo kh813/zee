@@ -21,6 +21,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
 
@@ -93,6 +94,7 @@ jobs:
         with:
           key: ${{ hashFiles('Cargo.toml') }}
           shared-key: "ci-${{ matrix.target }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Run workspace tests (Linux with mold linker)

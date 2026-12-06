@@ -565,6 +565,10 @@ impl Editor {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
 
+        if Self::is_binary_content(&bytes) {
+            return Err(BinaryFileError::new(path).into());
+        }
+
         let (encoding, content) = Self::decode_bytes(&bytes);
         let line_ending = if content.contains("\r\n") {
             LineEnding::Crlf
@@ -1865,7 +1869,11 @@ impl Editor {
         
         // Skip leading whitespace
         while pos > 0 && self.rope.char(pos - 1).is_whitespace() { pos -= 1; }
-        if pos == 0 { self.cursor = 0; return; }
+        if pos == 0 {
+            self.cursor = 0;
+            if extend_selection { self.update_selection(); }
+            return;
+        }
 
         let start_char = self.rope.char(pos - 1);
         if is_word_char(start_char) {
@@ -1889,7 +1897,11 @@ impl Editor {
         // Move to next char if we're at the start of current word
         pos += 1;
         while pos < len && self.rope.char(pos).is_whitespace() { pos += 1; }
-        if pos >= len { self.cursor = len.saturating_sub(1); return; }
+        if pos >= len {
+            self.cursor = len.saturating_sub(1);
+            if extend_selection { self.update_selection(); }
+            return;
+        }
 
         let start_char = self.rope.char(pos);
         if is_word_char(start_char) {
@@ -1935,6 +1947,11 @@ impl Editor {
 
         pos += 1;
         while pos < len && self.rope.char(pos).is_whitespace() { pos += 1; }
+        if pos >= len {
+            self.cursor = len.saturating_sub(1);
+            if extend_selection { self.update_selection(); }
+            return;
+        }
         while pos < len - 1 && !self.rope.char(pos + 1).is_whitespace() { pos += 1; }
 
         self.cursor = pos;
@@ -2473,7 +2490,9 @@ impl Editor {
 
                 let all_commented = !non_empty_lines.is_empty() && non_empty_lines.iter().all(|l| {
                     let trimmed = l.trim();
-                    trimmed.starts_with(start_tag.as_str()) && trimmed.ends_with(end_tag.as_str())
+                    trimmed.len() >= start_tag.len() + end_tag.len()
+                        && trimmed.starts_with(start_tag.as_str())
+                        && trimmed.ends_with(end_tag.as_str())
                 });
 
                 if all_commented {
@@ -2483,8 +2502,12 @@ impl Editor {
                         let content = line.trim_end_matches(['\r', '\n']);
                         let indent_len = content.chars().take_while(|c| c.is_whitespace()).map(|c| c.len_utf8()).sum::<usize>();
                         let (indent, rest) = content.split_at(indent_len);
-                        if rest.starts_with(start_tag.as_str()) && rest.ends_with(end_tag.as_str()) {
-                            let mut inner = &rest[start_tag.len()..rest.len() - end_tag.len()];
+                        let rest_trimmed = rest.trim_end();
+                        if rest_trimmed.len() >= start_tag.len() + end_tag.len()
+                            && rest_trimmed.starts_with(start_tag.as_str())
+                            && rest_trimmed.ends_with(end_tag.as_str())
+                        {
+                            let mut inner = &rest_trimmed[start_tag.len()..rest_trimmed.len() - end_tag.len()];
                             if inner.starts_with(' ') { inner = &inner[1..]; }
                             if inner.ends_with(' ') { inner = &inner[..inner.len() - 1]; }
                             format!("{}{}{}", indent, inner, line_ending)
@@ -3120,7 +3143,10 @@ impl Editor {
         trim_trailing_whitespace: bool,
         ensure_final_newline: bool,
     ) -> bool {
-        if self.is_markdown() || target_path.map(Self::is_markdown_path).unwrap_or(false) {
+        if self.read_only
+            || self.is_markdown()
+            || target_path.map(Self::is_markdown_path).unwrap_or(false)
+        {
             return false;
         }
 
@@ -3139,52 +3165,56 @@ impl Editor {
         let mut selection = self.selection.clone();
         let mut selection_anchor = self.selection_anchor;
 
-        if trim_trailing_whitespace {
-            let num_lines = self.rope.len_lines();
-            // Process lines from bottom to top to keep character indices of earlier lines intact
-            for line_idx in (0..num_lines).rev() {
-                let line_start_char = self.rope.line_to_char(line_idx);
-                let line_slice = self.rope.line(line_idx);
-                let line_str = line_slice.to_string();
+        // Route all cleanup edits through `delete`/`insert` inside a single undo group so
+        // `undo_stack`, `line_states`, and `line_tokens` always remain synchronized with `rope`
+        // (never panicking if the user presses Undo after saving).
+        self.with_undo_group(|this| {
+            if trim_trailing_whitespace {
+                let num_lines = this.rope.len_lines();
+                // Process lines from bottom to top to keep character indices of earlier lines intact
+                for line_idx in (0..num_lines).rev() {
+                    let line_start_char = this.rope.line_to_char(line_idx);
+                    let line_slice = this.rope.line(line_idx);
+                    let line_str = line_slice.to_string();
 
-                let trimmed_end = line_str.trim_end_matches(['\r', '\n']);
-                let without_ws = trimmed_end.trim_end_matches([' ', '\t']);
+                    let trimmed_end = line_str.trim_end_matches(['\r', '\n']);
+                    let without_ws = trimmed_end.trim_end_matches([' ', '\t']);
 
-                if without_ws.len() < trimmed_end.len() {
-                    let ws_chars_count = trimmed_end.chars().count() - without_ws.chars().count();
-                    let del_start = line_start_char + without_ws.chars().count();
-                    let del_end = del_start + ws_chars_count;
-                    self.rope.remove(del_start..del_end);
-                    cursor = adjust_pos_after_delete(cursor, del_start, del_end);
-                    if let Some(ref mut sel) = selection {
-                        sel.start = adjust_pos_after_delete(sel.start, del_start, del_end);
-                        sel.end = adjust_pos_after_delete(sel.end, del_start, del_end);
+                    if without_ws.len() < trimmed_end.len() {
+                        let ws_chars_count = trimmed_end.chars().count() - without_ws.chars().count();
+                        let del_start = line_start_char + without_ws.chars().count();
+                        let del_end = del_start + ws_chars_count;
+                        this.delete(del_start..del_end);
+                        cursor = adjust_pos_after_delete(cursor, del_start, del_end);
+                        if let Some(ref mut sel) = selection {
+                            sel.start = adjust_pos_after_delete(sel.start, del_start, del_end);
+                            sel.end = adjust_pos_after_delete(sel.end, del_start, del_end);
+                        }
+                        if let Some(ref mut anchor) = selection_anchor {
+                            *anchor = adjust_pos_after_delete(*anchor, del_start, del_end);
+                        }
+                        modified = true;
                     }
-                    if let Some(ref mut anchor) = selection_anchor {
-                        *anchor = adjust_pos_after_delete(*anchor, del_start, del_end);
-                    }
+                }
+            }
+
+            if ensure_final_newline && this.rope.len_chars() > 0 {
+                let last_char = this.rope.char(this.rope.len_chars() - 1);
+                if last_char != '\n' && last_char != '\r' {
+                    // Keep the in-memory Rope LF-normalized; `prepare_save_payload`
+                    // converts `\n` to `self.line_ending` (CRLF/CR/LF) when writing to disk.
+                    let end = this.rope.len_chars();
+                    this.insert(end, "\n");
                     modified = true;
                 }
             }
-        }
-
-        if ensure_final_newline && self.rope.len_chars() > 0 {
-            let last_char = self.rope.char(self.rope.len_chars() - 1);
-            if last_char != '\n' && last_char != '\r' {
-                // Keep the in-memory Rope LF-normalized; `prepare_save_payload`
-                // converts `\n` to `self.line_ending` (CRLF/CR/LF) when writing to disk.
-                self.rope.insert(self.rope.len_chars(), "\n");
-                modified = true;
-            }
-        }
+        });
 
         if modified {
             let len = self.rope.len_chars();
             self.cursor = cursor.min(len);
             self.selection = selection.map(|sel| sel.start.min(len)..sel.end.min(len));
             self.selection_anchor = selection_anchor.map(|a| a.min(len));
-            let num_lines = self.rope.len_lines();
-            self.update_line_states(0, num_lines);
             self.modified_since_save = true;
         }
 
@@ -3242,25 +3272,44 @@ impl Editor {
             LineEnding::Cr => content.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r"),
         };
 
-        let encoder = match self.encoding {
-            Encoding::Utf8 | Encoding::Utf8Bom => UTF_8,
-            Encoding::Utf16Le => UTF_16LE,
-            Encoding::Utf16Be => UTF_16BE,
-            Encoding::ShiftJis => SHIFT_JIS,
-            Encoding::EucJp => EUC_JP,
-            Encoding::Iso2022Jp => ISO_2022_JP,
-            Encoding::Latin1 => WINDOWS_1252,
+        // Note: `encoding_rs` follows the WHATWG standard where UTF-16LE/BE have no encoder
+        // (calling `UTF_16LE.encode()` silently outputs UTF-8!). Encode UTF-16 directly from
+        // Rust's `str::encode_utf16` so UTF-16 files are never corrupted on save.
+        let bytes = match self.encoding {
+            Encoding::Utf16Le => {
+                let mut out = Vec::with_capacity(2 + content.len() * 2);
+                out.extend_from_slice(&[0xFF, 0xFE]);
+                for unit in content.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                out
+            }
+            Encoding::Utf16Be => {
+                let mut out = Vec::with_capacity(2 + content.len() * 2);
+                out.extend_from_slice(&[0xFE, 0xFF]);
+                for unit in content.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                out
+            }
+            _ => {
+                let encoder = match self.encoding {
+                    Encoding::Utf8 | Encoding::Utf8Bom => UTF_8,
+                    Encoding::ShiftJis => SHIFT_JIS,
+                    Encoding::EucJp => EUC_JP,
+                    Encoding::Iso2022Jp => ISO_2022_JP,
+                    Encoding::Latin1 => WINDOWS_1252,
+                    Encoding::Utf16Le | Encoding::Utf16Be => unreachable!(),
+                };
+                let mut out = match self.encoding {
+                    Encoding::Utf8Bom => vec![0xEF, 0xBB, 0xBF],
+                    _ => vec![],
+                };
+                let (encoded_bytes, _, _malformed) = encoder.encode(&content);
+                out.extend_from_slice(&encoded_bytes);
+                out
+            }
         };
-
-        let mut bytes = match self.encoding {
-            Encoding::Utf8Bom => vec![0xEF, 0xBB, 0xBF],
-            Encoding::Utf16Le => vec![0xFF, 0xFE],
-            Encoding::Utf16Be => vec![0xFE, 0xFF],
-            _ => vec![],
-        };
-
-        let (encoded_bytes, _, _malformed) = encoder.encode(&content);
-        bytes.extend_from_slice(&encoded_bytes);
 
         SavePayload {
             target_path,
@@ -3860,6 +3909,9 @@ impl Editor {
     /// Returns the number of lines deleted, or a regex error.
     pub fn global_delete(&mut self, pattern: &str, invert: bool) -> Result<usize, regex::Error> {
         let re = regex::Regex::new(pattern)?;
+        if self.read_only {
+            return Ok(0);
+        }
         let text = self.rope.to_string();
         let lines: Vec<&str> = text.lines().collect();
         let mut kept_lines = Vec::new();
@@ -3875,13 +3927,22 @@ impl Editor {
             }
         }
 
+        if deleted_count == 0 {
+            return Ok(0);
+        }
+
         let mut new_text = kept_lines.join("\n");
         if text.ends_with('\n') && !new_text.is_empty() {
             new_text.push('\n');
         }
 
-        self.delete(0..self.rope.len_chars());
-        self.insert(0, &new_text);
+        self.with_undo_group(|this| {
+            let len = this.rope.len_chars();
+            this.delete(0..len);
+            if !new_text.is_empty() {
+                this.insert(0, &new_text);
+            }
+        });
         self.cursor = self.cursor.min(self.rope.len_chars());
         self.selection = None;
         self.selection_anchor = None;
@@ -4049,6 +4110,7 @@ impl Editor {
         let orig_selection = self.selection.clone();
         let orig_anchor = self.selection_anchor;
         let (start_line, end_line) = self.selected_line_bounds();
+        let first_line_start = self.rope.line_to_char(start_line);
         let last = end_line.min(self.line_count().saturating_sub(1));
         let indent_text = if expand_tab {
             " ".repeat(tab_size.max(1))
@@ -4075,7 +4137,14 @@ impl Editor {
         });
 
         if let Some(sel) = orig_selection {
-            let new_start = sel.start + added_before_start;
+            // Keep a selection that starts at column 0 anchored at column 0 so the newly
+            // inserted indentation on the first line stays included symmetrically with the
+            // remaining selected lines.
+            let new_start = if sel.start == first_line_start {
+                sel.start
+            } else {
+                sel.start + added_before_start
+            };
             let new_end = sel.end + total_added;
             self.selection = Some(new_start..new_end);
             self.selection_anchor = orig_anchor.map(|a| {
@@ -4389,7 +4458,7 @@ impl Editor {
     }
 
     pub fn toggle_case_at_cursor(&mut self) {
-        if self.cursor >= self.rope.len_chars() {
+        if self.read_only || self.cursor >= self.rope.len_chars() {
             return;
         }
         let ch = self.rope.char(self.cursor);
@@ -4401,20 +4470,28 @@ impl Editor {
         } else {
             ch.to_uppercase().to_string()
         };
-        self.delete(self.cursor..self.cursor + 1);
-        self.insert(self.cursor, &swapped);
+        let pos = self.cursor;
+        self.with_undo_group(|this| {
+            this.delete(pos..pos + 1);
+            this.insert(pos, &swapped);
+        });
         let (line, col) = self.char_to_line_col(self.cursor);
         let max_col = self.get_line_max_col(line);
-        if col < max_col {
-            self.move_cursor_right(false);
+        if col > max_col {
+            self.cursor = self.line_col_to_char(line, max_col);
         }
     }
 
     pub fn change_case_range(&mut self, range: std::ops::Range<usize>, upper: Option<bool>) {
-        if range.is_empty() || range.start >= self.rope.len_chars() {
+        if self.read_only {
             return;
         }
-        let slice = self.rope.slice(range.clone()).to_string();
+        let end = range.end.min(self.rope.len_chars());
+        if range.start >= end {
+            return;
+        }
+        let clamped = range.start..end;
+        let slice = self.rope.slice(clamped.clone()).to_string();
         let transformed: String = match upper {
             Some(true) => slice.to_uppercase(),
             Some(false) => slice.to_lowercase(),
@@ -4426,9 +4503,11 @@ impl Editor {
                 }
             }).collect(),
         };
-        self.delete(range.clone());
-        self.insert(range.start, &transformed);
-        self.cursor = range.start;
+        self.with_undo_group(|this| {
+            this.delete(clamped.clone());
+            this.insert(clamped.start, &transformed);
+        });
+        self.cursor = clamped.start;
     }
 
     pub fn find_inline_char(&self, cursor: usize, ch: char, forward: bool, till: bool) -> Option<usize> {
@@ -4730,6 +4809,9 @@ impl Editor {
         global: bool,
         ignore_case: bool,
     ) -> Result<usize, String> {
+        if self.read_only {
+            return Err("File is read-only".to_string());
+        }
         if pattern.is_empty() {
             return Err("Empty pattern".to_string());
         }
@@ -4754,60 +4836,60 @@ impl Editor {
         let mut total_subs = 0;
         let mut last_match_char = None;
 
-        // Process from max_line down to min_line to maintain line index invariants
-        for line_idx in (min_line..=max_line).rev() {
-            let line_slice = self.rope.line(line_idx);
-            let line_str = line_slice.to_string();
-            let line_start_char = self.rope.line_to_char(line_idx);
+        // Process from max_line down to min_line in a single atomic Undo transaction
+        self.with_undo_group(|this| {
+            for line_idx in (min_line..=max_line).rev() {
+                let line_slice = this.rope.line(line_idx);
+                let line_str = line_slice.to_string();
+                let line_start_char = this.rope.line_to_char(line_idx);
 
-            // Separate line content from line ending so line endings aren't replaced accidentally
-            let (content, ending) = if let Some(stripped) = line_str.strip_suffix("\r\n") {
-                (stripped, "\r\n")
-            } else if let Some(stripped) = line_str.strip_suffix('\n') {
-                (stripped, "\n")
-            } else if let Some(stripped) = line_str.strip_suffix('\r') {
-                (stripped, "\r")
-            } else {
-                (line_str.as_str(), "")
-            };
+                // Separate line content from line ending so line endings aren't replaced accidentally
+                let (content, ending) = if let Some(stripped) = line_str.strip_suffix("\r\n") {
+                    (stripped, "\r\n")
+                } else if let Some(stripped) = line_str.strip_suffix('\n') {
+                    (stripped, "\n")
+                } else if let Some(stripped) = line_str.strip_suffix('\r') {
+                    (stripped, "\r")
+                } else {
+                    (line_str.as_str(), "")
+                };
 
-            let matches: Vec<(usize, usize, String)> = if global {
-                re.find_iter(content)
-                    .map(|m| (m.start(), m.end(), re.replace(&content[m.start()..m.end()], replacement).to_string()))
-                    .collect()
-            } else {
-                if let Some(m) = re.find(content) {
+                let matches: Vec<(usize, usize, String)> = if global {
+                    re.find_iter(content)
+                        .map(|m| (m.start(), m.end(), re.replace(&content[m.start()..m.end()], replacement).to_string()))
+                        .collect()
+                } else if let Some(m) = re.find(content) {
                     vec![(m.start(), m.end(), re.replace(&content[m.start()..m.end()], replacement).to_string())]
                 } else {
                     Vec::new()
+                };
+
+                if matches.is_empty() {
+                    continue;
                 }
-            };
 
-            if matches.is_empty() {
-                continue;
+                total_subs += matches.len();
+
+                // Reconstruct the new line text
+                let mut new_content = String::new();
+                let mut last_idx = 0;
+                for (m_start, m_end, repl_text) in &matches {
+                    new_content.push_str(&content[last_idx..*m_start]);
+                    new_content.push_str(repl_text);
+                    last_idx = *m_end;
+                }
+                new_content.push_str(&content[last_idx..]);
+                new_content.push_str(ending);
+
+                let old_line_len_chars = line_slice.len_chars();
+                let line_range = line_start_char..(line_start_char + old_line_len_chars);
+                this.replace(line_range, &new_content);
+
+                if last_match_char.is_none() {
+                    last_match_char = Some(line_start_char);
+                }
             }
-
-            total_subs += matches.len();
-
-            // Reconstruct the new line text
-            let mut new_content = String::new();
-            let mut last_idx = 0;
-            for (m_start, m_end, repl_text) in &matches {
-                new_content.push_str(&content[last_idx..*m_start]);
-                new_content.push_str(repl_text);
-                last_idx = *m_end;
-            }
-            new_content.push_str(&content[last_idx..]);
-            new_content.push_str(ending);
-
-            let old_line_len_chars = line_slice.len_chars();
-            let line_range = line_start_char..(line_start_char + old_line_len_chars);
-            self.replace(line_range, &new_content);
-
-            if last_match_char.is_none() {
-                last_match_char = Some(line_start_char);
-            }
-        }
+        });
 
         if let Some(pos) = last_match_char {
             self.cursor = pos.min(self.rope.len_chars());
@@ -7211,12 +7293,27 @@ mod tests {
 
         assert!(editor.indent_selection_or_line(true, 4));
         assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
-        assert!(editor.selection.is_some());
+        // Selection starting at col 0 stays anchored at col 0 so line 1's new indent is
+        // included symmetrically with line 2's new indent.
+        assert_eq!(
+            editor.selection,
+            Some(editor.rope.line_to_char(1)..editor.rope.line_to_char(3))
+        );
 
         // Single undo reverts BOTH indented lines at once
         editor.undo();
         assert_eq!(editor.rope.to_string(), "alpha\nbeta\ngamma\ndelta");
         editor.redo();
+        assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
+
+        // Mid-line selection shifts start along with the first line's inserted indent
+        let mid_start = editor.rope.line_to_char(1) + 4; // starts at 'b' of "    beta"
+        let mid_end = editor.rope.line_to_char(2) + 6; // "    ga"
+        editor.selection = Some(mid_start..mid_end);
+        editor.cursor = mid_end;
+        assert!(editor.indent_selection_or_line(true, 2));
+        assert_eq!(editor.selection, Some((mid_start + 2)..(mid_end + 4)));
+        editor.undo();
         assert_eq!(editor.rope.to_string(), "alpha\n    beta\n    gamma\ndelta");
 
         // Shift+Tab unindents both lines in 1 undoable step
@@ -7348,6 +7445,152 @@ mod tests {
         let mut disabled = Editor::new();
         disabled.insert_with_auto_close("(", false);
         assert_eq!(disabled.rope.to_string(), "(");
+    }
+
+    #[test]
+    fn test_substitute_range_and_case_ops_read_only_and_atomic_undo() {
+        // 1. Multi-line substitute_range is a single atomic Undo transaction
+        let mut ed = Editor::new();
+        ed.insert(0, "foo 1\nfoo 2\nfoo 3\n");
+        let count = ed.substitute_range(1, 3, "foo", "bar", true, false).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(ed.rope.to_string(), "bar 1\nbar 2\nbar 3\n");
+        ed.undo();
+        assert_eq!(ed.rope.to_string(), "foo 1\nfoo 2\nfoo 3\n", "Multi-line :s///g must revert in 1 Undo step");
+
+        // 2. substitute_range rejects read-only buffers without modifying content or cursor
+        ed.read_only = true;
+        ed.cursor = 2;
+        assert!(ed.substitute_range(1, 3, "foo", "bar", true, false).is_err());
+        assert_eq!(ed.rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+        assert_eq!(ed.cursor, 2);
+
+        // 3. toggle_case_at_cursor: read-only no-op, contiguous `3~` behavior, and 1-step Undo
+        let mut c = Editor::new();
+        c.insert(0, "Hello");
+        c.cursor = 0;
+        c.read_only = true;
+        c.toggle_case_at_cursor();
+        assert_eq!(c.rope.to_string(), "Hello");
+        assert_eq!(c.cursor, 0, "toggle_case_at_cursor must not move cursor on read-only buffer");
+
+        c.read_only = false;
+        c.toggle_case_at_cursor();
+        c.toggle_case_at_cursor();
+        c.toggle_case_at_cursor();
+        assert_eq!(c.rope.to_string(), "hELlo", "Sequential `~` must toggle consecutive characters without skipping");
+        assert_eq!(c.cursor, 3);
+        c.undo();
+        assert_eq!(c.rope.to_string(), "hEllo", "Each `~` must undo in a single step");
+
+        // 4. change_case_range: clamps out-of-bounds end, respects read-only, and undoes in 1 step
+        c.read_only = true;
+        c.cursor = 2;
+        c.change_case_range(0..999, Some(true));
+        assert_eq!(c.rope.to_string(), "hEllo");
+        assert_eq!(c.cursor, 2);
+
+        c.read_only = false;
+        c.change_case_range(0..999, Some(true));
+        assert_eq!(c.rope.to_string(), "HELLO");
+        c.undo();
+        assert_eq!(c.rope.to_string(), "hEllo", "change_case_range must undo in a single step");
+    }
+
+    #[test]
+    fn test_loop1_cleanup_undo_utf16_save_global_delete_and_word_selection() {
+        // 1. cleanup_on_save followed by Undo must NEVER panic and cleanly reverts cleanup + prior edits
+        let mut ed = Editor::new();
+        ed.path = Some(PathBuf::from("test.rs"));
+        ed.insert(0, "let x = 1;   ");
+        assert!(ed.cleanup_on_save(true, true));
+        assert_eq!(ed.rope.to_string(), "let x = 1;\n");
+        assert_eq!(ed.line_states.len(), ed.rope.len_lines());
+        // First undo reverts cleanup as 1 atomic step (no out-of-bounds panic!)
+        ed.undo();
+        assert_eq!(ed.rope.to_string(), "let x = 1;   ");
+        // Second undo reverts the initial insert cleanly
+        ed.undo();
+        assert_eq!(ed.rope.to_string(), "");
+
+        // 2. UTF-16LE and UTF-16BE save -> reload roundtrip preserves valid UTF-16 bytes (never UTF-8)
+        let temp = std::env::temp_dir().join("zee_test_utf16_roundtrip");
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+
+        for (name, enc, expected_bom) in [
+            ("le.txt", Encoding::Utf16Le, [0xFFu8, 0xFEu8]),
+            ("be.txt", Encoding::Utf16Be, [0xFEu8, 0xFFu8]),
+        ] {
+            let p = temp.join(name);
+            let mut u = Editor::new();
+            u.encoding = enc;
+            u.insert(0, "Hello 日本語 🚀\n");
+            u.save_as(&p).unwrap();
+
+            let raw = std::fs::read(&p).unwrap();
+            assert_eq!(&raw[..2], &expected_bom);
+            assert_eq!((raw.len() - 2) % 2, 0, "UTF-16 payload must have even byte length");
+
+            let reloaded = Editor::from_file(&p).unwrap();
+            assert_eq!(reloaded.encoding, enc);
+            assert_eq!(reloaded.rope.to_string(), "Hello 日本語 🚀\n");
+        }
+
+        // 3. read_reload_payload rejects binary content just like Editor::from_file
+        let bin_path = temp.join("replaced.txt");
+        std::fs::write(&bin_path, b"\x7fELF\x00\x01\x02\x00binary").unwrap();
+        let reload_err = Editor::read_reload_payload(&bin_path)
+            .expect_err("read_reload_payload must reject binary files");
+        assert!(reload_err.downcast_ref::<BinaryFileError>().is_some());
+
+        let _ = std::fs::remove_dir_all(&temp);
+
+        // 4. global_delete respects read_only and undoes in 1 atomic step
+        let mut gd = Editor::new();
+        gd.insert(0, "keep 1\ndrop me\nkeep 2\ndrop too\n");
+        gd.read_only = true;
+        assert_eq!(gd.global_delete("drop", false).unwrap(), 0);
+        assert_eq!(gd.rope.to_string(), "keep 1\ndrop me\nkeep 2\ndrop too\n");
+
+        gd.read_only = false;
+        assert_eq!(gd.global_delete("drop", false).unwrap(), 2);
+        assert_eq!(gd.rope.to_string(), "keep 1\nkeep 2\n");
+        gd.undo();
+        assert_eq!(gd.rope.to_string(), "keep 1\ndrop me\nkeep 2\ndrop too\n", "global_delete must undo in 1 step");
+
+        // 5. move_word_backward / move_word_end / move_bigword_end update selection when hitting BOF/EOF whitespace
+        let mut mw = Editor::new();
+        mw.insert(0, "   word   ");
+        mw.cursor = 3;
+        mw.move_word_backward(true);
+        assert_eq!(mw.cursor, 0);
+        assert_eq!(mw.selection, Some(0..3), "move_word_backward to BOF whitespace must update selection");
+
+        mw.selection = None;
+        mw.selection_anchor = None;
+        mw.cursor = 6; // on 'd' before trailing spaces
+        mw.move_word_end(true);
+        assert_eq!(mw.cursor, 9);
+        assert_eq!(mw.selection, Some(6..9), "move_word_end into trailing spaces must update selection");
+
+        mw.selection = None;
+        mw.selection_anchor = None;
+        mw.cursor = 6;
+        mw.move_bigword_end(true);
+        assert_eq!(mw.cursor, 9);
+        assert_eq!(mw.selection, Some(6..9), "move_bigword_end into trailing spaces must clamp and update selection");
+
+        // 6. toggle_comment on overlapping block comment token ("/*/" in CSS) must NOT panic
+        let css_def = crate::syntax::SyntaxDefinition::find_by_name("CSS").expect("CSS syntax builtin");
+        let mut css = Editor::new();
+        css.update_syntax(Some(crate::syntax::SyntaxHighlighter::new(css_def).unwrap()));
+        css.insert(0, "/*/");
+        css.cursor = 0;
+        assert!(css.toggle_comment(), "toggle_comment on '/*/' must comment instead of panicking");
+        assert_eq!(css.rope.to_string(), "/* /*/ */");
+        assert!(css.toggle_comment(), "toggling again must restore original '/*/'");
+        assert_eq!(css.rope.to_string(), "/*/");
     }
 }
 

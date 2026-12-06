@@ -755,9 +755,13 @@ impl App {
     pub fn apply_plugin_transform(&mut self, cmd: &str) {
         self.sidebar.ensure_plugins_loaded();
         let (has_selection, range, text_to_transform) = if let Some(buffer) = self.buffers.get(self.active_buffer) {
+            if buffer.read_only {
+                return;
+            }
+            let total_chars = buffer.rope.len_chars();
             if let Some(range) = buffer.selection.clone() {
-                let start = range.start.min(range.end);
-                let end = range.start.max(range.end);
+                let start = range.start.min(range.end).min(total_chars);
+                let end = range.start.max(range.end).min(total_chars);
                 if start < end {
                     (true, start..end, buffer.rope.slice(start..end).to_string())
                 } else {
@@ -770,26 +774,42 @@ impl App {
             return;
         };
 
-        let transformed = self.sidebar.plugin_manager
-            .transform_text(cmd, &text_to_transform)
-            .unwrap_or(text_to_transform);
+        let transformed = match self.sidebar.plugin_manager.transform_text(cmd, &text_to_transform) {
+            Some(t) => t,
+            None => return,
+        };
 
         let is_insertion_cmd = cmd.starts_with("lorem_") || cmd == "generate_toc";
+        if !is_insertion_cmd && transformed == text_to_transform {
+            return;
+        }
 
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+            if buffer.read_only {
+                return;
+            }
             if has_selection {
-                buffer.delete(range.clone());
-                buffer.insert(range.start, &transformed);
-                buffer.cursor = range.start + transformed.chars().count();
+                let transformed_chars = transformed.chars().count();
+                buffer.with_undo_group(|b| {
+                    b.delete(range.clone());
+                    b.insert(range.start, &transformed);
+                });
+                buffer.cursor = (range.start + transformed_chars).min(buffer.rope.len_chars());
                 buffer.selection = Some(range.start..buffer.cursor);
             } else if is_insertion_cmd {
-                let insert_pos = buffer.cursor.min(buffer.rope.len_chars());
-                buffer.insert(insert_pos, &transformed);
-                buffer.cursor = insert_pos + transformed.chars().count();
-                buffer.selection = None;
+                if !transformed.is_empty() {
+                    let insert_pos = buffer.cursor.min(buffer.rope.len_chars());
+                    let transformed_chars = transformed.chars().count();
+                    buffer.insert(insert_pos, &transformed);
+                    buffer.cursor = (insert_pos + transformed_chars).min(buffer.rope.len_chars());
+                    buffer.selection = None;
+                }
             } else {
-                buffer.delete(0..buffer.rope.len_chars());
-                buffer.insert(0, &transformed);
+                buffer.with_undo_group(|b| {
+                    let len = b.rope.len_chars();
+                    b.delete(0..len);
+                    b.insert(0, &transformed);
+                });
                 buffer.cursor = buffer.cursor.min(buffer.rope.len_chars());
             }
         }
@@ -1610,13 +1630,17 @@ impl App {
         if self.pending_r {
             if let KeyCode::Char(c) = code {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if buffer.cursor < buffer.rope.len_chars() {
+                    if !buffer.read_only && buffer.cursor < buffer.rope.len_chars() {
                         let (line, col) = buffer.char_to_line_col(buffer.cursor);
                         let max_col = buffer.get_line_max_col(line);
                         if col < max_col {
-                            buffer.delete(buffer.cursor..buffer.cursor + 1);
-                            buffer.insert(buffer.cursor, &c.to_string());
-                            buffer.cursor = buffer.cursor.saturating_sub(1);
+                            let pos = buffer.cursor;
+                            let repl = c.to_string();
+                            buffer.with_undo_group(|b| {
+                                b.delete(pos..pos + 1);
+                                b.insert(pos, &repl);
+                            });
+                            buffer.cursor = pos;
                         }
                     }
                 }
@@ -1674,6 +1698,11 @@ impl App {
         if self.pending_d {
             let mut handled = true;
             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                if buffer.read_only {
+                    self.pending_d = false;
+                    self.pending_op_count = 0;
+                    return;
+                }
                 let start_pos = buffer.cursor;
                 let target_pos = match code {
                     KeyCode::Char('d') | KeyCode::Char('っ') | KeyCode::Char('ッ') => {
@@ -1801,6 +1830,11 @@ impl App {
         if self.pending_c {
             let mut handled = true;
             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                if buffer.read_only {
+                    self.pending_c = false;
+                    self.pending_op_count = 0;
+                    return;
+                }
                 let start_pos = buffer.cursor;
                 let target_pos = match code {
                     KeyCode::Char('c') => {
@@ -2993,7 +3027,7 @@ impl App {
 
                 let ex_cmd = zee_core::parse_ex_command(&cmd_raw);
                 match ex_cmd {
-                    zee_core::ExCommand::Write { path, force: _ } => {
+                    zee_core::ExCommand::Write { path, force } => {
                         if let Some(ref p) = path {
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                 let trim = self.config.trim_trailing_whitespace;
@@ -3011,6 +3045,8 @@ impl App {
                         } else if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                             if buffer.path.is_none() {
                                 self.vi_message = Some(("E32: No file name".into(), true));
+                            } else if buffer.read_only && !force {
+                                self.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
                             } else {
                                 let trim = self.config.trim_trailing_whitespace;
                                 let ensure_nl = self.config.ensure_final_newline;
@@ -3040,7 +3076,7 @@ impl App {
                             self.perform_action(Action::Close);
                         }
                     }
-                    zee_core::ExCommand::WriteQuit { path, force: _ } => {
+                    zee_core::ExCommand::WriteQuit { path, force } => {
                         let mut write_ok = false;
                         if let Some(ref p) = path {
                             if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
@@ -3056,6 +3092,8 @@ impl App {
                         } else if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                             if buffer.path.is_none() {
                                 self.vi_message = Some(("E32: No file name".into(), true));
+                            } else if buffer.read_only && !force {
+                                self.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
                             } else {
                                 let trim = self.config.trim_trailing_whitespace;
                                 let ensure_nl = self.config.ensure_final_newline;
@@ -3084,10 +3122,15 @@ impl App {
                             self.running = false;
                         }
                     }
-                    zee_core::ExCommand::WriteQuitAll { force: _ } => {
+                    zee_core::ExCommand::WriteQuitAll { force } => {
                         let mut all_ok = true;
                         for b in &mut self.buffers {
                             if b.is_modified() {
+                                if b.read_only && !force {
+                                    self.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
+                                    all_ok = false;
+                                    break;
+                                }
                                 let trim = self.config.trim_trailing_whitespace;
                                 let ensure_nl = self.config.ensure_final_newline;
                                 b.cleanup_on_save(trim, ensure_nl);
@@ -3128,15 +3171,23 @@ impl App {
                                 }
                             }
                         } else if force {
-                            if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                            let reloaded = if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                 match buffer.reload_from_disk() {
                                     Ok(()) => {
                                         self.vi_message = Some(("Reloaded from disk".into(), false));
+                                        true
                                     }
                                     Err(e) => {
                                         self.vi_message = Some((format!("Failed to reload: {}", e), true));
+                                        false
                                     }
                                 }
+                            } else {
+                                false
+                            };
+                            if reloaded {
+                                self.recompute_layout();
+                                self.update_active_outline();
                             }
                         }
                     }
@@ -4063,10 +4114,14 @@ impl App {
                                 PendingOp::Rename => {
                                     if let Ok(new_path) = self.sidebar.file_tree.rename_item(&target_dir, &name) {
                                         self.sidebar.refresh_files();
-                                        // Update open buffer paths if matching
+                                        // Update exact file matches and nested buffers inside a renamed folder
                                         for buf in &mut self.buffers {
-                                            if buf.path.as_deref() == Some(&target_dir) {
-                                                buf.path = Some(new_path.clone());
+                                            if let Some(ref p) = buf.path {
+                                                if p == &target_dir {
+                                                    buf.path = Some(new_path.clone());
+                                                } else if let Ok(rel) = p.strip_prefix(&target_dir) {
+                                                    buf.path = Some(new_path.join(rel));
+                                                }
                                             }
                                         }
                                     }
@@ -4083,10 +4138,15 @@ impl App {
                             if let Some(target) = self.target_path.take() {
                                 if let Ok(()) = self.sidebar.file_tree.delete_item(&target) {
                                     self.sidebar.refresh_files();
-                                    // If deleted file was open, remove buffer
+                                    // If deleted file (or folder containing open files) was open, remove buffer(s)
                                     let mut i = 0;
                                     while i < self.buffers.len() {
-                                        if self.buffers[i].path.as_deref() == Some(&target) {
+                                        let matches = self.buffers[i]
+                                            .path
+                                            .as_ref()
+                                            .map(|p| p == &target || p.starts_with(&target))
+                                            .unwrap_or(false);
+                                        if matches {
                                             self.buffers.remove(i);
                                             if self.buffers.is_empty() {
                                                 self.buffers.push(self.new_editor());
@@ -4706,18 +4766,21 @@ impl App {
     fn replace_current(&mut self) {
         let mut replaced = false;
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-            if let Some(idx) = buffer.current_match_idx {
-                if idx < buffer.find_results.len() {
-                    let m = buffer.find_results[idx].clone();
-                    if m.char_range.end <= buffer.rope.len_chars() {
-                        buffer.replace(m.char_range, &self.find_panel.replace_text);
-                        replaced = true;
+            if !buffer.read_only {
+                if let Some(idx) = buffer.current_match_idx {
+                    if idx < buffer.find_results.len() {
+                        let m = buffer.find_results[idx].clone();
+                        if m.char_range.end <= buffer.rope.len_chars() {
+                            buffer.replace(m.char_range, &self.find_panel.replace_text);
+                            replaced = true;
+                        }
                     }
                 }
             }
         }
         if replaced {
             self.recompute_layout();
+            self.update_active_outline();
         }
         self.run_search();
         if replaced {
@@ -4734,6 +4797,9 @@ impl App {
         let mut count = 0;
 
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+            if buffer.read_only {
+                return;
+            }
             let query = zee_core::search::SearchQuery {
                 pattern,
                 flags,
@@ -4744,15 +4810,18 @@ impl App {
                 return;
             }
 
-            for m in results.into_iter().rev() {
-                buffer.replace(m.char_range, &replace_text);
-                count += 1;
-            }
+            buffer.with_undo_group(|b| {
+                for m in results.into_iter().rev() {
+                    b.replace(m.char_range, &replace_text);
+                    count += 1;
+                }
+            });
             let msg = self.i18n.get("status.replaced_count").replace("{n}", &count.to_string());
             buffer.search_status = Some(msg);
         }
         if count > 0 {
             self.recompute_layout();
+            self.update_active_outline();
         }
         self.run_search();
         if count > 0 {
@@ -10961,6 +11030,56 @@ mod tests {
         // Alt+Up moves them back up
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.buffers[0].rope.to_string(), "one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn test_tui_loop5_replace_all_undo_plugin_transform_and_read_only_guards() {
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        app.buffers[0].insert(0, "foo 1\nfoo 2\nfoo 3\n");
+
+        // 1. replace_all groups all replacements into a single Undo step
+        app.find_panel.find_text = "foo".to_string();
+        app.find_panel.replace_text = "bar".to_string();
+        app.replace_all();
+        assert_eq!(app.buffers[0].rope.to_string(), "bar 1\nbar 2\nbar 3\n");
+        app.buffers[0].undo();
+        assert_eq!(
+            app.buffers[0].rope.to_string(),
+            "foo 1\nfoo 2\nfoo 3\n",
+            "TUI replace_all must revert in 1 atomic Undo step"
+        );
+
+        // 2. replace_all and replace_current respect read_only
+        app.buffers[0].read_only = true;
+        app.run_search();
+        app.replace_current();
+        app.replace_all();
+        assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+
+        // 3. apply_plugin_transform respects read_only and undoes in 1 step
+        app.apply_plugin_transform("to_uppercase");
+        assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+        app.buffers[0].read_only = false;
+        app.apply_plugin_transform("to_uppercase");
+        assert_eq!(app.buffers[0].rope.to_string(), "FOO 1\nFOO 2\nFOO 3\n");
+        app.buffers[0].undo();
+        assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+
+        // 4. Vi `r` (pending_r) undoes in 1 step and respects read_only (as do `dd` / `cc`)
+        app.config.vi_mode = true;
+        app.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        app.buffers[0].cursor = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(app.buffers[0].rope.to_string(), "Xoo 1\nfoo 2\nfoo 3\n");
+        app.buffers[0].undo();
+        assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+
+        app.buffers[0].read_only = true;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.buffers[0].vi_mode, zee_core::ViMode::Normal, "cc on read_only must not enter Insert mode");
+        assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
     }
 }
 

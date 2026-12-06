@@ -1178,6 +1178,7 @@ impl PluginManager {
         registry_url: Option<&str>,
         configured_sources: Option<&[String]>,
     ) -> Result<()> {
+        Self::validate_safe_plugin_name(plugin_id, "plugin id")?;
         let target_plugin = if let Some(url) = registry_url {
             let index_url = Self::normalize_registry_index_url(url);
             let registry = Self::fetch_registry(Some(&index_url))?;
@@ -1194,6 +1195,11 @@ impl PluginManager {
             plugins.into_iter().find(|p| p.id == plugin_id)
                 .ok_or_else(|| anyhow::anyhow!("Plugin '{}' not found in configured registries", plugin_id))?
         };
+
+        Self::validate_safe_plugin_name(&target_plugin.id, "plugin id")?;
+        if let Some(ref entry_name) = target_plugin.entry {
+            Self::validate_safe_plugin_name(entry_name, "plugin entry filename")?;
+        }
 
         match target_plugin.plugin_type {
             PluginType::Theme => {
@@ -1323,7 +1329,23 @@ impl PluginManager {
         }
     }
 
+    fn validate_safe_plugin_name(name: &str, label: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || trimmed.contains(':')
+        {
+            anyhow::bail!("Invalid {} '{}': path separators or traversal segments are not allowed", label, name);
+        }
+        Ok(())
+    }
+
     pub fn uninstall_plugin_by_id(id: &str) -> Result<bool> {
+        Self::validate_safe_plugin_name(id, "plugin id")?;
         let mut removed = false;
 
         // 1. Check plugins_dir
@@ -2509,6 +2531,29 @@ return M
         assert_eq!(status.branch, "verified");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_plugin_install_and_uninstall_reject_path_traversal() {
+        for bad in ["..", ".", "../escape", "/tmp/evil", "sub/dir", "foo\\bar", "C:evil", ""] {
+            assert!(
+                PluginManager::uninstall_plugin_by_id(bad).is_err(),
+                "uninstall_plugin_by_id must reject unsafe id {:?}",
+                bad
+            );
+            assert!(
+                PluginManager::install_from_registry(bad, None, None).is_err(),
+                "install_from_registry must reject unsafe id {:?}",
+                bad
+            );
+            assert!(
+                PluginManager::validate_safe_plugin_name(bad, "entry").is_err(),
+                "validate_safe_plugin_name must reject {:?}",
+                bad
+            );
+        }
+        assert!(PluginManager::validate_safe_plugin_name("git-easy", "plugin id").is_ok());
+        assert!(PluginManager::validate_safe_plugin_name("init.lua", "entry").is_ok());
     }
 }
 

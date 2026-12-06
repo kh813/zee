@@ -609,7 +609,11 @@ fn extract_zip_app_bundle(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf> 
 
     for i in 0..zip.len() {
         let mut file = zip.by_index(i).context("Failed to access file in ZIP")?;
-        let raw_name = file.name().to_string();
+        // Reject Zip Slip / path traversal entries (absolute paths, `..`, Windows drive prefixes)
+        let Some(safe_rel) = file.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let raw_name = safe_rel.to_string_lossy().into_owned();
         
         // Find the relative path to the .app bundle directory (handles both root and nested paths)
         if app_dir_rel_path.is_none() {
@@ -621,7 +625,7 @@ fn extract_zip_app_bundle(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf> 
             }
         }
 
-        let outpath = dest_dir.join(&raw_name);
+        let outpath = dest_dir.join(&safe_rel);
 
         if file.is_dir() {
             fs::create_dir_all(&outpath)?;
@@ -2016,5 +2020,31 @@ mod tests {
         let lite_only = vec![assets[0].clone()];
         assert!(find_matching_asset_for_platform(&lite_only, AppType::Gui, "linux", "x86_64").is_none());
         assert!(find_matching_asset_for_platform(&lite_only, AppType::Cli, "linux", "x86_64").is_none());
+    }
+
+    #[test]
+    fn test_extract_zip_app_bundle_ignores_zip_slip_entries() {
+        use std::io::{Cursor, Write};
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escaped.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.start_file("Zee.app/Contents/MacOS/zee-gui", opts).unwrap();
+            zw.write_all(b"ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let parent = std::env::temp_dir().join("zee_test_zip_slip_app");
+        let dest = parent.join("stage");
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&dest).unwrap();
+
+        let app_path = extract_zip_app_bundle(buf.get_ref(), &dest).unwrap();
+        assert_eq!(app_path, dest.join("Zee.app"));
+        assert!(!parent.join("escaped.txt").exists(), "Zip Slip entry must NOT escape staging dir");
+        assert!(dest.join("Zee.app/Contents/MacOS/zee-gui").exists());
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }

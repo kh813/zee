@@ -212,7 +212,7 @@ impl EditorView {
         });
         let ex_cmd = zee_core::parse_ex_command(cmd_raw);
         match ex_cmd {
-            zee_core::ExCommand::Write { path, force: _ } => {
+            zee_core::ExCommand::Write { path, force } => {
                 workspace.update(cx, |w, cx| {
                     let res = if let Some(ref p) = path {
                         w.save_as_active_editor(p)
@@ -220,6 +220,11 @@ impl EditorView {
                         if let Some(ed) = w.active_editor() {
                             if ed.path.is_none() {
                                 w.vi_message = Some(("E32: No file name".into(), true));
+                                cx.notify();
+                                return;
+                            }
+                            if ed.read_only && !force {
+                                w.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
                                 cx.notify();
                                 return;
                             }
@@ -255,7 +260,7 @@ impl EditorView {
                     window.dispatch_action(Box::new(crate::app::CloseTab {}), cx);
                 }
             }
-            zee_core::ExCommand::WriteQuit { path, force: _ } => {
+            zee_core::ExCommand::WriteQuit { path, force } => {
                 let mut write_ok = false;
                 workspace.update(cx, |w, cx| {
                     let res = if let Some(ref p) = path {
@@ -264,6 +269,11 @@ impl EditorView {
                         if let Some(ed) = w.active_editor() {
                             if ed.path.is_none() {
                                 w.vi_message = Some(("E32: No file name".into(), true));
+                                cx.notify();
+                                return;
+                            }
+                            if ed.read_only && !force {
+                                w.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
                                 cx.notify();
                                 return;
                             }
@@ -295,11 +305,16 @@ impl EditorView {
                     window.dispatch_action(Box::new(crate::app::Quit {}), cx);
                 }
             }
-            zee_core::ExCommand::WriteQuitAll { force: _ } => {
+            zee_core::ExCommand::WriteQuitAll { force } => {
                 let mut all_ok = true;
                 workspace.update(cx, |w, cx| {
                     for ed in &mut w.editors {
                         if ed.is_modified() {
+                            if ed.read_only && !force {
+                                w.vi_message = Some(("E45: 'readonly' option is set (add ! to override)".into(), true));
+                                all_ok = false;
+                                break;
+                            }
                             let trim = w.config.trim_trailing_whitespace;
                             let ensure_nl = w.config.ensure_final_newline;
                             ed.cleanup_on_save(trim, ensure_nl);
@@ -322,6 +337,7 @@ impl EditorView {
                         Ok(ed) => {
                             workspace.update(cx, |w, cx| {
                                 w.add_editor(ed);
+                                w.update_outline();
                                 w.vi_message = Some((format!("\"{}\" opened", p), false));
                                 cx.notify();
                             });
@@ -341,15 +357,22 @@ impl EditorView {
                     }
                 } else if force {
                     workspace.update(cx, |w, cx| {
-                        if let Some(ed) = w.active_editor_mut() {
+                        let reloaded = if let Some(ed) = w.active_editor_mut() {
                             match ed.reload_from_disk() {
                                 Ok(()) => {
                                     w.vi_message = Some(("Reloaded from disk".into(), false));
+                                    true
                                 }
                                 Err(e) => {
                                     w.vi_message = Some((format!("Failed to reload: {}", e), true));
+                                    false
                                 }
                             }
+                        } else {
+                            false
+                        };
+                        if reloaded {
+                            w.update_outline();
                         }
                         cx.notify();
                     });
@@ -540,10 +563,15 @@ impl EditorView {
             }
             zee_core::ExCommand::ReadFile(path_str) => {
                 workspace.update(cx, |w, cx| {
+                    if w.active_editor().map(|e| e.read_only).unwrap_or(false) {
+                        w.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                        cx.notify();
+                        return;
+                    }
                     let path = std::path::Path::new(&path_str);
                     match std::fs::read_to_string(path) {
                         Ok(content) => {
-                            if let Some(editor) = w.active_editor_mut() {
+                            let did_insert = if let Some(editor) = w.active_editor_mut() {
                                 let (line, _) = editor.char_to_line_col(editor.cursor);
                                 let insert_pos = if line + 1 < editor.line_count() {
                                     editor.rope.line_to_char(line + 1)
@@ -559,6 +587,13 @@ impl EditorView {
                                 let lines = content.lines().count();
                                 let bytes = content.len();
                                 w.vi_message = Some((format!("\"{}\" {}L, {}B", path_str, lines, bytes), false));
+                                true
+                            } else {
+                                false
+                            };
+                            if did_insert {
+                                w.ensure_active_editor_cursor_visible(false);
+                                w.update_outline();
                             }
                         }
                         Err(e) => {
@@ -570,6 +605,11 @@ impl EditorView {
             }
             zee_core::ExCommand::ReadCommand(shell_cmd) => {
                 workspace.update(cx, |w, cx| {
+                    if w.active_editor().map(|e| e.read_only).unwrap_or(false) {
+                        w.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                        cx.notify();
+                        return;
+                    }
                     #[cfg(target_os = "windows")]
                     let output = std::process::Command::new("cmd").args(["/C", &shell_cmd]).output();
                     #[cfg(not(target_os = "windows"))]
@@ -578,7 +618,7 @@ impl EditorView {
                     match output {
                         Ok(out) => {
                             let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                            if let Some(editor) = w.active_editor_mut() {
+                            let did_insert = if let Some(editor) = w.active_editor_mut() {
                                 let (line, _) = editor.char_to_line_col(editor.cursor);
                                 let insert_pos = if line + 1 < editor.line_count() {
                                     editor.rope.line_to_char(line + 1)
@@ -593,6 +633,13 @@ impl EditorView {
                                 let lines = formatted.lines().count();
                                 editor.insert(insert_pos, &formatted);
                                 w.vi_message = Some((format!("!{} ({} lines)", shell_cmd, lines), false));
+                                true
+                            } else {
+                                false
+                            };
+                            if did_insert {
+                                w.ensure_active_editor_cursor_visible(false);
+                                w.update_outline();
                             }
                         }
                         Err(e) => {
@@ -807,8 +854,14 @@ impl EditorView {
                         match key.as_str() {
                             "r" => {
                                 self.workspace.update(cx, |w, cx| {
-                                    if let Some(editor) = w.active_editor_mut() {
-                                        editor.redo();
+                                    let did_redo = if let Some(editor) = w.active_editor_mut() {
+                                        editor.redo().is_some()
+                                    } else {
+                                        false
+                                    };
+                                    if did_redo {
+                                        w.ensure_active_editor_cursor_visible(false);
+                                        w.update_outline();
                                     }
                                     cx.notify();
                                 });
@@ -1138,13 +1191,16 @@ impl EditorView {
             if key != "escape" && key.chars().count() == 1 {
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        if editor.cursor < editor.rope.len_chars() {
+                        if !editor.read_only && editor.cursor < editor.rope.len_chars() {
                             let (line, col) = editor.char_to_line_col(editor.cursor);
                             let max_col = editor.get_line_max_col(line);
                             if col < max_col {
-                                editor.delete(editor.cursor..editor.cursor + 1);
-                                editor.insert(editor.cursor, key);
-                                editor.cursor = editor.cursor.saturating_sub(1);
+                                let pos = editor.cursor;
+                                editor.with_undo_group(|ed| {
+                                    ed.delete(pos..pos + 1);
+                                    ed.insert(pos, key);
+                                });
+                                editor.cursor = pos;
                             }
                         }
                     }
@@ -1245,7 +1301,12 @@ impl EditorView {
             let mut handled = true;
 
             self.workspace.update(cx, |w, cx| {
+                let mut did_edit = false;
                 if let Some(editor) = w.active_editor_mut() {
+                    if editor.read_only {
+                        cx.notify();
+                        return;
+                    }
                     let start_pos = editor.cursor;
                     let target_pos = match key {
                         "d" => {
@@ -1261,6 +1322,7 @@ impl EditorView {
                             if !range.is_empty() {
                                 text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
                                 editor.delete(range);
+                                did_edit = true;
                                 editor.cursor = line_start.min(editor.rope.len_chars());
                                 let (new_line, _) = editor.char_to_line_col(editor.cursor);
                                 let max_col = editor.get_line_max_col(new_line);
@@ -1358,11 +1420,16 @@ impl EditorView {
                         if !range.is_empty() {
                             text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
                             editor.delete(range.clone());
+                            did_edit = true;
                             editor.cursor = range.start;
                             editor.selection = None;
                             editor.selection_anchor = None;
                         }
                     }
+                }
+                if did_edit {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
                 }
                 cx.notify();
             });
@@ -1382,7 +1449,12 @@ impl EditorView {
             let mut handled = true;
 
             self.workspace.update(cx, |w, cx| {
+                let mut did_edit = false;
                 if let Some(editor) = w.active_editor_mut() {
+                    if editor.read_only {
+                        cx.notify();
+                        return;
+                    }
                     let start_pos = editor.cursor;
                     let target_pos = match key {
                         "c" => {
@@ -1393,6 +1465,7 @@ impl EditorView {
                             if !range.is_empty() {
                                 text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
                                 editor.delete(range);
+                                did_edit = true;
                                 editor.cursor = line_start;
                             }
                             editor.vi_mode = zee_core::ViMode::Insert;
@@ -1477,12 +1550,17 @@ impl EditorView {
                         if !range.is_empty() {
                             text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
                             editor.delete(range.clone());
+                            did_edit = true;
                             editor.cursor = range.start;
                             editor.selection = None;
                             editor.selection_anchor = None;
                         }
                         editor.vi_mode = zee_core::ViMode::Insert;
                     }
+                }
+                if did_edit {
+                    w.ensure_active_editor_cursor_visible(false);
+                    w.update_outline();
                 }
                 cx.notify();
             });
@@ -2006,10 +2084,17 @@ impl EditorView {
             }
             "u" => {
                 self.workspace.update(cx, |w, cx| {
+                    let mut did_undo = false;
                     if let Some(editor) = w.active_editor_mut() {
                         for _ in 0..repeat {
-                            editor.undo();
+                            if editor.undo().is_some() {
+                                did_undo = true;
+                            }
                         }
+                    }
+                    if did_undo {
+                        w.ensure_active_editor_cursor_visible(false);
+                        w.update_outline();
                     }
                     cx.notify();
                 });
@@ -2132,10 +2217,12 @@ impl EditorView {
                 self.ignore_next_text_input = true;
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        if editor.cursor < editor.rope.len_chars() {
-                            editor.delete(editor.cursor..editor.cursor + 1);
+                        if !editor.read_only {
+                            if editor.cursor < editor.rope.len_chars() {
+                                editor.delete(editor.cursor..editor.cursor + 1);
+                            }
+                            editor.vi_mode = zee_core::ViMode::Insert;
                         }
-                        editor.vi_mode = zee_core::ViMode::Insert;
                     }
                     cx.notify();
                 });
@@ -2145,16 +2232,18 @@ impl EditorView {
                 let mut text_to_copy = None;
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        let (line, _) = editor.char_to_line_col(editor.cursor);
-                        let line_start = editor.rope.line_to_char(line);
-                        let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
-                        let range = line_start..line_end;
-                        if !range.is_empty() {
-                            text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
-                            editor.delete(range);
-                            editor.cursor = line_start;
+                        if !editor.read_only {
+                            let (line, _) = editor.char_to_line_col(editor.cursor);
+                            let line_start = editor.rope.line_to_char(line);
+                            let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
+                            let range = line_start..line_end;
+                            if !range.is_empty() {
+                                text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
+                                editor.delete(range);
+                                editor.cursor = line_start;
+                            }
+                            editor.vi_mode = zee_core::ViMode::Insert;
                         }
-                        editor.vi_mode = zee_core::ViMode::Insert;
                     }
                     cx.notify();
                 });
@@ -2167,14 +2256,16 @@ impl EditorView {
                 let mut text_to_copy = None;
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        let (line, _) = editor.char_to_line_col(editor.cursor);
-                        let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
-                        let range = editor.cursor..line_end;
-                        if !range.is_empty() {
-                            text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
-                            editor.delete(range);
+                        if !editor.read_only {
+                            let (line, _) = editor.char_to_line_col(editor.cursor);
+                            let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
+                            let range = editor.cursor..line_end;
+                            if !range.is_empty() {
+                                text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
+                                editor.delete(range);
+                            }
+                            editor.vi_mode = zee_core::ViMode::Insert;
                         }
-                        editor.vi_mode = zee_core::ViMode::Insert;
                     }
                     cx.notify();
                 });
@@ -2186,12 +2277,14 @@ impl EditorView {
                 let mut text_to_copy = None;
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        let (line, _) = editor.char_to_line_col(editor.cursor);
-                        let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
-                        let range = editor.cursor..line_end;
-                        if !range.is_empty() {
-                            text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
-                            editor.delete(range);
+                        if !editor.read_only {
+                            let (line, _) = editor.char_to_line_col(editor.cursor);
+                            let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
+                            let range = editor.cursor..line_end;
+                            if !range.is_empty() {
+                                text_to_copy = Some(editor.rope.slice(range.clone()).to_string());
+                                editor.delete(range);
+                            }
                         }
                     }
                     cx.notify();
@@ -2221,16 +2314,20 @@ impl EditorView {
             "J" => {
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
-                        let (line, _) = editor.char_to_line_col(editor.cursor);
-                        if line + 1 < editor.line_count() {
-                            let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
-                            let next_line_start = editor.rope.line_to_char(line + 1);
-                            let next_line_str = editor.rope.line(line + 1).to_string();
-                            let next_indent = next_line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
-                            let next_text_start = next_line_start + next_indent;
-                            editor.delete(line_end..next_text_start);
-                            editor.insert(line_end, " ");
-                            editor.cursor = line_end;
+                        if !editor.read_only {
+                            let (line, _) = editor.char_to_line_col(editor.cursor);
+                            if line + 1 < editor.line_count() {
+                                let line_end = editor.line_col_to_char(line, editor.get_line_max_col(line));
+                                let next_line_start = editor.rope.line_to_char(line + 1);
+                                let next_line_str = editor.rope.line(line + 1).to_string();
+                                let next_indent = next_line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
+                                let next_text_start = next_line_start + next_indent;
+                                editor.with_undo_group(|ed| {
+                                    ed.delete(line_end..next_text_start);
+                                    ed.insert(line_end, " ");
+                                });
+                                editor.cursor = line_end;
+                            }
                         }
                     }
                     cx.notify();
@@ -2253,26 +2350,39 @@ impl EditorView {
                     if let Some(text) = item.text() {
                         let text = text.clone();
                         self.workspace.update(cx, |w, cx| {
-                            if let Some(editor) = w.active_editor_mut() {
-                                if let Some(range) = editor.selection.clone() {
-                                    editor.delete(range);
-                                }
-                                if text.ends_with('\n') {
-                                    // Line paste below
-                                    let (line, _) = editor.char_to_line_col(editor.cursor);
-                                    let next_line_start = if line + 1 < editor.line_count() {
-                                        editor.rope.line_to_char(line + 1)
-                                    } else {
-                                        editor.rope.len_chars()
-                                    };
-                                    editor.insert(next_line_start, &text);
-                                    editor.cursor = next_line_start;
+                            let did_paste = if let Some(editor) = w.active_editor_mut() {
+                                if editor.read_only {
+                                    false
                                 } else {
-                                    editor.move_cursor_right(false);
-                                    editor.insert(editor.cursor, &text);
+                                    editor.with_undo_group(|ed| {
+                                        if let Some(range) = ed.selection.clone() {
+                                            ed.delete(range);
+                                        }
+                                        if text.ends_with('\n') {
+                                            // Line paste below
+                                            let (line, _) = ed.char_to_line_col(ed.cursor);
+                                            let next_line_start = if line + 1 < ed.line_count() {
+                                                ed.rope.line_to_char(line + 1)
+                                            } else {
+                                                ed.rope.len_chars()
+                                            };
+                                            ed.insert(next_line_start, &text);
+                                            ed.cursor = next_line_start;
+                                        } else {
+                                            ed.move_cursor_right(false);
+                                            ed.insert(ed.cursor, &text);
+                                        }
+                                        ed.selection = None;
+                                        ed.selection_anchor = None;
+                                    });
+                                    true
                                 }
-                                editor.selection = None;
-                                editor.selection_anchor = None;
+                            } else {
+                                false
+                            };
+                            if did_paste {
+                                w.ensure_active_editor_cursor_visible(false);
+                                w.update_outline();
                             }
                             cx.notify();
                         });
@@ -2284,21 +2394,34 @@ impl EditorView {
                     if let Some(text) = item.text() {
                         let text = text.clone();
                         self.workspace.update(cx, |w, cx| {
-                            if let Some(editor) = w.active_editor_mut() {
-                                if let Some(range) = editor.selection.clone() {
-                                    editor.delete(range);
-                                }
-                                if text.ends_with('\n') {
-                                    // Line paste above
-                                    let (line, _) = editor.char_to_line_col(editor.cursor);
-                                    let line_start = editor.rope.line_to_char(line);
-                                    editor.insert(line_start, &text);
-                                    editor.cursor = line_start;
+                            let did_paste = if let Some(editor) = w.active_editor_mut() {
+                                if editor.read_only {
+                                    false
                                 } else {
-                                    editor.insert(editor.cursor, &text);
+                                    editor.with_undo_group(|ed| {
+                                        if let Some(range) = ed.selection.clone() {
+                                            ed.delete(range);
+                                        }
+                                        if text.ends_with('\n') {
+                                            // Line paste above
+                                            let (line, _) = ed.char_to_line_col(ed.cursor);
+                                            let line_start = ed.rope.line_to_char(line);
+                                            ed.insert(line_start, &text);
+                                            ed.cursor = line_start;
+                                        } else {
+                                            ed.insert(ed.cursor, &text);
+                                        }
+                                        ed.selection = None;
+                                        ed.selection_anchor = None;
+                                    });
+                                    true
                                 }
-                                editor.selection = None;
-                                editor.selection_anchor = None;
+                            } else {
+                                false
+                            };
+                            if did_paste {
+                                w.ensure_active_editor_cursor_visible(false);
+                                w.update_outline();
                             }
                             cx.notify();
                         });
@@ -3283,6 +3406,8 @@ impl EditorView {
         }
 
         self.focus_handle.focus(window, cx);
+        self.preedit_text = None;
+        self.preedit_range = None;
         self.is_mouse_down = true;
         let now = std::time::Instant::now();
         if let Some(last) = self.last_click_at {
@@ -3329,11 +3454,13 @@ impl EditorView {
                 }
                 match self.click_count {
                     1 => {
-                        editor.cursor = char_pos;
                         if event.modifiers.shift {
+                            // Anchor at the previous cursor position before moving to the click target.
                             editor.ensure_selection();
+                            editor.cursor = char_pos;
                             editor.update_selection();
                         } else {
+                            editor.cursor = char_pos;
                             editor.selection = None;
                             editor.selection_anchor = Some(char_pos);
                         }
@@ -3556,24 +3683,92 @@ impl EditorView {
             cx.notify();
         });
     }
+    /// Converts a UTF-16 code-unit range (used by GPUI's `EntityInputHandler`) into a clamped,
+    /// valid Unicode scalar (`char`) range on `editor.rope`.
+    pub(crate) fn editor_utf16_range_to_char_range(
+        editor: &zee_core::buffer::Editor,
+        range_utf16: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let total_u16 = editor.rope.len_utf16_cu();
+        let s = editor.rope.utf16_cu_to_char(range_utf16.start.min(total_u16));
+        let e = editor.rope.utf16_cu_to_char(range_utf16.end.min(total_u16));
+        s.min(e)..s.max(e)
+    }
+
+    /// Converts a Unicode scalar (`char`) range on `editor.rope` into a UTF-16 code-unit range.
+    pub(crate) fn editor_char_range_to_utf16_range(
+        editor: &zee_core::buffer::Editor,
+        range_char: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let total_chars = editor.rope.len_chars();
+        let s = editor.rope.char_to_utf16_cu(range_char.start.min(total_chars));
+        let e = editor.rope.char_to_utf16_cu(range_char.end.min(total_chars));
+        s.min(e)..s.max(e)
+    }
+
+    /// Resolves an incoming GPUI `replacement_range` (UTF-16) into the actual document `char` range
+    /// to delete before inserting committed text.
+    ///
+    /// Because `EditorView` renders IME preedit text as a virtual overlay without inserting it
+    /// into `editor.rope`, any portion of `replacement_range` that lies inside `preedit_range_utf16`
+    /// does NOT exist in `rope` and must NOT be deleted (otherwise committing IME at EOF panics
+    /// and committing mid-document deletes real text after the cursor).
+    pub(crate) fn resolve_ime_replacement_char_range(
+        editor: &zee_core::buffer::Editor,
+        replacement_range_utf16: Option<std::ops::Range<usize>>,
+        preedit_range_utf16: Option<&std::ops::Range<usize>>,
+    ) -> Option<std::ops::Range<usize>> {
+        let r = replacement_range_utf16?;
+        let real_u16 = if let Some(pr) = preedit_range_utf16 {
+            if r.start >= pr.start && r.end <= pr.end {
+                // Entire replacement range is virtual preedit text -> nothing in `rope` to delete.
+                return None;
+            } else if r.start < pr.start && r.end > pr.start {
+                // Replacement spans real text before preedit plus virtual preedit -> only delete
+                // the real prefix before `pr.start`.
+                r.start..pr.start
+            } else {
+                r
+            }
+        } else {
+            r
+        };
+        let char_range = Self::editor_utf16_range_to_char_range(editor, real_u16);
+        if char_range.start < char_range.end {
+            Some(char_range)
+        } else {
+            None
+        }
+    }
 }
 
 impl EntityInputHandler for EditorView {
-    fn text_for_range(&mut self, range: std::ops::Range<usize>, _actual_range: &mut Option<std::ops::Range<usize>>, _window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    fn text_for_range(&mut self, range: std::ops::Range<usize>, actual_range: &mut Option<std::ops::Range<usize>>, _window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let workspace = self.workspace.read(cx);
         if let Some(cmd) = &workspace.vi_cmd {
             let u16_chars: Vec<u16> = cmd.encode_utf16().collect();
-            if range.start > u16_chars.len() || range.end > u16_chars.len() {
+            if range.start > range.end || range.end > u16_chars.len() {
                 return None;
             }
+            *actual_range = Some(range.clone());
             return String::from_utf16(&u16_chars[range.start..range.end]).ok();
         }
+        if let (Some(pr), Some(preedit)) = (&self.preedit_range, &self.preedit_text) {
+            if range == *pr {
+                *actual_range = Some(pr.clone());
+                return Some(preedit.clone());
+            }
+        }
         let editor = workspace.active_editor()?;
-        let total_chars = editor.rope.len_chars();
-        if range.start > total_chars || range.end > total_chars {
+        let total_u16 = editor.rope.len_utf16_cu();
+        if range.start > range.end || range.start > total_u16 {
             return None;
         }
-        Some(editor.rope.slice(range).to_string())
+        let clamped_u16 = range.start..range.end.min(total_u16);
+        let char_range = Self::editor_utf16_range_to_char_range(editor, clamped_u16);
+        let actual_u16 = Self::editor_char_range_to_utf16_range(editor, char_range.clone());
+        *actual_range = Some(actual_u16);
+        Some(editor.rope.slice(char_range).to_string())
     }
 
     fn selected_text_range(&mut self, ignore_disabled_input: bool, _window: &mut Window, cx: &mut Context<Self>) -> Option<UTF16Selection> {
@@ -3595,8 +3790,16 @@ impl EntityInputHandler for EditorView {
         if !ignore_disabled_input && !input_enabled {
             return None;
         }
+
+        if let Some(ref pr) = self.preedit_range {
+            return Some(UTF16Selection {
+                range: pr.end..pr.end,
+                reversed: false,
+            });
+        }
         
-        let range = editor.selection.clone().unwrap_or(editor.cursor..editor.cursor);
+        let char_range = editor.selection.clone().unwrap_or(editor.cursor..editor.cursor);
+        let range = Self::editor_char_range_to_utf16_range(editor, char_range);
         Some(UTF16Selection {
             range,
             reversed: false,
@@ -3669,31 +3872,44 @@ impl EntityInputHandler for EditorView {
             return;
         }
 
+        let prev_preedit_range = self.preedit_range.take();
+        self.preedit_text = None;
+
         self.workspace.update(cx, |w, cx| {
-            let word_wrap = w.config.word_wrap;
             let vi_mode_enabled = w.config.vi_mode;
             let auto_close = w.config.auto_close_brackets;
-            let editor = match w.active_editor_mut() {
-                Some(e) => e,
-                None => return,
-            };
-            if editor.vi_mode == zee_core::ViMode::VisualBlock {
-                editor.with_undo_group(|ed| {
-                    ed.delete_visual_block();
-                    ed.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
-                    ed.insert(ed.cursor, text);
-                });
-            } else if let Some(range) = replacement_range {
-                editor.with_undo_group(|ed| {
-                    ed.delete(range);
-                    ed.insert(ed.cursor, text);
-                });
+            let did_edit = if let Some(editor) = w.active_editor_mut() {
+                if editor.read_only {
+                    false
+                } else {
+                    let real_replace_range = Self::resolve_ime_replacement_char_range(
+                        editor,
+                        replacement_range,
+                        prev_preedit_range.as_ref(),
+                    );
+                    if editor.vi_mode == zee_core::ViMode::VisualBlock {
+                        editor.with_undo_group(|ed| {
+                            ed.delete_visual_block();
+                            ed.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
+                            ed.insert(ed.cursor, text);
+                        });
+                    } else if let Some(range) = real_replace_range {
+                        editor.with_undo_group(|ed| {
+                            ed.delete(range);
+                            ed.insert(ed.cursor, text);
+                        });
+                    } else {
+                        editor.insert_with_auto_close(text, auto_close && !self.pending_r);
+                    }
+                    true
+                }
             } else {
-                editor.insert_with_auto_close(text, auto_close && !self.pending_r);
+                false
+            };
+            if did_edit {
+                w.ensure_active_editor_cursor_visible(false);
+                w.update_outline();
             }
-            editor.ensure_cursor_visible(30, 80, word_wrap);
-            self.preedit_text = None;
-            self.preedit_range = None;
             cx.notify();
         });
     }
@@ -3745,10 +3961,16 @@ impl EntityInputHandler for EditorView {
             Some(e) => e,
             None => return,
         };
-        let start_pos = range_to_replace.map(|r| r.start).unwrap_or(editor.cursor);
+        let cursor_u16 = editor
+            .rope
+            .char_to_utf16_cu(editor.cursor.min(editor.rope.len_chars()));
+        let start_u16 = range_to_replace
+            .map(|r| r.start.min(editor.rope.len_utf16_cu()))
+            .unwrap_or(cursor_u16);
+        let text_u16_len = text.encode_utf16().count();
         
         self.preedit_text = Some(text.to_string());
-        self.preedit_range = Some(start_pos..start_pos + text.chars().count());
+        self.preedit_range = Some(start_u16..start_u16 + text_u16_len);
         cx.notify();
     }
 
@@ -3788,7 +4010,10 @@ impl EntityInputHandler for EditorView {
         let text_left_padding = if workspace.config.line_numbers { TEXT_AREA_LEFT_PADDING } else { px(0.0) };
         let char_width = px(self.ascii_width_px.max(1.0));
 
-        let (line, col) = editor.char_to_line_col(range_utf16.start);
+        let start_char = editor
+            .rope
+            .utf16_cu_to_char(range_utf16.start.min(editor.rope.len_utf16_cu()));
+        let (line, col) = editor.char_to_line_col(start_char);
         
         if line < editor.scroll_row {
             return None;
@@ -5101,6 +5326,74 @@ mod tests {
         assert!(
             prod_src.contains("Self::resolve_ime_underline_width("),
             "render_cursor_overlay must resolve IME underline width via resolve_ime_underline_width"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_ime_utf16_conversion_and_preedit_replacement_safety() {
+        // Contains a 4-byte emoji (🚀 = 2 UTF-16 code units, 1 char) + CJK + ASCII
+        let mut editor = zee_core::buffer::Editor::new();
+        editor.insert(0, "🚀あa");
+        // UTF-16 offsets: 🚀 = 0..2, あ = 2..3, a = 3..4
+        assert_eq!(editor.rope.len_chars(), 3);
+        assert_eq!(editor.rope.len_utf16_cu(), 4);
+
+        assert_eq!(EditorView::editor_char_range_to_utf16_range(&editor, 0..1), 0..2);
+        assert_eq!(EditorView::editor_char_range_to_utf16_range(&editor, 1..3), 2..4);
+        assert_eq!(EditorView::editor_utf16_range_to_char_range(&editor, 2..4), 1..3);
+        // Out-of-bounds UTF-16 range clamps safely without panicking
+        assert_eq!(EditorView::editor_utf16_range_to_char_range(&editor, 0..999), 0..3);
+
+        // 1. IME commit at EOF with virtual preedit_range (4..7) must NOT delete anything or panic
+        let preedit = 4..7;
+        assert_eq!(
+            EditorView::resolve_ime_replacement_char_range(&editor, Some(4..7), Some(&preedit)),
+            None,
+            "Virtual preedit range at EOF must never be deleted from rope"
+        );
+
+        // 2. IME commit mid-document (cursor at 'あ' = UTF-16 2) with virtual preedit 2..5
+        //    must NOT delete existing text ('あa') after cursor
+        let mid_preedit = 2..5;
+        assert_eq!(
+            EditorView::resolve_ime_replacement_char_range(&editor, Some(2..5), Some(&mid_preedit)),
+            None,
+            "Virtual preedit range mid-document must never delete existing characters after cursor"
+        );
+
+        // 3. Replacement spanning 1 real char before preedit + virtual preedit (0..5 with preedit 2..5)
+        //    deletes ONLY the real prefix (🚀 = char 0..1)
+        assert_eq!(
+            EditorView::resolve_ime_replacement_char_range(&editor, Some(0..5), Some(&mid_preedit)),
+            Some(0..1)
+        );
+
+        // 4. macOS press-and-hold accent picker (no preedit) replacing trailing 'a' (UTF-16 3..4 -> char 2..3)
+        assert_eq!(
+            EditorView::resolve_ime_replacement_char_range(&editor, Some(3..4), None),
+            Some(2..3)
+        );
+
+        // 5. Structural guard: replace_text_in_range must NOT use hardcoded 30x80 viewport metrics
+        let src = include_str!("editor_view.rs").replace("\r\n", "\n");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            !prod_src.contains("ensure_cursor_visible(30, 80"),
+            "EditorView must use live Workspace viewport metrics instead of hardcoded 30x80"
+        );
+        assert!(
+            prod_src.contains("Self::resolve_ime_replacement_char_range("),
+            "EditorView::replace_text_in_range must resolve replacement_range via resolve_ime_replacement_char_range"
+        );
+        // Loop 2 guards: Shift+Click must anchor BEFORE updating cursor, and Vi Ex :w/:r must check read_only
+        assert!(
+            prod_src.contains("editor.ensure_selection();\n                            editor.cursor = char_pos;\n                            editor.update_selection();"),
+            "Shift+Click must anchor at the previous cursor before setting editor.cursor = char_pos"
+        );
+        assert!(
+            prod_src.contains("E45: 'readonly' option is set (add ! to override)")
+                && prod_src.contains("E21: Cannot make changes, 'readonly' is set"),
+            "Vi Ex :w/:wq/:wqa/:r must enforce read_only"
         );
     }
 }

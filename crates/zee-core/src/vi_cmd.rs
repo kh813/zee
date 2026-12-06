@@ -1,6 +1,14 @@
 //! Ex command parser and data types for vi/vim mode.
 
-use crate::buffer::normalize_vi_char;
+/// Normalizes only full-width ASCII (`！`..`～`) and full-width space (`　`) in Ex commands
+/// without corrupting Japanese Hiragana/Katakana text (e.g. `あいうえお` in `:%s/` or file paths).
+fn normalize_ex_char(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFF01 + 0x21).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
+}
 
 /// Range for Ex commands (e.g., `%`, `1,10`, or current line).
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -101,10 +109,15 @@ fn parse_substitute(body: &str) -> Option<ExCommand> {
                         return None;
                     }
                 } else if after_trimmed.starts_with('$') {
-                    // e.g. 1,$s/foo/bar/
+                    // e.g. 1,$s/foo/bar/ or 5,$s/foo/bar/
                     let rest = after_trimmed[1..].trim_start();
                     if rest.starts_with('s') {
-                        (ExRange::EntireBuffer, &rest[1..])
+                        let ex_range = if start_l <= 1 {
+                            ExRange::EntireBuffer
+                        } else {
+                            ExRange::LineRange(start_l, usize::MAX)
+                        };
+                        (ex_range, &rest[1..])
                     } else {
                         return None;
                     }
@@ -219,8 +232,8 @@ fn parse_global(body: &str) -> Option<ExCommand> {
 ///
 /// Handles full-width characters (IME input) and leading colons.
 pub fn parse_ex_command(input: &str) -> ExCommand {
-    // Normalize any full-width Japanese characters to ASCII
-    let normalized: String = input.chars().map(normalize_vi_char).collect();
+    // Normalize only full-width ASCII / full-width spaces (never Hiragana/Katakana)
+    let normalized: String = input.chars().map(normalize_ex_char).collect();
     let trimmed = normalized.trim();
 
     // Strip leading colon(s)
@@ -253,20 +266,24 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
     // Split into command name and arguments
     let mut parts = body.split_whitespace();
     let cmd_name = parts.next().unwrap_or("");
+    let rest_arg = {
+        let r = body[cmd_name.len()..].trim();
+        if r.is_empty() { None } else { Some(r.to_string()) }
+    };
     let arg = parts.next().map(|s| s.to_string());
 
     match cmd_name {
         // --- Write / Save ---
-        "w" => ExCommand::Write { path: arg, force: false },
-        "w!" => ExCommand::Write { path: arg, force: true },
+        "w" => ExCommand::Write { path: rest_arg, force: false },
+        "w!" => ExCommand::Write { path: rest_arg, force: true },
 
         // --- Quit ---
         "q" => ExCommand::Quit { force: false },
         "q!" => ExCommand::Quit { force: true },
 
         // --- Write & Quit ---
-        "wq" | "x" => ExCommand::WriteQuit { path: arg, force: false },
-        "wq!" | "x!" => ExCommand::WriteQuit { path: arg, force: true },
+        "wq" | "x" => ExCommand::WriteQuit { path: rest_arg, force: false },
+        "wq!" | "x!" => ExCommand::WriteQuit { path: rest_arg, force: true },
 
         // --- Quit All ---
         "qa" => ExCommand::QuitAll { force: false },
@@ -277,8 +294,8 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
         "wqa!" => ExCommand::WriteQuitAll { force: true },
 
         // --- Edit / Reload ---
-        "e" | "edit" => ExCommand::Edit { path: arg, force: false },
-        "e!" | "edit!" => ExCommand::Edit { path: arg, force: true },
+        "e" | "edit" => ExCommand::Edit { path: rest_arg, force: false },
+        "e!" | "edit!" => ExCommand::Edit { path: rest_arg, force: true },
 
         // --- Read file or command (:r <file> or :r !<cmd>) ---
         "r" | "read" => {
@@ -449,7 +466,7 @@ mod tests {
                 ignore_case: false,
             }
         );
-        // Japanese text substitution in Ex command
+        // Japanese text substitution in Ex command (Kanji, Hiragana, Katakana must NOT be corrupted)
         assert_eq!(
             parse_ex_command(":%s/日本語/Japanese/g"),
             ExCommand::Substitute {
@@ -459,6 +476,30 @@ mod tests {
                 global: true,
                 ignore_case: false,
             }
+        );
+        assert_eq!(
+            parse_ex_command(":%s/あいうえお/アイウエオ/g"),
+            ExCommand::Substitute {
+                range: ExRange::EntireBuffer,
+                pattern: "あいうえお".into(),
+                replacement: "アイウエオ".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":5,$s/foo/bar/g"),
+            ExCommand::Substitute {
+                range: ExRange::LineRange(5, usize::MAX),
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":w my notes あいう.txt"),
+            ExCommand::Write { path: Some("my notes あいう.txt".into()), force: false }
         );
         // Full-width IME Japanese syntax tokens
         assert_eq!(

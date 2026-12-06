@@ -1113,9 +1113,11 @@ impl Dialog {
             }
             "up" => {
                 if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) {
-                    self.selected_idx = self.selected_idx.saturating_sub(1);
                     if !self.files.is_empty() {
-                        self.input.set_text(self.files[self.selected_idx].name.clone());
+                        self.selected_idx = self.selected_idx.min(self.files.len() - 1).saturating_sub(1);
+                        if let Some(entry) = self.files.get(self.selected_idx) {
+                            self.input.set_text(entry.name.clone());
+                        }
                     }
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
@@ -1275,11 +1277,10 @@ impl Dialog {
         match &self.dialog_type {
             DialogType::GoToLine => {
                 if let Ok(line) = self.input.text().trim().parse::<usize>() {
-                    self.workspace.update(cx, |w, _| {
-                        if let Some(editor) = w.active_editor_mut() {
-                            editor.cursor = editor.rope.line_to_char(line.saturating_sub(1));
-                            editor.selection = None;
-                        }
+                    self.workspace.update(cx, |w, cx| {
+                        w.jump_to_line(line.saturating_sub(1));
+                        w.ensure_active_editor_cursor_visible(true);
+                        cx.notify();
                     });
                 }
             }
@@ -1298,21 +1299,27 @@ impl Dialog {
                     self.workspace.update(cx, |w, cx| {
                         if w.open_file_or_alert(&m.path, &i18n) {
                             w.jump_to_line_col(m.line_number.saturating_sub(1), m.col);
+                            w.ensure_active_editor_cursor_visible(true);
                         }
                         cx.notify();
                     });
                 }
             }
             DialogType::OpenFile | DialogType::SaveAs => {
-                if !self.files.is_empty() && self.files[self.selected_idx].is_dir && self.input.text() == self.files[self.selected_idx].name {
-                    self.current_dir.push(self.input.text());
-                    self.input.clear();
-                    self.refresh_files();
-                    return;
+                if let Some(entry) = self.files.get(self.selected_idx) {
+                    if entry.is_dir && self.input.text() == entry.name {
+                        self.current_dir.push(self.input.text());
+                        self.input.clear();
+                        self.refresh_files();
+                        return;
+                    }
                 }
 
                 let mut filename = self.input.text().trim().to_string();
-                if matches!(self.dialog_type, DialogType::SaveAs) && !filename.is_empty() && !filename.contains('.') {
+                if filename.is_empty() {
+                    return;
+                }
+                if matches!(self.dialog_type, DialogType::SaveAs) && !filename.contains('.') {
                     filename.push_str(".txt");
                 }
                 let path = self.current_dir.join(&filename);
@@ -1323,8 +1330,17 @@ impl Dialog {
                         cx.notify();
                     });
                 } else {
-                    self.workspace.update(cx, |w, _| {
-                        let _ = w.save_as_active_editor(&path);
+                    let i18n = self.i18n.clone();
+                    self.workspace.update(cx, |w, cx| {
+                        if let Err(err) = w.save_as_active_editor(&path) {
+                            let title = i18n.get("dialog.save_error_title").to_string();
+                            let body = i18n
+                                .get("dialog.save_error_body")
+                                .replace("{path}", &path.to_string_lossy())
+                                .replace("{error}", &err.to_string());
+                            w.set_alert(title, body);
+                        }
+                        cx.notify();
                     });
                 }
             }
@@ -1335,6 +1351,7 @@ impl Dialog {
                         parent_dir: parent_dir.clone(),
                         filename,
                     });
+                    return;
                 }
             }
             DialogType::NewFolder { parent_dir } => {
@@ -1344,6 +1361,7 @@ impl Dialog {
                         parent_dir: parent_dir.clone(),
                         folder_name,
                     });
+                    return;
                 }
             }
             DialogType::Rename { target_path } => {
@@ -1353,12 +1371,14 @@ impl Dialog {
                         target_path: target_path.clone(),
                         new_name,
                     });
+                    return;
                 }
             }
             DialogType::ConfirmDelete { target_path } => {
                 cx.emit(DialogEvent::DeleteItem {
                     target_path: target_path.clone(),
                 });
+                return;
             }
             _ => {}
         }

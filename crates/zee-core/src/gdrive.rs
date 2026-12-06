@@ -596,15 +596,37 @@ impl GDriveManager {
         Ok(bytes)
     }
 
+    /// Sanitizes a Google Drive file name or ID into a safe single local filename component
+    /// (replacing path separators `/`, `\`, Windows-reserved characters, and blocking `.` / `..`).
+    pub fn sanitize_local_component(name: &str) -> String {
+        let cleaned: String = name
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches('.');
+        if cleaned.is_empty() || trimmed.is_empty() || cleaned == "." || cleaned == ".." {
+            "untitled".to_string()
+        } else {
+            cleaned
+        }
+    }
+
     /// Download and cache a Google Drive file locally for immediate zero-latency editing.
     /// Returns the local cached PathBuf ready to be opened by `Editor::from_file`.
     pub fn download_and_cache(item: &GDriveItem) -> Result<PathBuf> {
         let cache_root = Self::cache_dir().context("Could not determine cache directory")?;
-        let file_cache_dir = cache_root.join(&item.id);
+        let safe_id = Self::sanitize_local_component(&item.id);
+        let file_cache_dir = cache_root.join(&safe_id);
         fs::create_dir_all(&file_cache_dir)?;
 
-        // Clean local filename
-        let local_path = file_cache_dir.join(&item.name);
+        // Sanitize remote filename (Google Drive allows `/` and `:` in document titles)
+        let safe_name = Self::sanitize_local_component(&item.name);
+        let local_path = file_cache_dir.join(&safe_name);
         let content = Self::download_file(&item.id, &item.mime_type)?;
         fs::write(&local_path, &content)?;
 
@@ -1118,6 +1140,17 @@ mod tests {
             modified_time: None,
         };
         assert!(!gsheet.is_openable());
+    }
+
+    #[test]
+    fn test_gdrive_sanitize_local_component_blocks_traversal_and_slashes() {
+        assert_eq!(GDriveManager::sanitize_local_component("notes.md"), "notes.md");
+        assert_eq!(GDriveManager::sanitize_local_component("Q1/2026: Report.md"), "Q1_2026_ Report.md");
+        assert_eq!(GDriveManager::sanitize_local_component("../../evil.txt"), ".._.._evil.txt");
+        assert_eq!(GDriveManager::sanitize_local_component("/etc/passwd"), "_etc_passwd");
+        assert_eq!(GDriveManager::sanitize_local_component(".."), "untitled");
+        assert_eq!(GDriveManager::sanitize_local_component("."), "untitled");
+        assert_eq!(GDriveManager::sanitize_local_component("   "), "untitled");
     }
 }
 

@@ -359,6 +359,7 @@ impl I18n {
         m.insert("dialog.unsaved_changes".to_string(), "Unsaved changes in \"{filename}\".".to_string());
         m.insert("dialog.save_error_title".to_string(), "Failed to Save File".to_string());
         m.insert("dialog.save_error_body".to_string(), "Could not save \"{path}\":\n\n{error}".to_string());
+        m.insert("dialog.file_op_error_title".to_string(), "File Operation Failed".to_string());
         m.insert("dialog.external_change_title".to_string(), "File Changed on Disk".to_string());
         m.insert("dialog.external_change_message".to_string(), "\"{filename}\" has been modified outside Zee. Reload from disk (discarding unsaved changes) or keep your local edits?".to_string());
         m.insert("dialog.external_change_save_conflict".to_string(), "\"{filename}\" was modified on disk after it was opened. Overwrite the file on disk, reload from disk, or cancel?".to_string());
@@ -701,6 +702,7 @@ impl I18n {
         m.insert("dialog.unsaved_changes".to_string(), "\"{filename}\" は変更されています。保存しますか？".to_string());
         m.insert("dialog.save_error_title".to_string(), "ファイルの保存に失敗しました".to_string());
         m.insert("dialog.save_error_body".to_string(), "\"{path}\" を保存できませんでした:\n\n{error}".to_string());
+        m.insert("dialog.file_op_error_title".to_string(), "ファイル操作に失敗しました".to_string());
         m.insert("dialog.external_change_title".to_string(), "外部でファイルが変更されました".to_string());
         m.insert("dialog.external_change_message".to_string(), "\"{filename}\" は外部で変更されました。ディスクから再読み込み（未保存の変更を破棄）しますか、それとも現在の編集を維持しますか？".to_string());
         m.insert("dialog.external_change_save_conflict".to_string(), "\"{filename}\" は開いた後に外部で変更されています。ディスク上のファイルを上書きしますか、再読み込みしますか？".to_string());

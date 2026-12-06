@@ -146,7 +146,13 @@ impl Editor {
 
                 let local_start = slice_start_char.saturating_sub(line_start).min(content_len);
                 let local_end = slice_end_char.saturating_sub(line_start).min(content_len);
-                if local_start > local_end || (local_start == local_end && slice_start_char >= line_start + content_len) {
+                if local_start > local_end
+                    || (local_start == local_end
+                        && ((content_len > 0
+                            && (slice_start_char >= line_start + content_len
+                                || slice_end_char <= line_start))
+                            || (content_len == 0 && slice_start_char > line_start)))
+                {
                     continue;
                 }
 
@@ -390,5 +396,28 @@ mod tests {
         assert!(!q_multiline.can_scan_line_by_line(false));
         let ml_res = ml.search_checked(&q_multiline).unwrap();
         assert_eq!(ml_res.len(), 1);
+
+        // Scoped single-line regex matching empty text on an isolated blank line (line 1 = "\n")
+        let mut blank = Editor::new();
+        blank.insert(0, "abc\n\ndef");
+        let q_zero = SearchQuery {
+            pattern: "z*".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: false, use_regex: true },
+        };
+        assert!(q_zero.can_scan_line_by_line(true));
+        let blank_only = blank.search_in_range_checked(&q_zero, Some(4..5)).unwrap();
+        assert_eq!(
+            blank_only.len(),
+            1,
+            "Isolated blank line inside custom scope must still be scanned"
+        );
+        assert_eq!(blank_only[0].char_range, 4..4);
+
+        // Scope covering only the trailing '\n' of a non-empty line ("abc\n" at 3..4) must not match
+        let nl_only = blank.search_in_range_checked(&q_zero, Some(3..4)).unwrap();
+        assert!(
+            nl_only.is_empty(),
+            "Scope covering only a non-empty line's trailing newline must be skipped"
+        );
     }
 }

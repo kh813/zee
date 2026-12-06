@@ -1,5 +1,30 @@
 # zee Devlog
 
+## 2026-12-07
+
+### Comprehensive Multi-Round Reliability, IME, Security & UX Bugfix Sweep (v0.4.15)
+- **Crash & Data-Integrity Fixes (`zee-core`, `zee-gui`)**:
+  - Fixed `Editor::cleanup_on_save_for_path` mutating `self.rope` directly without recording undo deltas or resizing syntax caches, which caused an out-of-bounds panic when pressing `Undo` right after saving with `trim_trailing_whitespace` or `ensure_final_newline` enabled.
+  - Fixed `Editor::prepare_save_payload` silently corrupting `UTF-16LE` and `UTF-16BE` files on save (`encoding_rs` follows WHATWG and falls back to UTF-8 for UTF-16 encoders); now encodes UTF-16 directly via `str::encode_utf16` with exact BOM + roundtrip verification.
+  - Fixed `EditorView` GPUI `EntityInputHandler` (`replace_text_in_range`, `replace_and_mark_text_in_range`, `text_for_range`, `selected_text_range`, `bounds_for_range`) UTF-16 <-> `char` conversion and virtual `preedit_range` handling (`resolve_ime_replacement_char_range`), preventing EOF panics, mid-document text deletion on IME commit, and emoji surrogate-pair offset drift.
+  - Fixed GUI `DialogType::GoToLine` panicking on out-of-bounds line numbers and failing to scroll the viewport (`w.jump_to_line` + `ensure_active_editor_cursor_visible(true)` + `cx.notify()`).
+  - Fixed `Editor::toggle_comment` panicking on overlapping block-comment tokens such as `/*/` in CSS/HTML (`rest.len() >= start_tag.len() + end_tag.len()`).
+  - Fixed `Editor::read_reload_payload` to reject binary content consistently with `Editor::from_file`.
+- **Security & Path Safety (`zee-core`)**:
+  - Hardened `config::import_backup_to_dir` (`sanitize_archive_rel_path`) and `selfupdate::extract_zip_app_bundle` (`file.enclosed_name()`) against Zip Slip / path traversal (parent segments, absolute paths, Windows drive prefixes, embedded backslashes).
+  - Hardened `PluginManager::install_from_registry` and `uninstall_plugin_by_id` (`validate_safe_plugin_name`) against path traversal / arbitrary directory removal.
+  - Hardened `FileTree::create_file`, `create_folder`, and `rename_item` against path separators and traversal segments, while allowing case-only renames (`readme.md` → `README.md`) on case-insensitive filesystems (macOS APFS / Windows NTFS) without risking overwrites on case-sensitive Linux filesystems.
+  - Sanitized remote Google Drive IDs and filenames in `GDriveManager::download_and_cache` (`sanitize_local_component`) so Drive titles containing `/` or `:` never fail or escape the cache directory.
+- **Editor UX, Focus Guards, Read-Only & Undo Atomicity (`zee-core`, `zee-gui`, `zee-tui`)**:
+  - Fixed `EditorView::handle_mouse_down` Shift+Click selection (anchor at previous cursor before moving cursor) and cleared stale IME preedit on click.
+  - Replaced the last remaining hardcoded `ensure_cursor_visible(30, 80, ...)` in `EditorView::replace_text_in_range` with live viewport metrics (`ensure_active_editor_cursor_visible`) + `update_outline()`, and wired the same scroll + outline refresh into `handle_undo`, `handle_redo`, `handle_cut`, `handle_paste`, and Vi `u`/`Ctrl+R`/`p`/`P`/`dd`/`cc`.
+  - Added modal dialog and `FindPanel` focus guards to `handle_undo`, `handle_redo`, `handle_find`, `handle_replace`, `handle_toggle_comment`, `handle_format_document`, `handle_sort_lines`, `handle_convert_tabs_to_spaces`, `handle_convert_spaces_to_tabs`, `handle_save`, `handle_save_as`, `handle_close_tab`, and `handle_reload_file`.
+  - Bound `FindPanel`'s In-Selection scope to `scope_editor_id` so switching tabs never applies one tab's character offsets to another tab.
+  - Migrated all remaining manual reload paths in `WindowView` to off-thread `spawn_async_reload_by_id` with localized error alerts, fixed `DialogEvent::Close` stale-entity dismissal that could swallow follow-up error alerts, and updated open editor paths across nested folders on rename/delete in both GUI and TUI (`update_editor_paths_for_rename`).
+  - Fixed `parse_ex_command` corrupting Hiragana/Katakana (`あいうえお`) in Japanese `:s///` patterns and file paths, preserved spaces in `:w`/`:e` paths, and fixed `:5,$s/...` line ranges.
+  - Enforced `read_only` guards and 1-step atomic Undo (`with_undo_group`) across `substitute_range`, `global_delete`, `toggle_case_at_cursor` (also fixing consecutive `3~` skipping every second char), `change_case_range`, `apply_plugin_transform` (GUI + TUI), TUI `replace_all`, and Vi `r`/`J`/`d`/`c`/`s`/`S`/`C`/`D`/`p`/`P`/`:w`/`:wq`/`:wqa`/`:r`.
+  - Fixed `indent_selection_or_line` col-0 selection symmetry, `search_in_range_checked` isolated blank-line scope, `move_word_backward`/`move_word_end`/`move_bigword_end` boundary selection updates, and `fuzzy_match` CJK directory byte-vs-char index scoring.
+
 ## 2026-12-06
 
 ### Visual Aids, Auto-Close Brackets & Performance Polish (GUI, TUI & Core — v0.4.16 prep)

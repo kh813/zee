@@ -685,9 +685,13 @@ impl Workspace {
 
     pub fn apply_plugin_transform(&mut self, command: &str) {
         let (has_selection, range, text_to_transform) = if let Some(editor) = self.active_editor() {
+            if editor.read_only {
+                return;
+            }
+            let total_chars = editor.rope.len_chars();
             if let Some(range) = editor.selection.clone() {
-                let start = range.start.min(range.end);
-                let end = range.start.max(range.end);
+                let start = range.start.min(range.end).min(total_chars);
+                let end = range.start.max(range.end).min(total_chars);
                 if start < end {
                     (true, start..end, editor.rope.slice(start..end).to_string())
                 } else {
@@ -700,30 +704,55 @@ impl Workspace {
             return;
         };
 
-        let transformed = self.plugin_manager
-            .transform_text(command, &text_to_transform)
-            .unwrap_or(text_to_transform);
+        let transformed = match self.plugin_manager.transform_text(command, &text_to_transform) {
+            Some(t) => t,
+            None => return,
+        };
 
         let is_insertion_cmd = command.starts_with("lorem_") || command == "generate_toc";
-
-        if let Some(editor) = self.active_editor_mut() {
-            if has_selection {
-                editor.delete(range.clone());
-                editor.insert(range.start, &transformed);
-                editor.cursor = range.start + transformed.chars().count();
-                editor.selection = Some(range.start..editor.cursor);
-            } else if is_insertion_cmd {
-                let insert_pos = editor.cursor.min(editor.rope.len_chars());
-                editor.insert(insert_pos, &transformed);
-                editor.cursor = insert_pos + transformed.chars().count();
-                editor.selection = None;
-            } else {
-                editor.delete(0..editor.rope.len_chars());
-                editor.insert(0, &transformed);
-                editor.cursor = editor.cursor.min(editor.rope.len_chars());
-            }
+        if !is_insertion_cmd && transformed == text_to_transform {
+            return;
         }
-        self.update_outline();
+
+        let did_edit = if let Some(editor) = self.active_editor_mut() {
+            if editor.read_only {
+                false
+            } else if has_selection {
+                let transformed_chars = transformed.chars().count();
+                editor.with_undo_group(|ed| {
+                    ed.delete(range.clone());
+                    ed.insert(range.start, &transformed);
+                });
+                editor.cursor = (range.start + transformed_chars).min(editor.rope.len_chars());
+                editor.selection = Some(range.start..editor.cursor);
+                true
+            } else if is_insertion_cmd {
+                if transformed.is_empty() {
+                    false
+                } else {
+                    let insert_pos = editor.cursor.min(editor.rope.len_chars());
+                    let transformed_chars = transformed.chars().count();
+                    editor.insert(insert_pos, &transformed);
+                    editor.cursor = (insert_pos + transformed_chars).min(editor.rope.len_chars());
+                    editor.selection = None;
+                    true
+                }
+            } else {
+                editor.with_undo_group(|ed| {
+                    let len = ed.rope.len_chars();
+                    ed.delete(0..len);
+                    ed.insert(0, &transformed);
+                });
+                editor.cursor = editor.cursor.min(editor.rope.len_chars());
+                true
+            }
+        } else {
+            false
+        };
+        if did_edit {
+            self.ensure_active_editor_cursor_visible(false);
+            self.update_outline();
+        }
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -742,12 +771,43 @@ impl Workspace {
             let target_line = line.min(line_count.saturating_sub(1));
             let line_start_char = editor.rope.line_to_char(target_line);
             let line_slice = editor.rope.line(target_line);
-            let line_len = line_slice.len_chars().saturating_sub(if line_slice.to_string().ends_with('\n') { 1 } else { 0 });
+            let line_str = line_slice.to_string();
+            let trim_nl = if line_str.ends_with("\r\n") {
+                2
+            } else if line_str.ends_with('\n') || line_str.ends_with('\r') {
+                1
+            } else {
+                0
+            };
+            let line_len = line_slice.len_chars().saturating_sub(trim_nl);
             editor.cursor = line_start_char + col.min(line_len);
             editor.selection = None;
             editor.selection_anchor = None;
             editor.scroll_row = target_line.saturating_sub(5);
         }
+    }
+
+    /// Updates open editor paths after renaming a file or directory from `old_path` to `new_path`.
+    /// Handles both exact file matches and nested editors inside a renamed directory without
+    /// touching sibling paths that merely share a string prefix.
+    pub fn update_editor_paths_for_rename(
+        &mut self,
+        old_path: &std::path::Path,
+        new_path: &std::path::Path,
+    ) -> usize {
+        let mut updated = 0;
+        for editor in &mut self.editors {
+            if let Some(ref p) = editor.path {
+                if p == old_path {
+                    editor.path = Some(new_path.to_path_buf());
+                    updated += 1;
+                } else if let Ok(rel) = p.strip_prefix(old_path) {
+                    editor.path = Some(new_path.join(rel));
+                    updated += 1;
+                }
+            }
+        }
+        updated
     }
 
     pub fn reload_active_editor(&mut self) -> anyhow::Result<()> {
@@ -2221,6 +2281,26 @@ mod tests {
         editor.selection = None;
         workspace.apply_plugin_transform("to_lowercase");
         assert_eq!(workspace.active_editor().unwrap().rope.to_string(), "hello world");
+
+        // Loop 4: 1-step Undo reverts plugin transform cleanly
+        workspace.active_editor_mut().unwrap().undo();
+        assert_eq!(workspace.active_editor().unwrap().rope.to_string(), "HELLO WORLD");
+
+        // No-op transform (already uppercase) must not push an extra undo step
+        let undo_before = workspace.active_editor().unwrap().undo_stack.len();
+        workspace.apply_plugin_transform("to_uppercase");
+        assert_eq!(workspace.active_editor().unwrap().undo_stack.len(), undo_before);
+
+        // Read-only buffer must not be modified or have selection/cursor corrupted
+        let editor = workspace.active_editor_mut().unwrap();
+        editor.read_only = true;
+        editor.selection = Some(0..5);
+        editor.cursor = 5;
+        workspace.apply_plugin_transform("to_lowercase");
+        let editor = workspace.active_editor().unwrap();
+        assert_eq!(editor.rope.to_string(), "HELLO WORLD");
+        assert_eq!(editor.selection, Some(0..5));
+        assert_eq!(editor.cursor, 5);
     }
 
     #[test]
@@ -6004,6 +6084,154 @@ mod tests {
         assert!(
             wv_src.contains("let still_active = view\n                            .workspace\n                            .read(cx)\n                            .active_editor()\n                            .map(|e| e.id)\n                            == Some(editor_id);"),
             "WindowView::handle_save background conflict callback must verify editor_id is still active"
+        );
+    }
+
+    #[test]
+    fn test_audit_round2_goto_line_clamp_folder_rename_and_focus_guards() {
+        // 1. GoToLine / jump_to_line clamps out-of-bounds line numbers, handles CRLF & empty buffer,
+        //    clears selection + anchor, and scrolls into view without panicking.
+        let mut ws = Workspace::new(Config::default());
+        {
+            let ed = ws.active_editor_mut().unwrap();
+            ed.insert(0, "line1\r\nline2\r\nline3");
+            ed.selection = Some(0..5);
+            ed.selection_anchor = Some(0);
+        }
+        ws.jump_to_line(99_999);
+        {
+            let ed = ws.active_editor().unwrap();
+            assert_eq!(ed.char_to_line_col(ed.cursor), (2, 0));
+            assert!(ed.selection.is_none());
+            assert!(ed.selection_anchor.is_none());
+        }
+        // CRLF column clamp never lands inside '\r\n'
+        ws.jump_to_line_col(0, 999);
+        {
+            let ed = ws.active_editor().unwrap();
+            assert_eq!(ed.cursor, 5, "CRLF line 0 max col must stop before \\r\\n");
+        }
+        // Empty buffer jump does not panic
+        let mut empty_ws = Workspace::new(Config::default());
+        empty_ws.jump_to_line(500);
+        assert_eq!(empty_ws.active_editor().unwrap().cursor, 0);
+
+        // 2. Folder rename updates nested open editor paths without corrupting sibling prefix matches
+        let mut ed_nested = Editor::new();
+        ed_nested.path = Some(std::path::PathBuf::from("/tmp/proj/src/main.rs"));
+        let mut ed_sibling = Editor::new();
+        ed_sibling.path = Some(std::path::PathBuf::from("/tmp/proj/src2/lib.rs"));
+        let mut ed_exact = Editor::new();
+        ed_exact.path = Some(std::path::PathBuf::from("/tmp/proj/notes.md"));
+        ws.editors = vec![ed_nested, ed_sibling, ed_exact];
+
+        let count = ws.update_editor_paths_for_rename(
+            std::path::Path::new("/tmp/proj/src"),
+            std::path::Path::new("/tmp/proj/crates"),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            ws.editors[0].path.as_deref(),
+            Some(std::path::Path::new("/tmp/proj/crates/main.rs"))
+        );
+        assert_eq!(
+            ws.editors[1].path.as_deref(),
+            Some(std::path::Path::new("/tmp/proj/src2/lib.rs")),
+            "Sibling directory sharing string prefix must remain untouched"
+        );
+        assert_eq!(
+            ws.editors[2].path.as_deref(),
+            Some(std::path::Path::new("/tmp/proj/notes.md"))
+        );
+
+        let exact_count = ws.update_editor_paths_for_rename(
+            std::path::Path::new("/tmp/proj/notes.md"),
+            std::path::Path::new("/tmp/proj/README.md"),
+        );
+        assert_eq!(exact_count, 1);
+        assert_eq!(
+            ws.editors[2].path.as_deref(),
+            Some(std::path::Path::new("/tmp/proj/README.md"))
+        );
+
+        // 3. Structural guards for GUI GoToLine, focus/modal guards, async reload, and sidebar alerts
+        let dlg_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        let wv_src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        assert!(
+            dlg_src.contains("DialogType::GoToLine => {\n                if let Ok(line) = self.input.text().trim().parse::<usize>() {\n                    self.workspace.update(cx, |w, cx| {\n                        w.jump_to_line(line.saturating_sub(1));\n                        w.ensure_active_editor_cursor_visible(true);\n                        cx.notify();\n                    });"),
+            "DialogType::GoToLine must use clamped jump_to_line + ensure_active_editor_cursor_visible + cx.notify"
+        );
+
+        for handler in [
+            "fn handle_undo(",
+            "fn handle_redo(",
+            "fn handle_toggle_comment(",
+            "fn handle_format_document(",
+            "fn handle_sort_lines(",
+            "fn handle_convert_tabs_to_spaces(",
+            "fn handle_convert_spaces_to_tabs(",
+        ] {
+            let start = wv_src.find(handler).expect(handler);
+            let snippet = &wv_src[start..(start + 260).min(wv_src.len())];
+            assert!(
+                snippet.contains("self.dialog.is_some() || self.find_panel.read(cx).has_focus(window)"),
+                "{} must guard against open modal dialogs and focused FindPanel",
+                handler
+            );
+        }
+
+        for handler in ["fn handle_undo(", "fn handle_redo("] {
+            let start = wv_src.find(handler).expect(handler);
+            let snippet = &wv_src[start..(start + 700).min(wv_src.len())];
+            assert!(
+                snippet.contains("w.ensure_active_editor_cursor_visible(false);")
+                    && snippet.contains("w.update_outline();"),
+                "{} must scroll cursor into view and refresh outline",
+                handler
+            );
+        }
+
+        for handler in ["fn handle_find(", "fn handle_replace(", "fn handle_reload_file("] {
+            let start = wv_src.find(handler).expect(handler);
+            let snippet = &wv_src[start..(start + 180).min(wv_src.len())];
+            assert!(
+                snippet.contains("if self.dialog.is_some()"),
+                "{} must not fire while a modal dialog is open",
+                handler
+            );
+        }
+
+        // Manual reload uses async off-thread reload (never synchronous reload_active_editor)
+        assert!(
+            !wv_src.contains("w.reload_active_editor()"),
+            "WindowView must use spawn_async_reload_by_id instead of synchronous reload_active_editor()"
+        );
+        assert!(
+            wv_src.contains("w.update_editor_paths_for_rename(&target_path, &new_path);"),
+            "DialogEvent::RenameItem must update nested open editor paths via update_editor_paths_for_rename"
+        );
+        assert!(
+            wv_src.matches("w.set_alert(err_title, e.to_string());").count() >= 4,
+            "Sidebar CreateFile/CreateFolder/RenameItem/DeleteItem errors must surface user-facing alerts"
+        );
+
+        // Round 3 structural guards: handle_cut and handle_paste must scroll cursor & update outline
+        for handler in ["fn handle_cut(", "fn handle_paste("] {
+            let start = wv_src.find(handler).expect(handler);
+            let snippet = &wv_src[start..(start + 2200).min(wv_src.len())];
+            assert!(
+                snippet.contains("w.ensure_active_editor_cursor_visible(false);")
+                    && snippet.contains("w.update_outline();"),
+                "{} must scroll cursor into view and update outline after editing",
+                handler
+            );
+        }
+
+        // Loop 3 guard: stale DialogEvent::Close must never dismiss a newly opened follow-up Alert
+        assert!(
+            wv_src.contains("if this.dialog.as_ref().map(|d| d.entity_id()) != Some(dialog_entity.entity_id())"),
+            "DialogEvent::Close must verify entity_id so a dismissed dialog cannot close a follow-up Alert"
         );
     }
 }

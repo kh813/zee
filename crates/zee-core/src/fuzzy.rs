@@ -30,6 +30,8 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<i64> {
         score += 200;
     }
 
+    let last_slash_char = c_chars.iter().rposition(|&c| c == '/' || c == '\\');
+
     for (c_idx, &c) in c_chars.iter().enumerate() {
         if p_idx < p_chars.len() && c == p_chars[p_idx] {
             let mut match_score = 10i64;
@@ -46,8 +48,8 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<i64> {
                 match_score += 30;
             }
 
-            // Bonus if match is inside file name rather than directory
-            if let Some(last_slash) = candidate.rfind(['/', '\\']) {
+            // Bonus if match is inside file name rather than directory (using char index, not byte offset)
+            if let Some(last_slash) = last_slash_char {
                 if c_idx > last_slash {
                     match_score += 15;
                 }
@@ -149,5 +151,13 @@ mod tests {
 
         assert!(score_exact > score_nested);
         assert!(score_nested > score_partial);
+
+        // Multibyte CJK directory name: filename match must still get the post-slash bonus
+        let score_cjk_dir_fname = fuzzy_match("ab", "ドキュメント/ab.rs").unwrap();
+        let score_cjk_dir_parent = fuzzy_match("ab", "ドキュメントab/xx.rs").unwrap();
+        assert!(
+            score_cjk_dir_fname > score_cjk_dir_parent,
+            "Filename match inside a multibyte CJK folder must rank above a directory-name match"
+        );
     }
 }

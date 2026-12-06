@@ -203,12 +203,23 @@ impl FileTree {
         false
     }
 
+    fn validate_single_entry_name(name: &str, empty_msg: &str) -> std::io::Result<()> {
+        if name.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, empty_msg));
+        }
+        if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Name must not contain path separators or traversal segments",
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new file in `parent_dir` with the given `filename`.
     pub fn create_file<P: AsRef<Path>>(&mut self, parent_dir: P, filename: &str) -> std::io::Result<PathBuf> {
         let filename = filename.trim();
-        if filename.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Filename cannot be empty"));
-        }
+        Self::validate_single_entry_name(filename, "Filename cannot be empty")?;
         let mut parent = parent_dir.as_ref().to_path_buf();
         if parent.is_file() {
             if let Some(p) = parent.parent() {
@@ -228,9 +239,7 @@ impl FileTree {
     /// Create a new folder in `parent_dir` with the given `folder_name`.
     pub fn create_folder<P: AsRef<Path>>(&mut self, parent_dir: P, folder_name: &str) -> std::io::Result<PathBuf> {
         let folder_name = folder_name.trim();
-        if folder_name.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Folder name cannot be empty"));
-        }
+        Self::validate_single_entry_name(folder_name, "Folder name cannot be empty")?;
         let mut parent = parent_dir.as_ref().to_path_buf();
         if parent.is_file() {
             if let Some(p) = parent.parent() {
@@ -250,14 +259,46 @@ impl FileTree {
     /// Rename a file or directory at `old_path` to `new_name`.
     pub fn rename_item<P: AsRef<Path>>(&mut self, old_path: P, new_name: &str) -> std::io::Result<PathBuf> {
         let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Name cannot be empty"));
-        }
+        Self::validate_single_entry_name(new_name, "Name cannot be empty")?;
         let old = old_path.as_ref();
         let parent = old.parent().unwrap_or(old);
         let new_target = parent.join(new_name);
+        if old == new_target {
+            return Ok(new_target);
+        }
         if new_target.exists() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Destination already exists"));
+            // Allow case-only renames (e.g. `readme.md` -> `README.md`) on case-insensitive
+            // filesystems (macOS APFS, Windows NTFS), while still refusing to overwrite a
+            // genuinely different file on case-sensitive filesystems (Linux ext4).
+            let is_same_file_case_rename = {
+                let case_diff = old
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|old_name| old_name != new_name && old_name.eq_ignore_ascii_case(new_name))
+                    .unwrap_or(false);
+                if !case_diff {
+                    false
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        match (std::fs::symlink_metadata(old), std::fs::symlink_metadata(&new_target)) {
+                            (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+                            _ => false,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+            };
+            if !is_same_file_case_rename {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Destination already exists",
+                ));
+            }
         }
         std::fs::rename(old, &new_target)?;
         self.refresh();
@@ -541,6 +582,49 @@ mod tests {
         assert!(tree.is_populated, "Tree should be populated after ensure_populated");
         assert_eq!(tree.root_node.children.len(), 1, "Should have loaded 1 child node");
         assert_eq!(tree.root_node.children[0].name, "sample.txt");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_file_tree_rename_case_only_and_conflict() {
+        let temp_dir = std::env::temp_dir().join("zee_test_tree_case_rename");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let orig = temp_dir.join("readme.md");
+        let other = temp_dir.join("other.md");
+        fs::write(&orig, "hello").unwrap();
+        fs::write(&other, "world").unwrap();
+
+        let mut tree = FileTree::new(&temp_dir, false);
+        // Case-only rename must succeed on both case-insensitive (macOS/Windows) and case-sensitive (Linux) filesystems
+        let renamed = tree
+            .rename_item(&orig, "README.md")
+            .expect("Case-only rename readme.md -> README.md must succeed");
+        assert_eq!(renamed, temp_dir.join("README.md"));
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "hello");
+
+        // Renaming onto a genuinely different existing file must still return AlreadyExists
+        let err = tree
+            .rename_item(&renamed, "other.md")
+            .expect_err("Renaming onto a different existing file must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Path traversal and absolute path injection must be rejected with InvalidInput
+        for bad in ["../escape.txt", "/tmp/abs.txt", "sub/nested.txt", "..", "."] {
+            assert_eq!(
+                tree.create_file(&temp_dir, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                tree.create_folder(&temp_dir, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                tree.rename_item(&renamed, bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -470,6 +470,33 @@ pub fn export_backup(dest_path: &Path, include_plugins: bool) -> Result<BackupRe
     export_backup_from_dir(&config_dir, dest_path, include_plugins)
 }
 
+/// Validates an archive member path against Zip Slip / path traversal (rejects absolute paths,
+/// Windows drive prefixes, `..` parent components, and embedded backslash traversals).
+fn sanitize_archive_rel_path(raw: &str) -> Option<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                // Reject Windows drive-like segments (e.g. "C:") even when unpacked on Unix
+                if part.to_string_lossy().ends_with(':') {
+                    return None;
+                }
+                clean.push(part);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 pub fn import_backup_to_dir(config_dir: &Path, src_path: &Path) -> Result<BackupReport> {
     if !src_path.exists() {
         return Err(anyhow::anyhow!("Source file does not exist: {:?}", src_path));
@@ -494,28 +521,30 @@ pub fn import_backup_to_dir(config_dir: &Path, src_path: &Path) -> Result<Backup
 
         for entry in archive.entries()? {
             let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-            if path.iter().any(|c| c == ".." || c == "/") {
+            if !entry.header().entry_type().is_file() {
                 continue;
             }
+            let raw_path = entry.path()?.to_string_lossy().into_owned();
+            let Some(path) = sanitize_archive_rel_path(&raw_path) else {
+                continue;
+            };
             let out_path = config_dir.join(&path);
             if let Some(p) = out_path.parent() {
                 fs::create_dir_all(p)?;
             }
-            if entry.header().entry_type().is_file() {
-                entry.unpack(&out_path)?;
-                let rel_str = path.to_string_lossy();
-                if rel_str == "config.toml" {
-                    report.config_copied = true;
-                } else if rel_str.starts_with("themes") {
-                    report.themes_count += 1;
-                } else if rel_str.starts_with("syntax") {
-                    report.syntax_count += 1;
-                } else if rel_str.starts_with("plugins") {
-                    report.plugins_count += 1;
-                }
-                report.total_files += 1;
+            let mut out = File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+            let rel_str = path.to_string_lossy();
+            if rel_str == "config.toml" {
+                report.config_copied = true;
+            } else if rel_str.starts_with("themes") {
+                report.themes_count += 1;
+            } else if rel_str.starts_with("syntax") {
+                report.syntax_count += 1;
+            } else if rel_str.starts_with("plugins") {
+                report.plugins_count += 1;
             }
+            report.total_files += 1;
         }
         return Ok(report);
     }
@@ -525,10 +554,9 @@ pub fn import_backup_to_dir(config_dir: &Path, src_path: &Path) -> Result<Backup
     for i in 0..zip.len() {
         let mut zfile = zip.by_index(i)?;
         let raw_name = zfile.name().to_string();
-        let path = PathBuf::from(&raw_name);
-        if path.iter().any(|c| c == ".." || c == "/") {
+        let Some(path) = sanitize_archive_rel_path(&raw_name) else {
             continue;
-        }
+        };
         let out_path = config_dir.join(&path);
         if zfile.is_dir() {
             fs::create_dir_all(&out_path)?;
@@ -539,13 +567,14 @@ pub fn import_backup_to_dir(config_dir: &Path, src_path: &Path) -> Result<Backup
             let mut out = File::create(&out_path)?;
             std::io::copy(&mut zfile, &mut out)?;
 
-            if raw_name == "config.toml" {
+            let rel_str = path.to_string_lossy();
+            if rel_str == "config.toml" {
                 report.config_copied = true;
-            } else if raw_name.starts_with("themes") {
+            } else if rel_str.starts_with("themes") {
                 report.themes_count += 1;
-            } else if raw_name.starts_with("syntax") {
+            } else if rel_str.starts_with("syntax") {
                 report.syntax_count += 1;
-            } else if raw_name.starts_with("plugins") {
+            } else if rel_str.starts_with("plugins") {
                 report.plugins_count += 1;
             }
             report.total_files += 1;
@@ -824,6 +853,19 @@ plugin_registries = [
 
         Config::set_custom_config_dir(None);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sanitize_archive_rel_path_blocks_zip_slip() {
+        assert_eq!(sanitize_archive_rel_path("config.toml"), Some(PathBuf::from("config.toml")));
+        assert_eq!(sanitize_archive_rel_path("themes/custom.toml"), Some(PathBuf::from("themes/custom.toml")));
+        assert_eq!(sanitize_archive_rel_path("themes\\custom.toml"), Some(PathBuf::from("themes/custom.toml")));
+        assert_eq!(sanitize_archive_rel_path("../escape.toml"), None);
+        assert_eq!(sanitize_archive_rel_path("themes/../../escape.toml"), None);
+        assert_eq!(sanitize_archive_rel_path("themes\\..\\..\\escape.toml"), None);
+        assert_eq!(sanitize_archive_rel_path("/etc/passwd"), None);
+        assert_eq!(sanitize_archive_rel_path("C:\\Windows\\evil.dll"), None);
+        assert_eq!(sanitize_archive_rel_path(""), None);
     }
 }
 

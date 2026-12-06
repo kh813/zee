@@ -41,6 +41,7 @@ pub struct FindPanel {
     use_regex: bool,
     in_selection: bool,
     selection_scope: Option<std::ops::Range<usize>>,
+    scope_editor_id: Option<u64>,
     regex_error: Option<String>,
     is_visible: bool,
     replace_status: Option<String>,
@@ -86,6 +87,23 @@ impl FindPanel {
         Some(sel.to_string())
     }
 
+    /// Resolves the active search/replace selection scope, ensuring a scope captured in one tab
+    /// is never applied to a different editor tab after switching tabs.
+    pub fn resolve_active_scope(
+        in_selection: bool,
+        scope: Option<&std::ops::Range<usize>>,
+        scope_editor_id: Option<u64>,
+        active_editor_id: Option<u64>,
+    ) -> Option<std::ops::Range<usize>> {
+        if !in_selection {
+            return None;
+        }
+        match (scope_editor_id, active_editor_id) {
+            (Some(captured), Some(active)) if captured == active => scope.cloned(),
+            _ => None,
+        }
+    }
+
     pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         let panel_handle = cx.entity().downgrade();
         cx.spawn(move |_, cx: &mut AsyncApp| {
@@ -124,6 +142,7 @@ impl FindPanel {
             use_regex: false,
             in_selection: false,
             selection_scope: None,
+            scope_editor_id: None,
             regex_error: None,
             is_visible: false,
             replace_status: None,
@@ -159,9 +178,11 @@ impl FindPanel {
         // Inspect active editor selection:
         // - Single-line selection -> prefill Find box.
         // - Multi-line selection (when opening Replace) -> auto-scope to "In Selection".
-        let (selected_prefill, multiline_scope) = {
+        let (selected_prefill, multiline_scope, active_editor_id) = {
             let ws = self.workspace.read(cx);
-            ws.active_editor()
+            let ed_id = ws.active_editor().map(|ed| ed.id);
+            let (prefill, scope) = ws
+                .active_editor()
                 .and_then(|ed| {
                     let range = ed.selection.clone()?;
                     if range.start >= range.end {
@@ -176,14 +197,17 @@ impl FindPanel {
                         None
                     }
                 })
-                .unwrap_or((None, None))
+                .unwrap_or((None, None));
+            (prefill, scope, ed_id)
         };
         if let Some(scope) = multiline_scope {
             self.in_selection = true;
             self.selection_scope = Some(scope);
+            self.scope_editor_id = active_editor_id;
         } else {
             self.in_selection = false;
             self.selection_scope = None;
+            self.scope_editor_id = None;
         }
         if let Some(prefill) = selected_prefill {
             self.find_input.set_text(prefill);
@@ -221,6 +245,7 @@ impl FindPanel {
         self.is_visible = false;
         self.in_selection = false;
         self.selection_scope = None;
+        self.scope_editor_id = None;
         self.regex_error = None;
         self.find_input.unmark_text();
         self.replace_input.unmark_text();
@@ -244,17 +269,26 @@ impl FindPanel {
         }
     }
 
-    fn active_scope(&self) -> Option<std::ops::Range<usize>> {
-        if self.in_selection {
-            self.selection_scope.clone()
-        } else {
-            None
+    fn active_scope(&mut self, cx: &App) -> Option<std::ops::Range<usize>> {
+        let active_id = self.workspace.read(cx).active_editor().map(|e| e.id);
+        let resolved = Self::resolve_active_scope(
+            self.in_selection,
+            self.selection_scope.as_ref(),
+            self.scope_editor_id,
+            active_id,
+        );
+        if self.in_selection && resolved.is_none() {
+            // Active tab changed away from the editor where the selection scope was captured.
+            self.in_selection = false;
+            self.selection_scope = None;
+            self.scope_editor_id = None;
         }
+        resolved
     }
 
     fn run_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let query = self.current_query();
-        let scope = self.active_scope();
+        let scope = self.active_scope(cx);
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
@@ -305,7 +339,7 @@ impl FindPanel {
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
-        let mut scope = self.active_scope();
+        let mut scope = self.active_scope(cx);
         let mut replaced = false;
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = is_visible;
@@ -331,7 +365,7 @@ impl FindPanel {
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
-        let mut scope = self.active_scope();
+        let mut scope = self.active_scope(cx);
         let mut count = 0;
         self.workspace.update(cx, |w, cx| {
             w.find_panel_visible = is_visible;
@@ -708,10 +742,17 @@ impl Render for FindPanel {
             format!("{} results", match_count)
         };
 
+        let active_editor_id = workspace.active_editor().map(|e| e.id);
         let match_case = self.match_case;
         let whole_word = self.whole_word;
         let use_regex = self.use_regex;
-        let in_selection = self.in_selection;
+        let in_selection = Self::resolve_active_scope(
+            self.in_selection,
+            self.selection_scope.as_ref(),
+            self.scope_editor_id,
+            active_editor_id,
+        )
+        .is_some();
 
         let is_find_focused = self.find_focus.is_focused(window);
         let is_replace_focused = self.replace_focus.is_focused(window);
@@ -890,19 +931,31 @@ impl Render for FindPanel {
                                     .hover(move |s| if !in_selection { s.bg(button_hover) } else { s })
                                     .child("Sel")
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                        if this.in_selection {
+                                        let active_id = this.workspace.read(cx).active_editor().map(|e| e.id);
+                                        let currently_active_scope = Self::resolve_active_scope(
+                                            this.in_selection,
+                                            this.selection_scope.as_ref(),
+                                            this.scope_editor_id,
+                                            active_id,
+                                        )
+                                        .is_some();
+                                        if currently_active_scope {
                                             this.in_selection = false;
                                             this.selection_scope = None;
+                                            this.scope_editor_id = None;
                                         } else {
                                             let captured = this
                                                 .workspace
                                                 .read(cx)
                                                 .active_editor()
-                                                .and_then(|ed| ed.selection.clone())
-                                                .filter(|r| r.start < r.end);
-                                            if let Some(scope) = captured {
+                                                .and_then(|ed| {
+                                                    let range = ed.selection.clone()?;
+                                                    (range.start < range.end).then_some((ed.id, range))
+                                                });
+                                            if let Some((ed_id, scope)) = captured {
                                                 this.in_selection = true;
                                                 this.selection_scope = Some(scope);
+                                                this.scope_editor_id = Some(ed_id);
                                             }
                                         }
                                         this.run_search(window, cx);
@@ -1155,6 +1208,31 @@ mod tests {
         assert!(
             prod_src.contains("this.cursor_blink_visible = !this.cursor_blink_visible;"),
             "FindPanel must run a blink timer for the input caret"
+        );
+    }
+
+    #[test]
+    fn test_find_panel_selection_scope_bound_to_editor_id() {
+        let scope = 10..40;
+        // Same editor tab -> scope is active
+        assert_eq!(
+            FindPanel::resolve_active_scope(true, Some(&scope), Some(101), Some(101)),
+            Some(10..40)
+        );
+        // Different editor tab -> scope must NOT leak across tabs
+        assert_eq!(
+            FindPanel::resolve_active_scope(true, Some(&scope), Some(101), Some(202)),
+            None
+        );
+        // Toggle off -> None
+        assert_eq!(
+            FindPanel::resolve_active_scope(false, Some(&scope), Some(101), Some(101)),
+            None
+        );
+        // Missing active editor -> None
+        assert_eq!(
+            FindPanel::resolve_active_scope(true, Some(&scope), Some(101), None),
+            None
         );
     }
 }

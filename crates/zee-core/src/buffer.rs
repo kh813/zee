@@ -7525,6 +7525,7 @@ mod tests {
             let p = temp.join(name);
             let mut u = Editor::new();
             u.encoding = enc;
+            u.line_ending = LineEnding::Lf;
             u.insert(0, "Hello 日本語 🚀\n");
             u.save_as(&p).unwrap();
 

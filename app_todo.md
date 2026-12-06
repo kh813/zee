@@ -62,6 +62,23 @@
 
 ---
 
+## Phase 26: `zee-server` リモート編集 & Web Interface 構想 (将来計画・未着手)
+
+Linux 等のリモートマシンやローカル Mac/Windows 上で単体常駐するデーモン `zee-server` により、**① Zee クライアントからのリモート編集（Lua プラグイン実装）** と **② iPad 等の Web ブラウザからの編集（組み込み Web UI）** を 1 つのサーバーアーキテクチャで両立させる将来計画。詳細設計は `docs/zee_server_design.md` を参照。
+
+- [ ] **Phase 1 (`zee-server` 別リポジトリ・単体バイナリ MVP)**:
+  - [ ] Rust 単体常駐デーモン（HTTP/JSON API `/api/v1/*`・トークン認証・`127.0.0.1` デフォルトバインド・ルートディレクトリ隔離・`If-Match` 楽観ロック保存）
+  - [ ] CodeMirror 6 ベースの iPad 対応 Web UI を単一バイナリに同梱（Node.js 不要・PWA 対応）
+- [ ] **Phase 2 (`zee` 本体の汎用 `fs_provider` 契約)**:
+  - [ ] `zee-core` にプロトコル非依存の `capabilities.fs_provider = true` 契約と `zee.http_request` ホスト関数を追加（`zee-server` 固有コードは本体に組み込まない）
+  - [ ] `FileTree` / `Editor` / 検索をローカル FS と `fs_provider` で共通抽象化
+- [ ] **Phase 3 (`zee-plugins` の `zee-remote` Lua プラグイン)**:
+  - [ ] LAN / SSH ポートフォワード / Tailscale 経由で `zee-server` に接続し、リモートファイルを編集する Lua プラグインを実装
+- [ ] **Phase 4 (発展)**:
+  - [ ] 起動時 QR コードログイン、SSE による外部変更の自動反映、リモート側 VCS 連携
+
+---
+
 ## Phase 25: 多言語アウトライン対応 (Tree-sitter採用) & LSP (Language Server Protocol) 検討計画
 
 サイドパネルのアウトライン（現在は Markdown の見出しのみ対応）を主要プログラミング言語およびマークアップ言語へと拡張し、シンタックスハイライト・シンボルジャンプの高度化を図るためのアーキテクチャ計画。

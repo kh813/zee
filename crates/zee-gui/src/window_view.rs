@@ -212,7 +212,7 @@ impl WindowView {
         });
 
         // Periodic background update check (waits 3 minutes after launch, then checks every 24h via cache)
-        let workspace_for_update = workspace.clone();
+        let workspace_for_update = workspace.downgrade();
         let bg_executor = cx.background_executor().clone();
         let include_prerelease = workspace.read(cx).config.include_prerelease;
         cx.spawn(move |_, cx: &mut AsyncApp| {
@@ -220,14 +220,22 @@ impl WindowView {
             async move {
                 smol::Timer::after(std::time::Duration::from_secs(180)).await;
                 loop {
+                    if workspace_for_update.upgrade().is_none() {
+                        break;
+                    }
                     let update = bg_executor.spawn(async move {
                         zee_core::selfupdate::check_background_update(zee_core::selfupdate::AppType::Gui, include_prerelease)
                     }).await;
                     if let Some(new_ver) = update {
-                        let _ = workspace_for_update.update(&mut cx.clone(), |w, cx| {
-                            w.available_update = Some(new_ver);
-                            cx.notify();
-                        });
+                        if workspace_for_update
+                            .update(&mut cx.clone(), |w, cx| {
+                                w.available_update = Some(new_ver);
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     smol::Timer::after(std::time::Duration::from_secs(4 * 3600)).await;
                 }
@@ -2127,6 +2135,9 @@ impl WindowView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog.is_some() {
+            return;
+        }
         let reopened = self.workspace.update(cx, |w, cx| {
             let ok = w.reopen_closed_tab();
             if ok {
@@ -3204,18 +3215,16 @@ impl WindowView {
 
     fn handle_open_recent(&mut self, action: &OpenRecent, _window: &mut Window, cx: &mut Context<Self>) {
         let path = std::path::PathBuf::from(&action.path);
-        if path.exists() {
-            let i18n = self.i18n.clone();
-            let opened = self.workspace.update(cx, |w, cx| {
-                let ok = w.open_file_or_alert(&path, &i18n);
-                cx.notify();
-                ok
-            });
-            if opened {
-                self.update_native_menus(cx);
-            }
+        let i18n = self.i18n.clone();
+        let opened = self.workspace.update(cx, |w, cx| {
+            let ok = w.open_file_or_alert(&path, &i18n);
             cx.notify();
+            ok
+        });
+        if opened {
+            self.update_native_menus(cx);
         }
+        cx.notify();
     }
 
     fn handle_clear_recent(&mut self, _: &ClearRecent, _window: &mut Window, cx: &mut Context<Self>) {

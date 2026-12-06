@@ -2,6 +2,17 @@
 
 ## 2026-12-07
 
+### Final Reliability, Lifecycle, Responsiveness & TUI Parity Sweep (v0.4.16)
+- **Entity Leak & UI Responsiveness Fixes (`zee-gui`)**:
+  - Replaced strong `Entity` captures with `WeakEntity` (`downgrade()` / `upgrade()`) in the detached infinite background loops in `EditorView::new`, `StatusBar::new`, and `WindowView::new` so closing a window stops its IME/update polling loops and frees `Workspace`, `EditorView`, and `StatusBar`.
+  - Eliminated all 7 UI-thread-blocking `std::thread::spawn(...).join()` calls inside `cx.spawn(...)` in `Dialog` (`start_update_check`, `start_apply_update`, `fetch_online_plugins`, `start_install_from_registry`, `load_gdrive_files`, `start_gdrive_oauth`, `open_selected_gdrive_item`), offloading them to `cx.background_executor()` so update checks, plugin installs (including their progress spinner), and Google Drive OAuth/listing never freeze the UI.
+- **Core, Tab, Outline & Recent-Files UX Fixes (`zee-core`, `zee-gui`)**:
+  - Fixed `Editor::toggle_comment` computing `orig_col` after `self.replace(...)` shrank the rope, which caused uncommenting the last line at EOL to jump the cursor to column 0 instead of the new EOL.
+  - Fixed `SidebarView` outline clicks to scroll the target heading into view (`ensure_active_editor_cursor_visible(true)`) and added `cx.stop_propagation()` on the expand/collapse chevron so toggling a heading no longer jumps the cursor.
+  - Hardened `Workspace::reopen_closed_tab` (clamp `scroll_row`, wrap unsaved buffer restoration in `with_undo_group` while preserving `read_only`, and refresh outline), added modal dialog guard to `WindowView::handle_reopen_closed_tab`, and surfaced a localized error alert when clicking a missing file in Recent Files (`handle_open_recent`).
+- **TUI Vi Read-Only & Undo Parity (`zee-tui`)**:
+  - Added `!buffer.read_only` guards to Vi `s`, `S`, `C`, `D`, `J`, `p`, `P`, and Ex `:r` / `:r !`, wrapped `J`, `p`, `P` in `with_undo_group` for 1-step atomic Undo, and refreshed layout + outline after `:r` / `:r !` insertion.
+
 ### Comprehensive Multi-Round Reliability, IME, Security & UX Bugfix Sweep (v0.4.15)
 - **Crash & Data-Integrity Fixes (`zee-core`, `zee-gui`)**:
   - Fixed `Editor::cleanup_on_save_for_path` mutating `self.rope` directly without recording undo deltas or resizing syntax caches, which caused an out-of-bounds panic when pressing `Undo` right after saving with `trim_trailing_whitespace` or `ensure_final_newline` enabled.

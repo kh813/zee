@@ -963,6 +963,7 @@ impl SidebarView {
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             this.workspace.update(cx, |w, cx| {
                                 w.jump_to_line(target_line);
+                                w.ensure_active_editor_cursor_visible(true);
                                 cx.notify();
                             });
                         }))
@@ -978,6 +979,7 @@ impl SidebarView {
                                             Self::toggle_outline_node(&mut w.outline_nodes, target_line);
                                             cx.notify();
                                         });
+                                        cx.stop_propagation();
                                     }
                                 }))
                                 .child(prefix)

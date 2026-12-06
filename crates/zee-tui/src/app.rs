@@ -2377,49 +2377,57 @@ impl App {
             }
             KeyCode::Char('s') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if buffer.cursor < buffer.rope.len_chars() {
-                        buffer.delete(buffer.cursor..buffer.cursor + 1);
+                    if !buffer.read_only {
+                        if buffer.cursor < buffer.rope.len_chars() {
+                            buffer.delete(buffer.cursor..buffer.cursor + 1);
+                        }
+                        buffer.vi_mode = zee_core::ViMode::Insert;
                     }
-                    buffer.vi_mode = zee_core::ViMode::Insert;
                 }
             }
             KeyCode::Char('S') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                    let line_start = buffer.rope.line_to_char(line);
-                    let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
-                    let range = line_start..line_end;
-                    if !range.is_empty() {
-                        let text = buffer.rope.slice(range.clone()).to_string();
-                        let _ = clipboard::set_clipboard(&text);
-                        buffer.delete(range);
-                        buffer.cursor = line_start;
+                    if !buffer.read_only {
+                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                        let line_start = buffer.rope.line_to_char(line);
+                        let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
+                        let range = line_start..line_end;
+                        if !range.is_empty() {
+                            let text = buffer.rope.slice(range.clone()).to_string();
+                            let _ = clipboard::set_clipboard(&text);
+                            buffer.delete(range);
+                            buffer.cursor = line_start;
+                        }
+                        buffer.vi_mode = zee_core::ViMode::Insert;
                     }
-                    buffer.vi_mode = zee_core::ViMode::Insert;
                 }
             }
             KeyCode::Char('C') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                    let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
-                    let range = buffer.cursor..line_end;
-                    if !range.is_empty() {
-                        let text = buffer.rope.slice(range.clone()).to_string();
-                        let _ = clipboard::set_clipboard(&text);
-                        buffer.delete(range);
+                    if !buffer.read_only {
+                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                        let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
+                        let range = buffer.cursor..line_end;
+                        if !range.is_empty() {
+                            let text = buffer.rope.slice(range.clone()).to_string();
+                            let _ = clipboard::set_clipboard(&text);
+                            buffer.delete(range);
+                        }
+                        buffer.vi_mode = zee_core::ViMode::Insert;
                     }
-                    buffer.vi_mode = zee_core::ViMode::Insert;
                 }
             }
             KeyCode::Char('D') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                    let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
-                    let range = buffer.cursor..line_end;
-                    if !range.is_empty() {
-                        let text = buffer.rope.slice(range.clone()).to_string();
-                        let _ = clipboard::set_clipboard(&text);
-                        buffer.delete(range);
+                    if !buffer.read_only {
+                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                        let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
+                        let range = buffer.cursor..line_end;
+                        if !range.is_empty() {
+                            let text = buffer.rope.slice(range.clone()).to_string();
+                            let _ = clipboard::set_clipboard(&text);
+                            buffer.delete(range);
+                        }
                     }
                 }
             }
@@ -2436,16 +2444,20 @@ impl App {
             }
             KeyCode::Char('J') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                    if line + 1 < buffer.line_count() {
-                        let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
-                        let next_line_start = buffer.rope.line_to_char(line + 1);
-                        let next_line_str = buffer.rope.line(line + 1).to_string();
-                        let next_indent = next_line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
-                        let next_text_start = next_line_start + next_indent;
-                        buffer.delete(line_end..next_text_start);
-                        buffer.insert(line_end, " ");
-                        buffer.cursor = line_end;
+                    if !buffer.read_only {
+                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                        if line + 1 < buffer.line_count() {
+                            let line_end = buffer.line_col_to_char(line, buffer.get_line_max_col(line));
+                            let next_line_start = buffer.rope.line_to_char(line + 1);
+                            let next_line_str = buffer.rope.line(line + 1).to_string();
+                            let next_indent = next_line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
+                            let next_text_start = next_line_start + next_indent;
+                            buffer.with_undo_group(|b| {
+                                b.delete(line_end..next_text_start);
+                                b.insert(line_end, " ");
+                            });
+                            buffer.cursor = line_end;
+                        }
                     }
                 }
             }
@@ -2467,43 +2479,51 @@ impl App {
             KeyCode::Char('p') => {
                 if let Some(text) = clipboard::get_clipboard() {
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                        if let Some(range) = buffer.selection.clone() {
-                            buffer.delete(range);
+                        if !buffer.read_only {
+                            buffer.with_undo_group(|b| {
+                                if let Some(range) = b.selection.clone() {
+                                    b.delete(range);
+                                }
+                                if text.ends_with('\n') {
+                                    let (line, _) = b.char_to_line_col(b.cursor);
+                                    let next_line_start = if line + 1 < b.line_count() {
+                                        b.rope.line_to_char(line + 1)
+                                    } else {
+                                        b.rope.len_chars()
+                                    };
+                                    b.insert(next_line_start, &text);
+                                    b.cursor = next_line_start;
+                                } else {
+                                    b.move_cursor_right(false);
+                                    b.insert(b.cursor, &text);
+                                }
+                                b.selection = None;
+                                b.selection_anchor = None;
+                            });
                         }
-                        if text.ends_with('\n') {
-                            let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                            let next_line_start = if line + 1 < buffer.line_count() {
-                                buffer.rope.line_to_char(line + 1)
-                            } else {
-                                buffer.rope.len_chars()
-                            };
-                            buffer.insert(next_line_start, &text);
-                            buffer.cursor = next_line_start;
-                        } else {
-                            buffer.move_cursor_right(false);
-                            buffer.insert(buffer.cursor, &text);
-                        }
-                        buffer.selection = None;
-                        buffer.selection_anchor = None;
                     }
                 }
             }
             KeyCode::Char('P') => {
                 if let Some(text) = clipboard::get_clipboard() {
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                        if let Some(range) = buffer.selection.clone() {
-                            buffer.delete(range);
+                        if !buffer.read_only {
+                            buffer.with_undo_group(|b| {
+                                if let Some(range) = b.selection.clone() {
+                                    b.delete(range);
+                                }
+                                if text.ends_with('\n') {
+                                    let (line, _) = b.char_to_line_col(b.cursor);
+                                    let line_start = b.rope.line_to_char(line);
+                                    b.insert(line_start, &text);
+                                    b.cursor = line_start;
+                                } else {
+                                    b.insert(b.cursor, &text);
+                                }
+                                b.selection = None;
+                                b.selection_anchor = None;
+                            });
                         }
-                        if text.ends_with('\n') {
-                            let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                            let line_start = buffer.rope.line_to_char(line);
-                            buffer.insert(line_start, &text);
-                            buffer.cursor = line_start;
-                        } else {
-                            buffer.insert(buffer.cursor, &text);
-                        }
-                        buffer.selection = None;
-                        buffer.selection_anchor = None;
                     }
                 }
             }
@@ -3378,60 +3398,80 @@ impl App {
                         }
                     }
                     zee_core::ExCommand::ReadFile(path_str) => {
-                        let path = std::path::Path::new(&path_str);
-                        match std::fs::read_to_string(path) {
-                            Ok(content) => {
-                                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                                    let insert_pos = if line + 1 < buffer.line_count() {
-                                        buffer.rope.line_to_char(line + 1)
-                                    } else {
-                                        buffer.rope.len_chars()
-                                    };
-                                    let formatted_content = if !content.ends_with('\n') {
-                                        format!("{}\n", content)
-                                    } else {
-                                        content.clone()
-                                    };
-                                    buffer.insert(insert_pos, &formatted_content);
-                                    let lines = content.lines().count();
-                                    let bytes = content.len();
-                                    self.vi_message = Some((format!("\"{}\" {}L, {}B", path_str, lines, bytes), false));
+                        if self.buffers.get(self.active_buffer).map(|b| b.read_only).unwrap_or(false) {
+                            self.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                        } else {
+                            let path = std::path::Path::new(&path_str);
+                            match std::fs::read_to_string(path) {
+                                Ok(content) => {
+                                    let mut did_insert = false;
+                                    if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                                        let insert_pos = if line + 1 < buffer.line_count() {
+                                            buffer.rope.line_to_char(line + 1)
+                                        } else {
+                                            buffer.rope.len_chars()
+                                        };
+                                        let formatted_content = if !content.ends_with('\n') {
+                                            format!("{}\n", content)
+                                        } else {
+                                            content.clone()
+                                        };
+                                        buffer.insert(insert_pos, &formatted_content);
+                                        let lines = content.lines().count();
+                                        let bytes = content.len();
+                                        self.vi_message = Some((format!("\"{}\" {}L, {}B", path_str, lines, bytes), false));
+                                        did_insert = true;
+                                    }
+                                    if did_insert {
+                                        self.recompute_layout();
+                                        self.update_active_outline();
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                self.vi_message = Some((format!("E484: Can't open file: {}", e), true));
+                                Err(e) => {
+                                    self.vi_message = Some((format!("E484: Can't open file: {}", e), true));
+                                }
                             }
                         }
                     }
                     zee_core::ExCommand::ReadCommand(shell_cmd) => {
-                        #[cfg(target_os = "windows")]
-                        let output = std::process::Command::new("cmd").args(["/C", &shell_cmd]).output();
-                        #[cfg(not(target_os = "windows"))]
-                        let output = std::process::Command::new("sh").args(["-c", &shell_cmd]).output();
+                        if self.buffers.get(self.active_buffer).map(|b| b.read_only).unwrap_or(false) {
+                            self.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                        } else {
+                            #[cfg(target_os = "windows")]
+                            let output = std::process::Command::new("cmd").args(["/C", &shell_cmd]).output();
+                            #[cfg(not(target_os = "windows"))]
+                            let output = std::process::Command::new("sh").args(["-c", &shell_cmd]).output();
 
-                        match output {
-                            Ok(out) => {
-                                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                                    let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                                    let insert_pos = if line + 1 < buffer.line_count() {
-                                        buffer.rope.line_to_char(line + 1)
-                                    } else {
-                                        buffer.rope.len_chars()
-                                    };
-                                    let formatted = if !stdout.ends_with('\n') && !stdout.is_empty() {
-                                        format!("{}\n", stdout)
-                                    } else {
-                                        stdout.clone()
-                                    };
-                                    let lines = formatted.lines().count();
-                                    buffer.insert(insert_pos, &formatted);
-                                    self.vi_message = Some((format!("!{} ({} lines)", shell_cmd, lines), false));
+                            match output {
+                                Ok(out) => {
+                                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                                    let mut did_insert = false;
+                                    if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                                        let (line, _) = buffer.char_to_line_col(buffer.cursor);
+                                        let insert_pos = if line + 1 < buffer.line_count() {
+                                            buffer.rope.line_to_char(line + 1)
+                                        } else {
+                                            buffer.rope.len_chars()
+                                        };
+                                        let formatted = if !stdout.ends_with('\n') && !stdout.is_empty() {
+                                            format!("{}\n", stdout)
+                                        } else {
+                                            stdout.clone()
+                                        };
+                                        let lines = formatted.lines().count();
+                                        buffer.insert(insert_pos, &formatted);
+                                        self.vi_message = Some((format!("!{} ({} lines)", shell_cmd, lines), false));
+                                        did_insert = true;
+                                    }
+                                    if did_insert {
+                                        self.recompute_layout();
+                                        self.update_active_outline();
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                self.vi_message = Some((format!("E485: Command error: {}", e), true));
+                                Err(e) => {
+                                    self.vi_message = Some((format!("E485: Command error: {}", e), true));
+                                }
                             }
                         }
                     }

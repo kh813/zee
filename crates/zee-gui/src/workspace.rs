@@ -1136,8 +1136,14 @@ impl Workspace {
             let editor = if let Some(ref path) = entry.path {
                 if let Ok(mut ed) = Editor::from_file(path) {
                     if let Some(ref unsaved) = entry.unsaved_content {
-                        ed.delete(0..ed.rope.len_chars());
-                        ed.insert(0, unsaved);
+                        let was_ro = ed.read_only;
+                        ed.read_only = false;
+                        ed.with_undo_group(|e| {
+                            let len = e.rope.len_chars();
+                            e.delete(0..len);
+                            e.insert(0, unsaved);
+                        });
+                        ed.read_only = was_ro;
                         ed.modified_since_save = true;
                     }
                     Some(ed)
@@ -1161,7 +1167,7 @@ impl Workspace {
 
             if let Some(mut ed) = editor {
                 ed.cursor = entry.cursor.min(ed.rope.len_chars());
-                ed.scroll_row = entry.scroll_row;
+                ed.scroll_row = entry.scroll_row.min(ed.line_count().saturating_sub(1));
                 ed.pinned = entry.pinned;
                 let insert_slot = if ed.pinned {
                     self.pinned_count()
@@ -1169,6 +1175,7 @@ impl Workspace {
                     self.editors.len()
                 };
                 self.insert_editor_at(ed, insert_slot);
+                self.update_outline();
                 return true;
             }
         }
@@ -6232,6 +6239,22 @@ mod tests {
         assert!(
             wv_src.contains("if this.dialog.as_ref().map(|d| d.entity_id()) != Some(dialog_entity.entity_id())"),
             "DialogEvent::Close must verify entity_id so a dismissed dialog cannot close a follow-up Alert"
+        );
+
+        // Weak-handle background loop guards: closed windows must never leak polling loops or Workspaces
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        let sb_bar_src = include_str!("widgets/status_bar.rs").replace("\r\n", "\n");
+        assert!(
+            ev_src.contains("let editor_view_weak = cx.entity().downgrade();")
+                && sb_bar_src.contains("let status_bar_weak = cx.entity().downgrade();")
+                && wv_src.contains("let workspace_for_update = workspace.downgrade();"),
+            "Long-lived detached background loops must hold WeakEntity handles so closed windows release memory and stop polling"
+        );
+
+        // Pass 3 guard: Dialog network tasks must use bg_executor.spawn(...).await (never UI-blocking thread::spawn().join())
+        assert!(
+            !dlg_src.contains("std::thread::spawn("),
+            "Dialog network/update/plugin/GDrive tasks must run on cx.background_executor() instead of blocking the UI thread via thread::spawn().join()"
         );
     }
 }

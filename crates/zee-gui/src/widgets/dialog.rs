@@ -281,12 +281,18 @@ impl Dialog {
     fn start_update_check(&mut self, cx: &mut Context<Self>) {
         self.update_status = Some(UpdateStatus::Checking);
         let include_prerelease = self.workspace.read(cx).config.include_prerelease;
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let res = std::thread::spawn(move || {
-                    zee_core::selfupdate::check_latest_with_options(zee_core::selfupdate::AppType::Gui, include_prerelease)
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Update check thread panicked")));
+                let res = bg_executor
+                    .spawn(async move {
+                        zee_core::selfupdate::check_latest_with_options(
+                            zee_core::selfupdate::AppType::Gui,
+                            include_prerelease,
+                        )
+                    })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     match res {
@@ -332,13 +338,16 @@ impl Dialog {
         let session = crate::app::capture_all_windows_session(current_ws_ref, cx);
         let _ = session.save();
 
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
                 let url = asset_url.clone();
-                let res = std::thread::spawn(move || {
-                    zee_core::selfupdate::apply_update(&url, zee_core::selfupdate::AppType::Gui)
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Apply update thread panicked")));
+                let res = bg_executor
+                    .spawn(async move {
+                        zee_core::selfupdate::apply_update(&url, zee_core::selfupdate::AppType::Gui)
+                    })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     match res {
@@ -383,12 +392,15 @@ impl Dialog {
         cx.notify();
 
         let sources = self.workspace.read(cx).config.plugin_registries.clone();
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let res = std::thread::spawn(move || {
-                    zee_core::plugin::PluginManager::fetch_registries(&sources)
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Registry fetch thread panicked")));
+                let res = bg_executor
+                    .spawn(async move {
+                        zee_core::plugin::PluginManager::fetch_registries(&sources)
+                    })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.registry_loading = false;
@@ -461,15 +473,22 @@ impl Dialog {
 
         let workspace = self.workspace.clone();
         let sources = self.workspace.read(cx).config.plugin_registries.clone();
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
                 let id_clone = plugin_id.clone();
                 let name_clone = plugin_name.clone();
                 let plugin_id_for_install = id_clone.clone();
-                let res = std::thread::spawn(move || {
-                    zee_core::plugin::PluginManager::install_from_registry(&plugin_id_for_install, None, Some(&sources))
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Plugin install thread panicked")));
+                let res = bg_executor
+                    .spawn(async move {
+                        zee_core::plugin::PluginManager::install_from_registry(
+                            &plugin_id_for_install,
+                            None,
+                            Some(&sources),
+                        )
+                    })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.registry_loading = false;
@@ -582,14 +601,17 @@ impl Dialog {
             Some(self.gdrive_search_query.text().trim().to_string())
         };
 
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
                 let p_id = parent_id.clone();
                 let sq = search_query.clone();
-                let res = std::thread::spawn(move || {
-                    zee_core::gdrive::GDriveManager::list_files(p_id.as_deref(), sq.as_deref())
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Google Drive list thread panicked")));
+                let res = bg_executor
+                    .spawn(async move {
+                        zee_core::gdrive::GDriveManager::list_files(p_id.as_deref(), sq.as_deref())
+                    })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.gdrive_loading = false;
@@ -890,12 +912,13 @@ impl Dialog {
         self.gdrive_error = None;
         cx.notify();
 
+        let bg_executor = cx.background_executor().clone();
         cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let res = std::thread::spawn(|| {
-                    zee_core::gdrive::GDriveManager::start_oauth_flow()
-                }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Google OAuth thread panicked")));
+                let res = bg_executor
+                    .spawn(async move { zee_core::gdrive::GDriveManager::start_oauth_flow() })
+                    .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.gdrive_loading = false;
@@ -944,13 +967,16 @@ impl Dialog {
             cx.notify();
 
             let workspace = self.workspace.clone();
+            let bg_executor = cx.background_executor().clone();
             cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let cx = cx.clone();
                 async move {
                     let it = item.clone();
-                    let res = std::thread::spawn(move || {
-                        zee_core::gdrive::GDriveManager::download_and_cache(&it)
-                    }).join().unwrap_or_else(|_| Err(anyhow::anyhow!("Google Drive download thread panicked")));
+                    let res = bg_executor
+                        .spawn(async move {
+                            zee_core::gdrive::GDriveManager::download_and_cache(&it)
+                        })
+                        .await;
 
                     let _ = this.update(&mut cx.clone(), |this, cx| {
                         this.gdrive_loading = false;

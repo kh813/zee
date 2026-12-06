@@ -15,7 +15,7 @@ impl StatusBar {
         }).detach();
 
         let initial_ime = zee_core::is_cjk_ime_active();
-        let status_bar_handle = cx.entity().clone();
+        let status_bar_weak = cx.entity().downgrade();
         let bg_executor = cx.background_executor().clone();
         cx.spawn(move |_, cx: &mut AsyncApp| {
             let cx = cx.clone();
@@ -23,13 +23,21 @@ impl StatusBar {
                 let mut prev = initial_ime;
                 loop {
                     smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                    if status_bar_weak.upgrade().is_none() {
+                        break;
+                    }
                     let current = bg_executor.spawn(async { zee_core::is_cjk_ime_active() }).await;
                     if current != prev {
                         prev = current;
-                        let _ = status_bar_handle.update(&mut cx.clone(), |this, cx| {
-                            this.last_ime_active = current;
-                            cx.notify();
-                        });
+                        if status_bar_weak
+                            .update(&mut cx.clone(), |this, cx| {
+                                this.last_ime_active = current;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }

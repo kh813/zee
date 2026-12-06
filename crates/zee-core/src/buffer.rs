@@ -2419,6 +2419,7 @@ impl Editor {
         if start_line >= self.rope.len_lines() {
             return false;
         }
+        let orig_col = orig_cursor.saturating_sub(self.rope.line_to_char(start_line));
 
         let lines: Vec<String> = (start_line..=end_line)
             .map(|l| self.rope.line(l).to_string())
@@ -2549,7 +2550,6 @@ impl Editor {
             self.cursor = new_end_char;
             self.selection = Some(start_char..new_end_char);
         } else {
-            let (_, orig_col) = self.char_to_line_col(orig_cursor);
             let new_line_str = self.rope.line(start_line).to_string();
             let new_single_line_len = new_line_str.chars().count();
             let max_col = new_line_str.trim_end_matches(['\r', '\n']).chars().count();
@@ -7592,6 +7592,16 @@ mod tests {
         assert_eq!(css.rope.to_string(), "/* /*/ */");
         assert!(css.toggle_comment(), "toggling again must restore original '/*/'");
         assert_eq!(css.rope.to_string(), "/*/");
+
+        // 7. toggle_comment uncommenting the final line with cursor at EOL must keep cursor at EOL (not col 0)
+        let rs_def = crate::syntax::SyntaxDefinition::find_by_name("Rust").expect("Rust syntax builtin");
+        let mut rs = Editor::new();
+        rs.update_syntax(Some(crate::syntax::SyntaxHighlighter::new(rs_def).unwrap()));
+        rs.insert(0, "// abc");
+        rs.cursor = 6; // EOL of "// abc"
+        assert!(rs.toggle_comment());
+        assert_eq!(rs.rope.to_string(), "abc");
+        assert_eq!(rs.cursor, 3, "Uncommenting at EOL must land at new EOL (col 3), not col 0");
     }
 }
 

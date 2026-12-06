@@ -249,6 +249,14 @@ impl WindowView {
                 this.config.word_wrap = w_config.word_wrap;
                 menu_changed = true;
             }
+            if this.config.show_whitespace != w_config.show_whitespace {
+                this.config.show_whitespace = w_config.show_whitespace;
+                menu_changed = true;
+            }
+            if this.config.auto_close_brackets != w_config.auto_close_brackets {
+                this.config.auto_close_brackets = w_config.auto_close_brackets;
+                menu_changed = true;
+            }
             if this.config.line_numbers != w_config.line_numbers {
                 this.config.line_numbers = w_config.line_numbers;
                 menu_changed = true;
@@ -2658,6 +2666,30 @@ impl WindowView {
         cx.notify();
     }
 
+    fn handle_toggle_show_whitespace(&mut self, _: &ToggleShowWhitespace, _window: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_whitespace = !self.config.show_whitespace;
+        let show_whitespace = self.config.show_whitespace;
+        let _ = Config::write_key("show_whitespace", &show_whitespace.to_string());
+        self.workspace.update(cx, |w, cx| {
+            w.config.show_whitespace = show_whitespace;
+            cx.notify();
+        });
+        self.update_native_menus(cx);
+        cx.notify();
+    }
+
+    fn handle_toggle_auto_close_brackets(&mut self, _: &ToggleAutoCloseBrackets, _window: &mut Window, cx: &mut Context<Self>) {
+        self.config.auto_close_brackets = !self.config.auto_close_brackets;
+        let auto_close_brackets = self.config.auto_close_brackets;
+        let _ = Config::write_key("auto_close_brackets", &auto_close_brackets.to_string());
+        self.workspace.update(cx, |w, cx| {
+            w.config.auto_close_brackets = auto_close_brackets;
+            cx.notify();
+        });
+        self.update_native_menus(cx);
+        cx.notify();
+    }
+
     fn handle_toggle_vi_mode(&mut self, _: &ToggleViMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_panel.read(cx).is_visible() {
             self.find_panel.update(cx, |p, cx| p.hide(cx));
@@ -3492,6 +3524,8 @@ impl Render for WindowView {
             .on_action(cx.listener(Self::handle_refresh_file_tree))
             .on_action(cx.listener(Self::handle_toggle_line_numbers))
             .on_action(cx.listener(Self::handle_toggle_word_wrap))
+            .on_action(cx.listener(Self::handle_toggle_show_whitespace))
+            .on_action(cx.listener(Self::handle_toggle_auto_close_brackets))
             .on_action(cx.listener(Self::handle_toggle_vi_mode))
             .on_action(cx.listener(Self::handle_toggle_trim_trailing_whitespace))
             .on_action(cx.listener(Self::handle_toggle_ensure_final_newline))
@@ -4760,6 +4794,8 @@ impl WindowView {
         let has_editor = ws.active_editor().is_some();
         let line_numbers_checked = self.config.line_numbers;
         let word_wrap_checked = self.config.word_wrap;
+        let show_whitespace_checked = self.config.show_whitespace;
+        let auto_close_checked = self.config.auto_close_brackets;
         let vi_mode_checked = self.config.vi_mode;
 
         div()
@@ -4776,14 +4812,16 @@ impl WindowView {
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.view.line_numbers").to_string(), None, line_numbers_checked, false, ToggleLineNumbers {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.word_wrap").to_string(), None, word_wrap_checked, false, ToggleWordWrap {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_menu_item(self.i18n.get("menu.view.show_whitespace").to_string(), None, show_whitespace_checked, false, ToggleShowWhitespace {}, fg, hover_bg, muted_fg, cx))
+            .child(self.render_menu_item(self.i18n.get("menu.view.auto_close_brackets").to_string(), None, auto_close_checked, false, ToggleAutoCloseBrackets {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_item(self.i18n.get("menu.view.vi_mode").to_string(), None, vi_mode_checked, false, ToggleViMode {}, fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
-            .child(self.render_submenu_trigger(SubmenuId::ReopenWithEncoding, 274.0, self.i18n.get("menu.view.reopen_with_encoding").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::ConvertToEncoding, 300.0, self.i18n.get("menu.view.convert_to_encoding").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::LineEnding, 326.0, self.i18n.get("menu.view.line_ending").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::Theme, 352.0, self.i18n.get("menu.view.theme").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::Syntax, 378.0, self.i18n.get("menu.view.syntax").to_string(), fg, hover_bg, muted_fg, cx))
-            .child(self.render_submenu_trigger(SubmenuId::Language, 404.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::ReopenWithEncoding, 326.0, self.i18n.get("menu.view.reopen_with_encoding").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::ConvertToEncoding, 352.0, self.i18n.get("menu.view.convert_to_encoding").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::LineEnding, 378.0, self.i18n.get("menu.view.line_ending").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Theme, 404.0, self.i18n.get("menu.view.theme").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Syntax, 430.0, self.i18n.get("menu.view.syntax").to_string(), fg, hover_bg, muted_fg, cx))
+            .child(self.render_submenu_trigger(SubmenuId::Language, 456.0, self.i18n.get("menu.view.language").to_string(), fg, hover_bg, muted_fg, cx))
             .child(self.render_menu_sep(border))
             .child(self.render_menu_item(self.i18n.get("menu.app.preferences").to_string(), Some("Ctrl+,"), false, false, OpenSettings {}, fg, hover_bg, muted_fg, cx))
     }

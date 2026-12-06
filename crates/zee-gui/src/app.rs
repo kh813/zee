@@ -221,6 +221,8 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
             "zoom_in" => Some(KeyBinding::new(key.as_str(), ZoomIn {}, None)),
             "zoom_out" => Some(KeyBinding::new(key.as_str(), ZoomOut {}, None)),
             "reset_zoom" => Some(KeyBinding::new(key.as_str(), ResetZoom {}, None)),
+            "toggle_show_whitespace" => Some(KeyBinding::new(key.as_str(), ToggleShowWhitespace {}, None)),
+            "toggle_auto_close_brackets" => Some(KeyBinding::new(key.as_str(), ToggleAutoCloseBrackets {}, None)),
             _ => None,
         };
         if let Some(b) = binding {
@@ -1342,6 +1344,16 @@ pub fn build_native_menus(
     } else {
         i18n.get("menu.view.word_wrap").to_string()
     };
+    let show_whitespace_label = if config.show_whitespace {
+        format!("✓ {}", i18n.get("menu.view.show_whitespace"))
+    } else {
+        i18n.get("menu.view.show_whitespace").to_string()
+    };
+    let auto_close_label = if config.auto_close_brackets {
+        format!("✓ {}", i18n.get("menu.view.auto_close_brackets"))
+    } else {
+        i18n.get("menu.view.auto_close_brackets").to_string()
+    };
     let vi_mode_label = if config.vi_mode {
         format!("✓ {}", i18n.get("menu.view.vi_mode"))
     } else {
@@ -1525,6 +1537,8 @@ pub fn build_native_menus(
                 MenuItem::separator(),
                 MenuItem::action(line_numbers_label, ToggleLineNumbers {}),
                 MenuItem::action(word_wrap_label, ToggleWordWrap {}),
+                MenuItem::action(show_whitespace_label, ToggleShowWhitespace {}),
+                MenuItem::action(auto_close_label, ToggleAutoCloseBrackets {}),
                 MenuItem::action(vi_mode_label, ToggleViMode {}),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu {
@@ -1609,7 +1623,8 @@ actions!(zee, [
     NextTab, PrevTab, ReopenClosedTab,
     // View
     ToggleSidebar, ToggleOutline, ToggleFiles, OpenVcsHistory, RefreshFileTree,
-    GoToLine, ZoomIn, ZoomOut, ResetZoom, ToggleLineNumbers, ToggleWordWrap, ToggleViMode,
+    GoToLine, ZoomIn, ZoomOut, ResetZoom, ToggleLineNumbers, ToggleWordWrap,
+    ToggleShowWhitespace, ToggleAutoCloseBrackets, ToggleViMode,
     SetEncodingUtf8, SetEncodingUtf8Bom, SetEncodingUtf16Le, SetEncodingUtf16Be,
     SetEncodingShiftJis, SetEncodingEucJp, SetEncodingIso2022Jp, SetEncodingLatin1,
     SetLineEndingLf, SetLineEndingCrlf, SetLineEndingCr,

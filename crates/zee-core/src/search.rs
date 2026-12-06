@@ -21,6 +21,44 @@ pub struct Match {
 }
 
 impl SearchQuery {
+    /// Returns `true` when this query is guaranteed to match only within a single line
+    /// (never spanning `\n` or `\r`), enabling zero-copy line-by-line scanning over `Rope`
+    /// without allocating a full-document `String`.
+    pub fn can_scan_line_by_line(&self, has_custom_scope: bool) -> bool {
+        if self.pattern.contains('\n') || self.pattern.contains('\r') {
+            return false;
+        }
+        if !self.flags.use_regex {
+            return true;
+        }
+        // Conservative check for regex constructs that can span newlines or depend on
+        // mid-line slice boundaries when a custom selection scope is active.
+        let p = &self.pattern;
+        let may_span_newlines = p.contains(r"\n")
+            || p.contains(r"\r")
+            || p.contains(r"\s")
+            || p.contains(r"\S")
+            || p.contains(r"\p")
+            || p.contains(r"\P")
+            || p.contains("[^")
+            || p.contains("(?s")
+            || p.contains("(?-")
+            || p.contains(r"\x0a")
+            || p.contains(r"\x0A")
+            || p.contains(r"\x0d")
+            || p.contains(r"\x0D")
+            || p.contains(r"\u")
+            || p.contains(r"\v")
+            || p.contains(r"\f");
+        if may_span_newlines {
+            return false;
+        }
+        if has_custom_scope && (p.contains('^') || p.contains('$')) {
+            return false;
+        }
+        true
+    }
+
     /// Compiles this query into a [`regex::Regex`], returning a concise human-readable error
     /// message when `flags.use_regex` is enabled and the pattern has a syntax error.
     pub fn compile_regex(&self) -> Result<regex::Regex, String> {
@@ -55,6 +93,12 @@ impl SearchQuery {
 impl Editor {
     /// Searches the entire buffer (or an optional character `scope` range) for `query`,
     /// returning `Err(reason)` if `query.flags.use_regex` is enabled with an invalid regex.
+    ///
+    /// # Performance
+    /// For single-line queries (`SearchQuery::can_scan_line_by_line`), scans `self.rope`
+    /// line-by-line via borrowed `RopeSlice::as_str()` chunks when contiguous, avoiding
+    /// allocating a full-buffer `String` on every keystroke. Multi-line regex patterns fall
+    /// back to contiguous slice scanning.
     pub fn search_in_range_checked(
         &self,
         query: &SearchQuery,
@@ -66,6 +110,7 @@ impl Editor {
 
         let re = query.compile_regex()?;
         let total_chars = self.rope.len_chars();
+        let has_custom_scope = scope.is_some();
         let (slice_start_char, slice_end_char) = match scope {
             Some(r) => {
                 let s = r.start.min(total_chars);
@@ -78,9 +123,52 @@ impl Editor {
             None => (0, total_chars),
         };
 
+        let mut matches = Vec::new();
+
+        if query.can_scan_line_by_line(has_custom_scope) {
+            let start_line = self.rope.char_to_line(slice_start_char);
+            let end_line = self.rope.char_to_line(slice_end_char.saturating_sub(1));
+
+            for line_idx in start_line..=end_line {
+                let line_start = self.rope.line_to_char(line_idx);
+                let line_slice = self.rope.line(line_idx);
+                let mut content_len = line_slice.len_chars();
+                // Strip trailing line break (\r\n, \n, or \r) so regex `^`/`$`/`.*` match
+                // each logical line once and never emit spurious matches after `\n`.
+                if content_len > 0 && line_slice.char(content_len - 1) == '\n' {
+                    content_len -= 1;
+                    if content_len > 0 && line_slice.char(content_len - 1) == '\r' {
+                        content_len -= 1;
+                    }
+                } else if content_len > 0 && line_slice.char(content_len - 1) == '\r' {
+                    content_len -= 1;
+                }
+
+                let local_start = slice_start_char.saturating_sub(line_start).min(content_len);
+                let local_end = slice_end_char.saturating_sub(line_start).min(content_len);
+                if local_start > local_end || (local_start == local_end && slice_start_char >= line_start + content_len) {
+                    continue;
+                }
+
+                let sub = line_slice.slice(local_start..local_end);
+                let cow: std::borrow::Cow<'_, str> = match sub.as_str() {
+                    Some(s) => std::borrow::Cow::Borrowed(s),
+                    None => std::borrow::Cow::Owned(sub.to_string()),
+                };
+
+                for m in re.find_iter(&cow) {
+                    let start_char = line_start + local_start + sub.byte_to_char(m.start());
+                    let end_char = line_start + local_start + sub.byte_to_char(m.end());
+                    matches.push(Match {
+                        char_range: start_char..end_char,
+                    });
+                }
+            }
+            return Ok(matches);
+        }
+
         let slice = self.rope.slice(slice_start_char..slice_end_char);
         let text = slice.to_string();
-        let mut matches = Vec::new();
 
         for m in re.find_iter(&text) {
             let start_char = slice_start_char + slice.byte_to_char(m.start());
@@ -273,5 +361,34 @@ mod tests {
         for m in &scoped {
             assert!(m.char_range.start >= line1_start && m.char_range.end <= line2_start);
         }
+
+        // Line-by-line fast path vs multiline fallback checks
+        let mut ml = Editor::new();
+        ml.insert(0, "alpha\r\n日本語 foo\n\nbeta foo\n");
+        let q_single = SearchQuery {
+            pattern: "foo$".to_string(),
+            flags: SearchFlags { match_case: true, whole_word: false, use_regex: true },
+        };
+        assert!(q_single.can_scan_line_by_line(false));
+        let single_res = ml.search_checked(&q_single).unwrap();
+        assert_eq!(single_res.len(), 2, "`foo$` must match once per line without duplicate after newline");
+
+        // Empty-line anchor `^$` matches only the actual blank line (line 2), never after trailing `\n`
+        let q_empty_line = SearchQuery {
+            pattern: "^$".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: false, use_regex: true },
+        };
+        let empty_res = ml.search_checked(&q_empty_line).unwrap();
+        assert_eq!(empty_res.len(), 1);
+        assert_eq!(ml.rope.char_to_line(empty_res[0].char_range.start), 2);
+
+        // Multiline regex pattern falls back to slice scanning and matches across line breaks
+        let q_multiline = SearchQuery {
+            pattern: r"foo\n\nbeta".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: false, use_regex: true },
+        };
+        assert!(!q_multiline.can_scan_line_by_line(false));
+        let ml_res = ml.search_checked(&q_multiline).unwrap();
+        assert_eq!(ml_res.len(), 1);
     }
 }

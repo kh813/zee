@@ -23,6 +23,10 @@ pub struct Config {
     pub expand_tab: bool,
     pub trim_trailing_whitespace: bool,
     pub ensure_final_newline: bool,
+    #[serde(default)]
+    pub show_whitespace: bool,
+    #[serde(default = "default_true")]
+    pub auto_close_brackets: bool,
     // Startup behavior (GUI)
     #[serde(default = "default_startup_window")]
     pub startup_window: String,
@@ -96,6 +100,8 @@ impl Default for Config {
             expand_tab: false,
             trim_trailing_whitespace: false,
             ensure_final_newline: false,
+            show_whitespace: false,
+            auto_close_brackets: true,
             startup_window: default_startup_window(),
             startup_folder: default_startup_folder(),
             font_family: None,
@@ -157,6 +163,8 @@ impl Config {
                     "expand_tab" => if let Some(b) = v.as_bool() { config.expand_tab = b; },
                     "trim_trailing_whitespace" => if let Some(b) = v.as_bool() { config.trim_trailing_whitespace = b; },
                     "ensure_final_newline" => if let Some(b) = v.as_bool() { config.ensure_final_newline = b; },
+                    "show_whitespace" => if let Some(b) = v.as_bool() { config.show_whitespace = b; },
+                    "auto_close_brackets" => if let Some(b) = v.as_bool() { config.auto_close_brackets = b; },
                     "startup_window" => if let Some(s) = v.as_str() {
                         config.startup_window = normalize_startup_window(s);
                     },

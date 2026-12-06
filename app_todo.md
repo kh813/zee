@@ -53,7 +53,7 @@
 - [x] Auto-update pre-signing on macOS, empty-session overwrite guard, immediate Unsaved Changes re-prompt on Save As cancel, and persistent "Restart Now" banner
 - [x] Release binary size optimization (~42–46% reduction via `lto = "fat"`, `arboard` cleanup, `toml` unification, and OS `native-certs`)
 
-### Recent Polish Completed (v0.4.11 – v0.4.15 prep)
+### Recent Polish Completed (v0.4.11 – v0.4.16 prep)
 - [x] Decoupled Git into a generic `capabilities.vcs_provider = true` Lua plugin contract and removed core `git.rs` (`v0.4.11`)
 - [x] Migrated Open/OpenFolder to GPUI native prompts + async folder/VCS loading and multi-repo parent folder support (`v0.4.12`)
 - [x] Fixed last-tab close keeping the window open, multi-window session persistence/restoration across restarts & quits, and GitHub Actions ThinLTO build speedup (`v0.4.13`)
@@ -63,6 +63,7 @@
 - [x] Word-level typing Undo grouping & atomic compound Undo transactions (`with_undo_group`) across multi-step edits & `replace_all` (`v0.4.15` prep)
 - [x] Multi-line `Tab` / `Shift+Tab` indent & unindent and standard line shortcuts (`Alt+Up`/`Down`, `Cmd/Ctrl+Shift+D`, `Cmd/Ctrl+Shift+K`) across GUI & TUI (`v0.4.15` prep)
 - [x] Inline regex syntax error feedback & **In Selection (`Sel`)** scoped search/replace in `FindPanel` (`v0.4.15` prep)
+- [x] Matching bracket pair highlight, configurable auto-close brackets/quotes (`auto_close_brackets`), invisible whitespace overlay indicators (`show_whitespace`, including full-width Japanese spaces), zero-I/O `SidebarView::render`, line-by-line zero-copy search optimization, and `Info.plist` version sync in `install-local-app.sh` (`v0.4.16` prep)
 
 ### Editing & Selection Enhancements
 - [ ] **Rectangular / Column Selection (矩形選択 - 今後予定)**:

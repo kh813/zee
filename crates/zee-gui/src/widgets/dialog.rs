@@ -2458,6 +2458,8 @@ impl Dialog {
                 let expand_tab = workspace.config.expand_tab;
                 let line_numbers = workspace.config.line_numbers;
                 let word_wrap = workspace.config.word_wrap;
+                let show_whitespace = workspace.config.show_whitespace;
+                let auto_close_brackets = workspace.config.auto_close_brackets;
                 let trim_trailing_whitespace = workspace.config.trim_trailing_whitespace;
                 let ensure_final_newline = workspace.config.ensure_final_newline;
                 let sidebar_visible = workspace.sidebar_visible;
@@ -3336,6 +3338,54 @@ impl Dialog {
                                                 cx.notify();
                                             }))
                                             .child(if word_wrap { "✓ Wrap" } else { "Wrap" })
+                                     )
+                                     // Show Whitespace toggle
+                                     .child(
+                                         div()
+                                             .h(px(24.0))
+                                             .px_2()
+                                             .flex()
+                                             .items_center()
+                                             .rounded_md()
+                                             .border_1()
+                                             .border_color(if show_whitespace { accent } else { chip_border })
+                                             .bg(if show_whitespace { chip_active_bg } else { chip_bg })
+                                             .text_size(px(11.0))
+                                             .cursor_pointer()
+                                             .hover(|s| s.opacity(0.85))
+                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                 this.workspace.update(cx, |w, cx| {
+                                                     w.config.show_whitespace = !w.config.show_whitespace;
+                                                     let _ = zee_core::config::Config::write_key("show_whitespace", if w.config.show_whitespace { "true" } else { "false" });
+                                                     cx.notify();
+                                                 });
+                                                 cx.notify();
+                                             }))
+                                             .child(if show_whitespace { "✓ WS" } else { "WS" })
+                                     )
+                                     // Auto-Close Brackets toggle
+                                     .child(
+                                         div()
+                                             .h(px(24.0))
+                                             .px_2()
+                                             .flex()
+                                             .items_center()
+                                             .rounded_md()
+                                             .border_1()
+                                             .border_color(if auto_close_brackets { accent } else { chip_border })
+                                             .bg(if auto_close_brackets { chip_active_bg } else { chip_bg })
+                                             .text_size(px(11.0))
+                                             .cursor_pointer()
+                                             .hover(|s| s.opacity(0.85))
+                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                                 this.workspace.update(cx, |w, cx| {
+                                                     w.config.auto_close_brackets = !w.config.auto_close_brackets;
+                                                     let _ = zee_core::config::Config::write_key("auto_close_brackets", if w.config.auto_close_brackets { "true" } else { "false" });
+                                                     cx.notify();
+                                                 });
+                                                 cx.notify();
+                                             }))
+                                             .child(if auto_close_brackets { "✓ ()" } else { "()" })
                                      )
                              )
                      )

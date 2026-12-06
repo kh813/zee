@@ -855,6 +855,8 @@ zee-gui/src/
   - Word-level interactive typing/backspace Undo grouping (breaking on word boundaries, newlines, cursor jumps, saves, or 600ms pauses) and atomic compound Undo transactions for multi-step operations.
   - Multi-line `Tab` indent and `Shift+Tab` (`BackTab`) unindent preserving selection offsets.
   - Standard line manipulation shortcuts: Move Line Up/Down (`Alt+Up`/`Alt+Down`), Duplicate Line/Selection (`Cmd/Ctrl+Shift+D`), and Delete Line(s) (`Cmd/Ctrl+Shift+K`).
+  - Auto-closing brackets & quotes (`auto_close_brackets = true` by default; toggleable in View menu and Preferences) with selection wrapping, closing skip-over, contraction guards, and empty-pair Backspace deletion.
+  - Matching bracket pair highlighting (`()`, `[]`, `{}`) and optional invisible whitespace overlay indicators (`show_whitespace = false` by default; distinguishes ASCII space, full-width Japanese space `　`, tab `→`, and EOL `↵`/`␍↵` without affecting cursor alignment).
 - **Modal Dialogs (About, Go to Line, Fuzzy Finder, Project Search, Unsaved Changes, External Change, File Operations, Plugin Manager, Google Drive)**:
   - Centered modern modal cards with rounded corners (`rounded-xl`), backdrop blur/dim, and elevated drop shadows.
   - All text-accepting modal dialogs support full UTF-16 IME (Japanese / CJK) composition, cursor navigation, selection, and clipboard editing (`Cmd/Ctrl+A/C/X/V`).

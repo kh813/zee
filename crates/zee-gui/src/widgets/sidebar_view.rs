@@ -310,10 +310,16 @@ impl Render for SidebarView {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| self.i18n.get("status.no_name").to_string());
 
-                let bytes = editor.path.as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len() as usize)
-                    .unwrap_or_else(|| editor.rope.len_bytes());
+                // Avoid synchronous `std::fs::metadata` on every UI render frame: use the cached
+                // on-disk byte size when clean, and the live in-memory byte length when modified.
+                let bytes = if !editor.is_modified() {
+                    editor
+                        .disk_snapshot
+                        .map(|s| s.len as usize)
+                        .unwrap_or_else(|| editor.rope.len_bytes())
+                } else {
+                    editor.rope.len_bytes()
+                };
 
                 ActiveFileProps {
                     file_name,

@@ -110,6 +110,23 @@ trim_trailing_whitespace = false
 ensure_final_newline = false
 
 
+# Render subtle indicators for invisible whitespace characters (spaces, tabs, full-width spaces, EOL).
+# Can also be toggled at runtime via View > Show Whitespace or Preferences.
+#
+# Type    : boolean  (true / false)
+# Default : false
+show_whitespace = false
+
+
+# Automatically insert matching closing brackets and quotes ((), [], {}, "", '', ``),
+# skip over existing closing delimiters, wrap selections, and delete empty pairs on Backspace.
+# Can also be toggled at runtime via Preferences.
+#
+# Type    : boolean  (true / false)
+# Default : true
+auto_close_brackets = true
+
+
 # Show sidebar (File tree and Markdown Outline).
 # Can also be toggzee at runtime via View > Sidebar (Cmd+B / Ctrl+B).
 #

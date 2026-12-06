@@ -1011,6 +1011,7 @@ impl EditorView {
             let ascii_w = self.ascii_width_px;
             let cjk_w = self.cjk_width_px;
             let vi_mode_enabled = w.config.vi_mode;
+            let auto_close = w.config.auto_close_brackets;
             let editor = match w.active_editor_mut() {
                 Some(e) => e,
                 None => return,
@@ -1078,7 +1079,7 @@ impl EditorView {
                         editor.delete_visual_block();
                         editor.vi_mode = if vi_mode_enabled { zee_core::ViMode::Normal } else { zee_core::ViMode::Insert };
                     } else {
-                        editor.backspace_typed();
+                        editor.backspace_with_auto_close(auto_close);
                     }
                 }
                 "delete" => {
@@ -3671,6 +3672,7 @@ impl EntityInputHandler for EditorView {
         self.workspace.update(cx, |w, cx| {
             let word_wrap = w.config.word_wrap;
             let vi_mode_enabled = w.config.vi_mode;
+            let auto_close = w.config.auto_close_brackets;
             let editor = match w.active_editor_mut() {
                 Some(e) => e,
                 None => return,
@@ -3686,13 +3688,8 @@ impl EntityInputHandler for EditorView {
                     ed.delete(range);
                     ed.insert(ed.cursor, text);
                 });
-            } else if let Some(range) = editor.selection.clone() {
-                editor.with_undo_group(|ed| {
-                    ed.delete(range);
-                    ed.insert(ed.cursor, text);
-                });
             } else {
-                editor.insert_typed(editor.cursor, text);
+                editor.insert_with_auto_close(text, auto_close);
             }
             editor.ensure_cursor_visible(30, 80, word_wrap);
             self.preedit_text = None;
@@ -4329,6 +4326,9 @@ impl EditorView {
         let scroll_row = editor.scroll_row;
         let word_wrap = workspace.config.word_wrap;
         let tab_size = workspace.config.tab_size;
+        let matching_brackets: Option<((usize, usize), (usize, usize))> = editor
+            .matching_bracket_pair()
+            .map(|(a, b)| (editor.char_to_line_col(a), editor.char_to_line_col(b)));
 
         let mut rows = Vec::new();
         let max_visual_rows = 100;
@@ -4347,14 +4347,14 @@ impl EditorView {
                 );
                 let wraps_len = wraps.len();
                 for (v_idx, range) in wraps.into_iter().enumerate() {
-                    rows.push(self.render_visual_line(line_idx, v_idx, wraps_len, range, workspace, editor, window).into_any_element());
+                    rows.push(self.render_visual_line(line_idx, v_idx, wraps_len, range, matching_brackets, workspace, editor, window).into_any_element());
                     if rows.len() >= max_visual_rows {
                         break;
                     }
                 }
             } else {
                 let len = editor.line(line_idx).len_chars();
-                rows.push(self.render_visual_line(line_idx, 0, 1, 0..len, workspace, editor, window).into_any_element());
+                rows.push(self.render_visual_line(line_idx, 0, 1, 0..len, matching_brackets, workspace, editor, window).into_any_element());
             }
         }
 
@@ -4373,6 +4373,7 @@ impl EditorView {
         v_idx: usize,
         wraps_len: usize,
         range: std::ops::Range<usize>,
+        matching_brackets: Option<((usize, usize), (usize, usize))>,
         workspace: &Workspace,
         editor: &zee_core::buffer::Editor,
         window: &Window,
@@ -4383,7 +4384,17 @@ impl EditorView {
         let char_width = self.ascii_width_px;
 
         let line = editor.rope.line(line_idx);
-        let line_str = Self::strip_line_endings(line.to_string());
+        let raw_line_str = line.to_string();
+        let eol_marker: Option<&'static str> = if raw_line_str.ends_with("\r\n") {
+            Some("␍↵")
+        } else if raw_line_str.ends_with('\n') {
+            Some("↵")
+        } else if raw_line_str.ends_with('\r') {
+            Some("␍")
+        } else {
+            None
+        };
+        let line_str = Self::strip_line_endings(raw_line_str);
 
         let (cursor_line, _) = editor.char_to_line_col(editor.cursor);
         let is_cursor_line = line_idx == cursor_line;
@@ -4436,6 +4447,29 @@ impl EditorView {
                     .relative()
                     .overflow_hidden()
                     .child({
+                        let bracket_overlays = self.render_matching_bracket_highlights(
+                            line_idx,
+                            &range,
+                            &line_str,
+                            matching_brackets,
+                            workspace,
+                            editor,
+                            window,
+                        );
+                        let whitespace_overlays = if workspace.config.show_whitespace {
+                            self.render_whitespace_overlays(
+                                line_idx,
+                                v_idx == wraps_len - 1,
+                                &range,
+                                &line_str,
+                                eol_marker,
+                                workspace,
+                                editor,
+                                window,
+                            )
+                        } else {
+                            Vec::new()
+                        };
                         let cursor_overlay = self.render_cursor_overlay(
                             line_idx,
                             v_idx,
@@ -4461,6 +4495,7 @@ impl EditorView {
                                     .left(text_left_padding)
                                     .h_full()
                             })
+                            .children(bracket_overlays)
                             .child(
                                 div()
                                     .h_full()
@@ -4473,7 +4508,8 @@ impl EditorView {
                                         workspace,
                                         editor,
                                     ))
-                            );
+                            )
+                            .children(whitespace_overlays);
 
                         if let Some(cursor) = cursor_overlay {
                             line_container = line_container.child(cursor);
@@ -4508,6 +4544,206 @@ impl EditorView {
                 .child(StyledText::new(v_text.to_string()).with_runs(runs))
                 .into_any_element(),
         ]
+    }
+
+    /// Renders subtle rounded highlight boxes behind matching bracket pairs (`()`, `[]`, `{}`)
+    /// measured via [`Self::measure_cursor_in_visual_line`] so alignment stays pixel-exact across
+    /// ASCII, CJK, and wrapped visual lines.
+    #[allow(clippy::too_many_arguments)]
+    fn render_matching_bracket_highlights(
+        &self,
+        line_idx: usize,
+        range: &std::ops::Range<usize>,
+        line_str: &str,
+        matching_brackets: Option<((usize, usize), (usize, usize))>,
+        workspace: &Workspace,
+        editor: &zee_core::buffer::Editor,
+        window: &Window,
+    ) -> Vec<AnyElement> {
+        let Some((pos_a, pos_b)) = matching_brackets else {
+            return Vec::new();
+        };
+        let theme = &workspace.theme;
+        let line_height = px(workspace.config.line_height);
+        let accent = led_color_to_gpui(theme.syntax.keyword.unwrap_or(theme.editor.cursor));
+        let bg = with_alpha(accent, 0.20);
+        let border = with_alpha(accent, 0.72);
+
+        let mut elements = Vec::new();
+        for (b_line, b_col) in [pos_a, pos_b] {
+            if b_line == line_idx && b_col >= range.start && b_col < range.end {
+                let (bx, bw) = self.measure_cursor_in_visual_line(
+                    line_idx,
+                    b_col,
+                    range,
+                    line_str,
+                    workspace,
+                    editor,
+                    window,
+                );
+                let w = bw.unwrap_or(self.ascii_width_px).max(4.0);
+                elements.push(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .left(px(bx))
+                        .w(px(w))
+                        .h(line_height - px(2.0))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .rounded_xs()
+                        .into_any_element(),
+                );
+            }
+        }
+        elements
+    }
+
+    /// Renders geometric overlay indicators for invisible whitespace characters when
+    /// `config.show_whitespace` is enabled:
+    /// - ASCII space (` `): subtle centered dot
+    /// - Full-width Japanese space (`　`, U+3000): subtle hollow square
+    /// - Tab (`\t`): subtle right-pointing indicator bar
+    /// - End-of-line (`\n` / `\r\n` / `\r`): subtle `↵` / `␍↵` glyph after the line end
+    ///
+    /// Drawn strictly as an overlay so `StyledText` glyph shaping and cursor alignment never drift.
+    #[allow(clippy::too_many_arguments)]
+    fn render_whitespace_overlays(
+        &self,
+        line_idx: usize,
+        is_last_vrow: bool,
+        range: &std::ops::Range<usize>,
+        line_str: &str,
+        eol_marker: Option<&'static str>,
+        workspace: &Workspace,
+        editor: &zee_core::buffer::Editor,
+        window: &Window,
+    ) -> Vec<AnyElement> {
+        let theme = &workspace.theme;
+        let line_height_val = workspace.config.line_height;
+        let line_height = px(line_height_val);
+        let fg = led_color_to_gpui(theme.editor.foreground);
+        let marker_color = with_alpha(fg, 0.36);
+        let fullwidth_color = with_alpha(fg, 0.44);
+
+        let mut elements = Vec::new();
+        let (_, _, v_text) = Self::slice_visual_line(line_str, range);
+        let mut char_col = range.start;
+
+        for ch in v_text.chars() {
+            match ch {
+                ' ' => {
+                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
+                        line_idx,
+                        char_col,
+                        range,
+                        line_str,
+                        workspace,
+                        editor,
+                        window,
+                    );
+                    let cell_w = cw_opt.unwrap_or(self.ascii_width_px).max(4.0);
+                    let dot = 2.5_f32;
+                    elements.push(
+                        div()
+                            .absolute()
+                            .top(px((line_height_val - dot) * 0.5))
+                            .left(px(cx_px + (cell_w - dot) * 0.5))
+                            .w(px(dot))
+                            .h(px(dot))
+                            .rounded_full()
+                            .bg(marker_color)
+                            .into_any_element(),
+                    );
+                }
+                '\u{3000}' => {
+                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
+                        line_idx,
+                        char_col,
+                        range,
+                        line_str,
+                        workspace,
+                        editor,
+                        window,
+                    );
+                    let cell_w = cw_opt.unwrap_or(self.cjk_width_px).max(8.0);
+                    let box_h = (workspace.config.font_size * 0.78).max(8.0);
+                    let pad = 2.0_f32;
+                    elements.push(
+                        div()
+                            .absolute()
+                            .top(px((line_height_val - box_h) * 0.5))
+                            .left(px(cx_px + pad))
+                            .w(px((cell_w - pad * 2.0).max(4.0)))
+                            .h(px(box_h))
+                            .border_1()
+                            .border_color(fullwidth_color)
+                            .rounded_xs()
+                            .into_any_element(),
+                    );
+                }
+                '\t' => {
+                    let (cx_px, cw_opt) = self.measure_cursor_in_visual_line(
+                        line_idx,
+                        char_col,
+                        range,
+                        line_str,
+                        workspace,
+                        editor,
+                        window,
+                    );
+                    let cell_w = cw_opt
+                        .unwrap_or(self.ascii_width_px * workspace.config.tab_size.max(1) as f32)
+                        .max(8.0);
+                    elements.push(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(cx_px + 1.0))
+                            .w(px((cell_w - 2.0).max(6.0)))
+                            .h(line_height)
+                            .flex()
+                            .items_center()
+                            .text_size(px((workspace.config.font_size * 0.85).max(9.0)))
+                            .text_color(marker_color)
+                            .child("→")
+                            .into_any_element(),
+                    );
+                }
+                _ => {}
+            }
+            char_col += 1;
+        }
+
+        if is_last_vrow {
+            if let Some(eol) = eol_marker {
+                let (eol_x, _) = self.measure_cursor_in_visual_line(
+                    line_idx,
+                    char_col,
+                    range,
+                    line_str,
+                    workspace,
+                    editor,
+                    window,
+                );
+                elements.push(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(eol_x + 1.0))
+                        .h(line_height)
+                        .flex()
+                        .items_center()
+                        .text_size(px((workspace.config.font_size * 0.82).max(9.0)))
+                        .text_color(marker_color)
+                        .child(eol)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        elements
     }
 
     #[allow(clippy::too_many_arguments)]

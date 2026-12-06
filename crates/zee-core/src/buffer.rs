@@ -3426,6 +3426,227 @@ impl Editor {
         None
     }
 
+    /// Returns `(open_or_anchor_pos, matching_pos)` when the cursor is directly on or
+    /// immediately after a bracket (`()`, `[]`, `{}`) and its matching counterpart exists
+    /// within a bounded scan window (20,000 chars) so rendering never stalls on huge files.
+    pub fn matching_bracket_pair(&self) -> Option<(usize, usize)> {
+        let total_chars = self.rope.len_chars();
+        if total_chars == 0 {
+            return None;
+        }
+        let is_bracket = |c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}');
+
+        // Prefer the character directly under the cursor; otherwise check the character
+        // immediately before the cursor (standard IDE behavior after typing `foo()`).
+        let anchor = if self.cursor < total_chars && is_bracket(self.rope.char(self.cursor)) {
+            self.cursor
+        } else if self.cursor > 0 && self.cursor <= total_chars && is_bracket(self.rope.char(self.cursor - 1)) {
+            self.cursor - 1
+        } else {
+            return None;
+        };
+
+        let ch = self.rope.char(anchor);
+        let (target, forward) = match ch {
+            '(' => (')', true),
+            ')' => ('(', false),
+            '[' => (']', true),
+            ']' => ('[', false),
+            '{' => ('}', true),
+            '}' => ('{', false),
+            _ => return None,
+        };
+
+        const MAX_SCAN_CHARS: usize = 20_000;
+        let mut depth = 0usize;
+        if forward {
+            for (i, c) in self.rope.chars_at(anchor).take(MAX_SCAN_CHARS).enumerate() {
+                if c == ch {
+                    depth += 1;
+                } else if c == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((anchor, anchor + i));
+                    }
+                }
+            }
+        } else {
+            let mut curr = anchor;
+            let mut steps = 0usize;
+            loop {
+                let c = self.rope.char(curr);
+                if c == ch {
+                    depth += 1;
+                } else if c == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((curr, anchor));
+                    }
+                }
+                if curr == 0 || steps >= MAX_SCAN_CHARS {
+                    break;
+                }
+                curr -= 1;
+                steps += 1;
+            }
+        }
+        None
+    }
+
+    fn closing_pair_for(ch: char) -> Option<char> {
+        match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '`' => Some('`'),
+            _ => None,
+        }
+    }
+
+    fn is_closing_delimiter(ch: char) -> bool {
+        matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
+    }
+
+    fn is_empty_auto_close_pair(left: char, right: char) -> bool {
+        Self::closing_pair_for(left) == Some(right)
+    }
+
+    /// Interactive text insertion with optional auto-closing brackets & quotes:
+    /// - When `auto_close` is enabled and a selection is active, typing an opener wraps the
+    ///   selected text with the matching pair (keeping inner text selected) in 1 Undo step.
+    /// - Typing a closing delimiter that already sits immediately after the cursor skips over it.
+    /// - Typing an opening bracket/quote inserts its closing pair (avoiding misfires like
+    ///   English contractions `don't` or mid-word typing) and places the cursor inside.
+    /// - Falls back to [`Self::insert_typed`] / grouped selection replacement otherwise.
+    pub fn insert_with_auto_close(&mut self, text: &str, auto_close: bool) {
+        if self.read_only || text.is_empty() {
+            return;
+        }
+
+        let single_char = {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+
+        if auto_close {
+            if let Some(ch) = single_char {
+                // 1. Selection wrapping: wrap active selection with matching pair
+                if let Some(range) = self.selection.clone() {
+                    if range.start < range.end {
+                        if let Some(close) = Self::closing_pair_for(ch) {
+                            let selected = self.rope.slice(range.clone()).to_string();
+                            let inner_chars = selected.chars().count();
+                            let wrapped = format!("{}{}{}", ch, selected, close);
+                            self.with_undo_group(|ed| {
+                                ed.replace(range.clone(), &wrapped);
+                            });
+                            let inner_start = range.start + 1;
+                            let inner_end = inner_start + inner_chars;
+                            self.selection_anchor = Some(inner_start);
+                            self.selection = Some(inner_start..inner_end);
+                            self.cursor = inner_end;
+                            return;
+                        }
+                    }
+                } else {
+                    let total_chars = self.rope.len_chars();
+                    let next_char = if self.cursor < total_chars {
+                        Some(self.rope.char(self.cursor))
+                    } else {
+                        None
+                    };
+                    let prev_char = if self.cursor > 0 {
+                        Some(self.rope.char(self.cursor - 1))
+                    } else {
+                        None
+                    };
+
+                    // 2. Skip-over existing closing delimiter right after cursor
+                    if Self::is_closing_delimiter(ch) && next_char == Some(ch) {
+                        let is_quote = matches!(ch, '"' | '\'' | '`');
+                        // For quotes, skip over unless immediately escaped with `\`
+                        let escaped = is_quote && prev_char == Some('\\');
+                        if !escaped {
+                            self.break_undo_group();
+                            self.cursor += 1;
+                            self.selection = None;
+                            self.selection_anchor = None;
+                            return;
+                        }
+                    }
+
+                    // 3. Auto-insert closing pair when followed by EOF, whitespace, or closing/punctuation
+                    if let Some(close) = Self::closing_pair_for(ch) {
+                        let next_allows = match next_char {
+                            None => true,
+                            Some(n) => {
+                                n.is_whitespace()
+                                    || matches!(n, ')' | ']' | '}' | ',' | ';' | '.' | ':' | '"' | '\'' | '`')
+                            }
+                        };
+                        let is_quote = matches!(ch, '"' | '\'' | '`');
+                        let prev_allows = if is_quote {
+                            // Never auto-close quotes after identifier chars (e.g. `don't`, `foo'`, `r"`) or `\`
+                            match prev_char {
+                                None => true,
+                                Some(p) => !p.is_alphanumeric() && p != '_' && p != '\\' && p != ch,
+                            }
+                        } else {
+                            true
+                        };
+
+                        if next_allows && prev_allows {
+                            let pair = format!("{}{}", ch, close);
+                            let pos = self.cursor;
+                            self.with_undo_group(|ed| {
+                                ed.insert(pos, &pair);
+                            });
+                            self.cursor = pos + 1;
+                            self.selection = None;
+                            self.selection_anchor = None;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standard insertion (grouped when replacing selection, word-grouped when typing)
+        if let Some(range) = self.selection.clone() {
+            self.with_undo_group(|ed| {
+                ed.delete(range);
+                ed.insert(ed.cursor, text);
+            });
+        } else {
+            self.insert_typed(self.cursor, text);
+        }
+    }
+
+    /// Interactive Backspace with optional empty-pair deletion (`(|)` -> `|`) as a single Undo step.
+    pub fn backspace_with_auto_close(&mut self, auto_close: bool) {
+        if self.read_only {
+            return;
+        }
+        if auto_close && self.selection.is_none() && self.cursor > 0 && self.cursor < self.rope.len_chars() {
+            let left = self.rope.char(self.cursor - 1);
+            let right = self.rope.char(self.cursor);
+            if Self::is_empty_auto_close_pair(left, right) {
+                let start = self.cursor - 1;
+                let end = self.cursor + 1;
+                self.with_undo_group(|ed| {
+                    ed.delete(start..end);
+                });
+                return;
+            }
+        }
+        self.backspace_typed();
+    }
+
     /// Returns the character range of a Vim text object at the cursor position.
     /// `obj` can be:
     /// - `'w'`: word
@@ -7057,6 +7278,76 @@ mod tests {
         assert_eq!(editor.rope.to_string(), "alpha\ngamma");
         editor.undo();
         assert_eq!(editor.rope.to_string(), "alpha\ngamma\ndelta");
+    }
+
+    #[test]
+    fn test_matching_bracket_pair_and_auto_close_brackets() {
+        // 1. Matching bracket pair detection (on opener, on closer, right after closer, nested, non-bracket)
+        let mut editor = Editor::new();
+        editor.insert(0, "fn f(a: [usize; 2]) { (1 + 2) }");
+        // Cursor directly on '(' at index 4 -> matches ')' at index 18
+        editor.cursor = 4;
+        assert_eq!(editor.matching_bracket_pair(), Some((4, 18)));
+        // Cursor directly on ']' at index 17 -> matches '[' at index 8
+        editor.cursor = 17;
+        assert_eq!(editor.matching_bracket_pair(), Some((8, 17)));
+        // Cursor immediately after ')' at index 19 -> still highlights (4, 18)
+        editor.cursor = 19;
+        assert_eq!(editor.matching_bracket_pair(), Some((4, 18)));
+        // Cursor in middle of word -> None
+        editor.cursor = 1;
+        assert_eq!(editor.matching_bracket_pair(), None);
+
+        // Unmatched bracket -> None
+        let mut unmatched = Editor::new();
+        unmatched.insert(0, "(((abc)");
+        unmatched.cursor = 0;
+        assert_eq!(unmatched.matching_bracket_pair(), None);
+
+        // 2. Auto-close brackets & quotes, skip-over, contraction guard, selection wrap, and pair backspace
+        let mut ed = Editor::new();
+        ed.insert_with_auto_close("(", true);
+        assert_eq!(ed.rope.to_string(), "()");
+        assert_eq!(ed.cursor, 1);
+
+        // Typing inside the pair and then typing ')' skips over existing ')'
+        ed.insert_with_auto_close("x", true);
+        assert_eq!(ed.rope.to_string(), "(x)");
+        ed.insert_with_auto_close(")", true);
+        assert_eq!(ed.rope.to_string(), "(x)");
+        assert_eq!(ed.cursor, 3);
+
+        // Empty-pair backspace deletes both brackets in 1 Undo step
+        ed.insert_with_auto_close("[", true);
+        assert_eq!(ed.rope.to_string(), "(x)[]");
+        ed.backspace_with_auto_close(true);
+        assert_eq!(ed.rope.to_string(), "(x)");
+        ed.undo();
+        assert_eq!(ed.rope.to_string(), "(x)[]");
+        ed.redo();
+        assert_eq!(ed.rope.to_string(), "(x)");
+
+        // Selection wrap keeps inner text selected and undoes in 1 step
+        ed.selection = Some(1..2); // "x"
+        ed.cursor = 2;
+        ed.insert_with_auto_close("\"", true);
+        assert_eq!(ed.rope.to_string(), "(\"x\")");
+        assert_eq!(ed.selection, Some(2..3));
+        ed.undo();
+        assert_eq!(ed.rope.to_string(), "(x)");
+
+        // Apostrophe inside English contraction ("don't") must NOT auto-insert a second quote
+        let mut prose = Editor::new();
+        prose.insert(0, "don");
+        prose.cursor = 3;
+        prose.insert_with_auto_close("'", true);
+        assert_eq!(prose.rope.to_string(), "don'");
+        assert_eq!(prose.cursor, 4);
+
+        // Disabled auto_close inserts only the typed opener
+        let mut disabled = Editor::new();
+        disabled.insert_with_auto_close("(", false);
+        assert_eq!(disabled.rope.to_string(), "(");
     }
 }
 

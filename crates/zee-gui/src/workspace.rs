@@ -5922,7 +5922,7 @@ mod tests {
             ev_src.contains("editor.unindent_selection_or_line(tab_size)")
                 && ev_src.contains("editor.indent_selection_or_line(expand_tab, tab_size)")
                 && ev_src.contains("editor.insert_typed(")
-                && ev_src.contains("editor.backspace_typed()")
+                && ev_src.contains("editor.backspace_with_auto_close(")
                 && ev_src.contains("editor.delete_forward_typed()"),
             "EditorView must wire Shift+Tab unindent, multiline Tab indent, and typing undo grouping"
         );
@@ -5932,6 +5932,48 @@ mod tests {
                 && fp_src.contains("replace_all_in_range")
                 && fp_src.contains(".child(\"Sel\")"),
             "FindPanel must display regex syntax errors and support In-Selection search/replace"
+        );
+    }
+
+    #[test]
+    fn test_v0416_visual_aids_auto_close_and_no_render_metadata_io_guards() {
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        let sb_src = include_str!("widgets/sidebar_view.rs").replace("\r\n", "\n");
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        let wv_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let install_sh = include_str!("../../../scripts/install-local-app.sh").replace("\r\n", "\n");
+
+        // 1. EditorView wires matching bracket highlights, whitespace overlays, and auto-close
+        assert!(
+            ev_src.contains("render_matching_bracket_highlights(")
+                && ev_src.contains("render_whitespace_overlays(")
+                && ev_src.contains("editor.insert_with_auto_close(")
+                && ev_src.contains("editor.backspace_with_auto_close("),
+            "EditorView must render matching brackets, whitespace overlays, and wire auto-close brackets"
+        );
+
+        // 2. SidebarView::render must not call synchronous std::fs::metadata on the UI thread
+        let sb_prod = sb_src.split("#[cfg(test)]").next().unwrap_or(&sb_src);
+        let sb_code_only: String = sb_prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sb_code_only.contains("std::fs::metadata("),
+            "SidebarView must never call synchronous std::fs::metadata during UI rendering"
+        );
+
+        // 3. View menu parity for Show Whitespace and Auto-Close Brackets
+        for action in ["ToggleShowWhitespace", "ToggleAutoCloseBrackets"] {
+            assert!(app_src.contains(action), "app.rs must register {}", action);
+            assert!(wv_src.contains(action), "window_view.rs must handle and display {}", action);
+        }
+
+        // 4. install-local-app.sh must sync Info.plist version from Cargo.toml
+        assert!(
+            install_sh.contains("CFBundleShortVersionString") && install_sh.contains("PlistBuddy"),
+            "scripts/install-local-app.sh must sync Info.plist version before codesign"
         );
     }
 }

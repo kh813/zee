@@ -281,6 +281,8 @@ impl I18n {
         m.insert("menu.view.line_numbers".to_string(), "Line Numbers".to_string());
         m.insert("menu.view.sidebar".to_string(), "Sidebar".to_string());
         m.insert("menu.view.word_wrap".to_string(), "Word Wrap".to_string());
+        m.insert("menu.view.show_whitespace".to_string(), "Show Whitespace".to_string());
+        m.insert("menu.view.auto_close_brackets".to_string(), "Auto-Close Brackets".to_string());
         m.insert("menu.view.vi_mode".to_string(), "Vi Mode".to_string());
         m.insert("menu.view.encoding".to_string(), "Encoding".to_string());
         m.insert("menu.view.reopen_with_encoding".to_string(), "Reopen with Encoding".to_string());
@@ -621,6 +623,8 @@ impl I18n {
         m.insert("menu.view.line_numbers".to_string(), "行番号".to_string());
         m.insert("menu.view.sidebar".to_string(), "サイドバー".to_string());
         m.insert("menu.view.word_wrap".to_string(), "右端で折り返す".to_string());
+        m.insert("menu.view.show_whitespace".to_string(), "不可視文字を表示".to_string());
+        m.insert("menu.view.auto_close_brackets".to_string(), "括弧の自動補完".to_string());
         m.insert("menu.view.vi_mode".to_string(), "Viモード".to_string());
         m.insert("menu.view.encoding".to_string(), "エンコード".to_string());
         m.insert("menu.view.reopen_with_encoding".to_string(), "エンコーディングを指定して再読み込み".to_string());

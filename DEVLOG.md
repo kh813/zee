@@ -2,6 +2,23 @@
 
 ## 2026-12-06
 
+### Visual Aids, Auto-Close Brackets & Performance Polish (GUI, TUI & Core — v0.4.16 prep)
+- **Matching Bracket Highlight (`zee-core`, `zee-gui`)**:
+  - Added bounded `Editor::matching_bracket_pair()` (max 20,000-char scan window) detecting pairs (`()`, `[]`, `{}`) when the cursor sits on or immediately after a bracket.
+  - Added `EditorView::render_matching_bracket_highlights()` rendering crisp rounded accent boxes behind both matching brackets aligned via `measure_cursor_in_visual_line`.
+- **Auto-Close Brackets & Quotes (`zee-core`, `zee-gui`, `zee-tui`)**:
+  - Added `config.auto_close_brackets` (default: `true`) with runtime toggles in the View menu (`ToggleAutoCloseBrackets`) and Preferences dialog (`()` chip).
+  - Implemented `Editor::insert_with_auto_close` and `Editor::backspace_with_auto_close`: automatic closing delimiter insertion (avoiding apostrophe misfires in contractions like `don't`), closing delimiter skip-over, selection wrapping (preserving inner selection), and empty-pair Backspace deletion (`(|)` → `|`) as a single Undo transaction.
+- **Invisible Whitespace Rendering (`zee-core`, `zee-gui`)**:
+  - Added `config.show_whitespace` (default: `false`) with runtime toggles in the View menu (`ToggleShowWhitespace`) and Preferences dialog (`WS` chip).
+  - Added `EditorView::render_whitespace_overlays()` rendering subtle geometric overlay markers for ASCII spaces (`·`), full-width Japanese spaces (`　`, hollow box), tabs (`→`), and line endings (`↵` / `␍↵`) without altering `StyledText` glyph shaping or cursor alignment.
+- **Performance & Tooling Polish**:
+  - Removed per-frame synchronous `std::fs::metadata` I/O from `SidebarView::render`, reading cached `Editor::disk_snapshot` when clean and live `rope.len_bytes()` when modified.
+  - Optimized `Editor::search_in_range_checked` with zero-copy line-by-line `RopeSlice` scanning for single-line queries (`SearchQuery::can_scan_line_by_line`), eliminating full-document `String` heap allocations on every search keystroke while retaining full multi-line regex fallback.
+  - Updated `scripts/install-local-app.sh` to automatically synchronize `CFBundleShortVersionString` and `CFBundleVersion` in `Zee.app/Contents/Info.plist` from `crates/zee-gui/Cargo.toml` before code signing.
+- **Automated Regression Tests**:
+  - Added unit and structural regression tests in `buffer.rs`, `search.rs`, and `workspace.rs` covering matching bracket pairs, auto-close/skip-over/wrap/contraction/pair-backspace, line-by-line vs multi-line regex equivalence, zero `std::fs::metadata` in `SidebarView::render`, View menu parity, and `Info.plist` version sync.
+
 ### Core Editing Experience Polish (GUI, TUI & Core — v0.4.15 prep)
 - **Word-Level Undo Grouping & Compound Undo Transactions (`zee-core`, `zee-gui`, `zee-tui`)**:
   - Added `group_id` to `EditDelta` and `Editor::with_undo_group` so multi-step edits (`indent_range`, `unindent_range`, `indent_selection_or_line`, `unindent_selection_or_line`, `delete_visual_block`, `insert_visual_block`, `insert_newline_with_auto_indent`, `move_lines_up/down`, `duplicate_line_or_selection`, `delete_lines`, selection-replace typing/pasting, and `replace_all`) undo and redo atomically in a single `Cmd/Ctrl+Z` / `Redo`.

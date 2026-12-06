@@ -3541,21 +3541,16 @@ impl App {
                         self.adaptive_ime_active = false;
                     }
 
+                    let auto_close = self.config.auto_close_brackets;
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                         let s = c.to_string();
-                        if let Some(selection) = buffer.selection.take() {
-                            buffer.with_undo_group(|b| {
-                                b.delete(selection);
-                                b.insert(b.cursor, &s);
-                            });
-                        } else {
-                            buffer.insert_typed(buffer.cursor, &s);
-                        }
+                        buffer.insert_with_auto_close(&s, auto_close);
                     }
                 }
             KeyCode::Backspace => {
+                let auto_close = self.config.auto_close_brackets;
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    buffer.backspace_typed();
+                    buffer.backspace_with_auto_close(auto_close);
                 }
             }
             KeyCode::Delete => {

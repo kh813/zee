@@ -63,9 +63,11 @@ pub enum SidebarEvent {
     ToggleShowHidden,
     VcsAction {
         action_id: String,
+        repo_root: std::path::PathBuf,
         path: std::path::PathBuf,
         is_root: bool,
         is_dir: bool,
+        is_repo: bool,
     },
     VcsCommitClick { hash: String },
 }
@@ -77,6 +79,9 @@ pub struct SidebarContextMenu {
     pub is_dir: bool,
     pub is_root: bool,
     pub position: Point<Pixels>,
+    pub vcs_repo_root: std::path::PathBuf,
+    pub vcs_is_root: bool,
+    pub vcs_is_repo: bool,
     pub vcs_actions: Vec<zee_core::vcs::VcsActionItem>,
     pub vcs_loading: bool,
     pub generation: u64,
@@ -129,7 +134,7 @@ impl SidebarView {
                 I18n::resolve_lang(&ws.config.language),
             )
         };
-        let is_root = path == root_path;
+        let is_root = zee_core::vcs::paths_refer_to_same_dir(&path, &root_path);
         let should_query_vcs = vcs_source.is_some();
 
         self.context_menu = Some(SidebarContextMenu {
@@ -137,6 +142,9 @@ impl SidebarView {
             is_dir,
             is_root,
             position,
+            vcs_repo_root: root_path.clone(),
+            vcs_is_root: is_root,
+            vcs_is_repo: is_repo,
             vcs_actions: Vec::new(),
             vcs_loading: should_query_vcs,
             generation: gen,
@@ -145,60 +153,88 @@ impl SidebarView {
 
         if let Some(vcs) = vcs_source {
             let root_for_bg = root_path.clone();
-            let path_for_bg = path;
+            let path_for_bg = path.clone();
+            let probe_dir = if is_dir {
+                path
+            } else {
+                path.parent().unwrap_or(&root_path).to_path_buf()
+            };
             let bg_executor = cx.background_executor().clone();
             cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let mut cx = cx.clone();
                 async move {
-                    let (live_status, filtered) = bg_executor
+                    let (live_status, effective_root, effective_is_root, live_is_repo, filtered) = bg_executor
                         .spawn(async move {
-                            // Always probe live VCS repo state off the UI thread so right-clicking
-                            // an already-initialized `.git` folder (or one initialized externally)
-                            // never displays a stale `git init` option or omits repo actions.
-                            let live_status = vcs.vcs_status(&root_for_bg, 50).ok();
+                            // Always probe live VCS repo state starting from `probe_dir` off the UI
+                            // thread so both single-repo workspaces AND multi-repo parent folders
+                            // (e.g. `Documents/` containing `blog-drafts/.git`) resolve the nearest
+                            // enclosing repository accurately and never show stale `git init`.
+                            let live_status = vcs.vcs_status(&probe_dir, 50).ok();
                             let live_is_repo = live_status
                                 .as_ref()
                                 .map(|s| s.is_repo)
-                                .unwrap_or(is_repo);
+                                .unwrap_or(false);
+                            let has_nested_repos = live_status
+                                .as_ref()
+                                .map(|s| s.has_nested_repos)
+                                .unwrap_or(false);
+                            let effective_root = if live_is_repo {
+                                live_status
+                                    .as_ref()
+                                    .filter(|s| !s.repo_root.is_empty())
+                                    .map(|s| std::path::PathBuf::from(&s.repo_root))
+                                    .unwrap_or_else(|| probe_dir.clone())
+                            } else {
+                                root_for_bg.clone()
+                            };
+                            let effective_is_root = if live_is_repo {
+                                zee_core::vcs::paths_refer_to_same_dir(&path_for_bg, &effective_root)
+                            } else {
+                                is_root
+                            };
                             let live_caps = resolve_sidebar_context_vcs_capabilities(
-                                is_root,
-                                has_custom_root,
+                                effective_is_root,
+                                has_custom_root && !has_nested_repos,
                                 live_is_repo,
                             );
                             if !live_caps.can_init && !live_caps.can_repo_actions {
-                                return (live_status, Vec::new());
+                                return (live_status, effective_root, effective_is_root, live_is_repo, Vec::new());
                             }
                             let action_ctx = zee_core::vcs::VcsActionContext {
-                                root: root_for_bg.to_string_lossy().into_owned(),
+                                root: effective_root.to_string_lossy().into_owned(),
                                 target_path: path_for_bg.to_string_lossy().into_owned(),
-                                is_root,
+                                is_root: effective_is_root,
                                 is_dir,
-                                has_custom_root,
+                                has_custom_root: has_custom_root && !has_nested_repos,
                                 is_repo: live_is_repo,
                                 lang,
                             };
                             let actions = vcs.vcs_actions(&action_ctx).unwrap_or_default();
                             // Host-side safety guard: never expose `init_snapshot` outside an
-                            // uninitialized custom workspace root even if a third-party plugin returns it.
+                            // uninitialized custom workspace root without nested repos.
                             let allow_init = live_caps.can_init;
                             let filtered: Vec<_> = actions
                                 .into_iter()
                                 .filter(|item| allow_init || item.id != "init_snapshot")
                                 .collect();
-                            (live_status, filtered)
+                            (live_status, effective_root, effective_is_root, live_is_repo, filtered)
                         })
                         .await;
 
                     let _ = this_weak.update(&mut cx, |view, cx| {
+                        // Sync Workspace VCS status if the probed target matches the active probe dir
                         if let Some(status) = live_status {
-                            let needs_sync = {
+                            let should_sync = {
                                 let ws = view.workspace.read(cx);
-                                ws.file_tree.root_path == root_path
+                                let active_probe = ws.active_vcs_probe_dir();
+                                zee_core::vcs::paths_refer_to_same_dir(&active_probe, &root_path)
+                                    && is_root
                                     && (ws.vcs_is_repo != status.is_repo
+                                        || ws.vcs_has_nested_repos != status.has_nested_repos
                                         || ws.vcs_branch != status.branch
                                         || ws.vcs_commits != status.commits)
                             };
-                            if needs_sync {
+                            if should_sync {
                                 view.workspace.update(cx, |w, cx| {
                                     w.set_vcs_status(status);
                                     cx.notify();
@@ -207,6 +243,9 @@ impl SidebarView {
                         }
                         if let Some(menu) = view.context_menu.as_mut() {
                             if menu.generation == gen {
+                                menu.vcs_repo_root = effective_root;
+                                menu.vcs_is_root = effective_is_root;
+                                menu.vcs_is_repo = live_is_repo;
                                 menu.vcs_actions = filtered;
                                 menu.vcs_loading = false;
                                 cx.notify();
@@ -235,7 +274,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, show_vcs, vcs_is_repo, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
+        let (active_tab, show_vcs, vcs_is_repo, vcs_repo_root, vcs_has_nested_repos, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path) = {
             let workspace = self.workspace.read(cx);
             let theme = &workspace.theme;
 
@@ -249,6 +288,8 @@ impl Render for SidebarView {
 
             let show_vcs = workspace.should_show_vcs_history_tab();
             let vcs_is_repo = workspace.vcs_is_repo;
+            let vcs_repo_root = workspace.vcs_repo_root.clone();
+            let vcs_has_nested_repos = workspace.vcs_has_nested_repos;
             let has_custom_root = workspace.has_custom_root;
             let vcs_branch = workspace.vcs_branch.clone();
             let vcs_commits = workspace.vcs_commits.clone();
@@ -286,7 +327,7 @@ impl Render for SidebarView {
 
             let root_path = workspace.file_tree.root_path.clone();
 
-            (active_tab, show_vcs, vcs_is_repo, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
+            (active_tab, show_vcs, vcs_is_repo, vcs_repo_root, vcs_has_nested_repos, has_custom_root, vcs_branch, vcs_commits, is_right_sidebar, show_hidden, bg_color, text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, file_items, active_path, outline_nodes, active_props, root_path)
         };
 
         // Render header tabs
@@ -423,10 +464,15 @@ impl Render for SidebarView {
                     )
             );
 
+        let root_is_repo = vcs_is_repo
+            && vcs_repo_root
+                .as_deref()
+                .map(|r| zee_core::vcs::paths_refer_to_same_dir(r, &root_path))
+                .unwrap_or(true);
         let content = match active_tab {
-            SidebarTab::Files => self.render_files(&root_path, vcs_is_repo, &vcs_branch, file_items, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, cx).into_any_element(),
+            SidebarTab::Files => self.render_files(&root_path, root_is_repo, &vcs_branch, file_items, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, cx).into_any_element(),
             SidebarTab::Outline => self.render_outline(&outline_nodes, text_color, active_fg, muted_fg, hover_bg, cx).into_any_element(),
-            SidebarTab::History => self.render_vcs_history_panel(&root_path, vcs_is_repo, has_custom_root, &vcs_branch, &vcs_commits, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
+            SidebarTab::History => self.render_vcs_history_panel(&root_path, vcs_repo_root.as_deref(), vcs_is_repo, vcs_has_nested_repos, has_custom_root, &vcs_branch, &vcs_commits, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
         };
 
         let mut container = div()
@@ -485,6 +531,9 @@ impl Render for SidebarView {
             let is_dir = ctx_menu.is_dir;
             let is_root = ctx_menu.is_root;
             let click_pos = ctx_menu.position;
+            let vcs_repo_root = ctx_menu.vcs_repo_root.clone();
+            let vcs_is_root = ctx_menu.vcs_is_root;
+            let vcs_is_repo = ctx_menu.vcs_is_repo;
             let vcs_actions = ctx_menu.vcs_actions.clone();
             let vcs_loading = ctx_menu.vcs_loading;
 
@@ -606,6 +655,7 @@ impl Render for SidebarView {
                         for item in vcs_actions {
                             let action_id = item.id;
                             let p = ctx_path.clone();
+                            let r = vcs_repo_root.clone();
                             m = m.child(
                                 div()
                                     .px_2()
@@ -618,9 +668,11 @@ impl Render for SidebarView {
                                         this.context_menu = None;
                                         cx.emit(SidebarEvent::VcsAction {
                                             action_id: action_id.clone(),
+                                            repo_root: r.clone(),
                                             path: p.clone(),
-                                            is_root,
+                                            is_root: vcs_is_root,
                                             is_dir,
+                                            is_repo: vcs_is_repo,
                                         });
                                     }))
                                     .child(item.label)
@@ -946,7 +998,9 @@ impl SidebarView {
     fn render_vcs_history_panel(
         &self,
         root_path: &std::path::Path,
+        vcs_repo_root: Option<&std::path::Path>,
         vcs_is_repo: bool,
+        vcs_has_nested_repos: bool,
         has_custom_root: bool,
         cached_branch: &str,
         commits: &[zee_core::vcs::VcsCommitItem],
@@ -957,10 +1011,11 @@ impl SidebarView {
         hover_bg: Rgba,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let root_name = root_path
+        let display_root = vcs_repo_root.unwrap_or(root_path);
+        let root_name = display_root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root_path.to_string_lossy().into_owned());
+            .unwrap_or_else(|| display_root.to_string_lossy().into_owned());
         let folder_bar = div()
             .w_full()
             .px_2p5()
@@ -982,6 +1037,7 @@ impl SidebarView {
 
         if !vcs_is_repo {
             let p_init = root_path.to_path_buf();
+            let can_show_init = has_custom_root && !vcs_has_nested_repos;
             return div()
                 .w_full()
                 .flex()
@@ -1008,13 +1064,15 @@ impl SidebarView {
                                 .text_size(px(11.0))
                                 .text_color(muted_fg)
                                 .text_center()
-                                .child(if has_custom_root {
+                                .child(if vcs_has_nested_repos {
+                                    self.i18n.get("sidebar.vcs_nested_repos_hint").to_string()
+                                } else if has_custom_root {
                                     self.i18n.get("sidebar.vcs_init_hint").to_string()
                                 } else {
                                     self.i18n.get("sidebar.vcs_open_folder_first").to_string()
                                 })
                         )
-                        .when(has_custom_root, |el| {
+                        .when(can_show_init, |el| {
                             el.child(
                                 div()
                                     .w_full()
@@ -1035,9 +1093,11 @@ impl SidebarView {
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
                                         cx.emit(SidebarEvent::VcsAction {
                                             action_id: "init_snapshot".to_string(),
+                                            repo_root: p_init.clone(),
                                             path: p_init.clone(),
                                             is_root: true,
                                             is_dir: true,
+                                            is_repo: false,
                                         });
                                     }))
                                     .child(format!("📸 {}", self.i18n.get("sidebar.vcs_init_btn")))
@@ -1053,7 +1113,7 @@ impl SidebarView {
             cached_branch.to_string()
         };
 
-        let p_snap = root_path.to_path_buf();
+        let p_snap = display_root.to_path_buf();
         let branch_bar = div()
             .w_full()
             .px_2p5()
@@ -1100,9 +1160,11 @@ impl SidebarView {
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
                         cx.emit(SidebarEvent::VcsAction {
                             action_id: "snapshot".to_string(),
+                            repo_root: p_snap.clone(),
                             path: p_snap.clone(),
                             is_root: true,
                             is_dir: true,
+                            is_repo: true,
                         });
                     }))
                     .child(self.i18n.get("sidebar.history_take_snapshot").to_string())

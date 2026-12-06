@@ -285,21 +285,35 @@ impl WindowView {
                 }
                 menu_changed = true;
             }
-            let ws_ref = workspace.read(cx);
-            let current_root_path = ws_ref.file_tree.root_path.clone();
-            let active_editor = ws_ref.active_editor();
-            let current_state = (
-                ws_ref.active_editor_index,
-                active_editor.map(|e| e.undo_stack.len()).unwrap_or(0),
-                active_editor.map(|e| e.redo_stack.len()).unwrap_or(0),
-                active_editor.map(|e| e.selection.is_some()).unwrap_or(false),
-            );
-            let root_changed = this.last_root_path != current_root_path;
-            if root_changed {
-                this.last_root_path = current_root_path;
+            let (current_probe_dir, current_state, active_idx_changed) = {
+                let ws_ref = workspace.read(cx);
+                let active_editor = ws_ref.active_editor();
+                let st = (
+                    ws_ref.active_editor_index,
+                    active_editor.map(|e| e.undo_stack.len()).unwrap_or(0),
+                    active_editor.map(|e| e.redo_stack.len()).unwrap_or(0),
+                    active_editor.map(|e| e.selection.is_some()).unwrap_or(false),
+                );
+                (
+                    ws_ref.active_vcs_probe_dir(),
+                    st,
+                    this.last_menu_state.0 != ws_ref.active_editor_index,
+                )
+            };
+            // Switching active editor tab clears any sidebar-pinned History repo so History
+            // automatically follows the active file's enclosing repository in multi-repo folders.
+            if active_idx_changed && workspace.read(cx).vcs_selected_dir.is_some() {
+                workspace.update(cx, |w, _| {
+                    w.vcs_selected_dir = None;
+                });
+            }
+            let effective_probe_dir = workspace.read(cx).active_vcs_probe_dir();
+            let probe_changed = this.last_root_path != effective_probe_dir || current_probe_dir != effective_probe_dir;
+            if probe_changed {
+                this.last_root_path = effective_probe_dir;
                 this.vcs_status_cache.invalidate();
             }
-            if menu_changed || root_changed || this.last_menu_state != current_state {
+            if menu_changed || probe_changed || this.last_menu_state != current_state {
                 this.last_menu_state = current_state;
                 this.update_native_menus(cx);
             }
@@ -503,14 +517,16 @@ impl WindowView {
                         cx.notify();
                     });
                 }
-                crate::widgets::sidebar_view::SidebarEvent::VcsAction { action_id, path, is_root, is_dir } => {
-                    this.execute_vcs_action(action_id.clone(), path.clone(), *is_root, *is_dir, cx);
+                crate::widgets::sidebar_view::SidebarEvent::VcsAction { action_id, repo_root, path, is_root, is_dir, is_repo } => {
+                    this.execute_vcs_action(action_id.clone(), repo_root.clone(), path.clone(), *is_root, *is_dir, *is_repo, cx);
                 }
                 crate::widgets::sidebar_view::SidebarEvent::VcsCommitClick { hash } => {
                     let (root_path, vcs_source) = {
                         let ws = this.workspace.read(cx);
                         (
-                            ws.file_tree.root_path.clone(),
+                            ws.vcs_repo_root
+                                .clone()
+                                .unwrap_or_else(|| ws.file_tree.root_path.clone()),
                             ws.plugin_manager.vcs_plugin_source(),
                         )
                     };
@@ -2104,12 +2120,13 @@ impl WindowView {
     }
 
     /// Schedules a background refresh of [`Self::vcs_status_cache`] via the active `vcs_provider`
-    /// Lua plugin whenever the workspace root or loaded plugins changed (or cache was invalidated).
+    /// Lua plugin whenever the active VCS probe directory (workspace root, active file's folder, or
+    /// sidebar-selected repo) or loaded plugins changed, or when the cache was invalidated.
     fn schedule_vcs_refresh(&mut self, cx: &mut Context<Self>) {
-        let (root_path, plugins_version, vcs_source) = {
+        let (probe_dir, plugins_version, vcs_source) = {
             let ws = self.workspace.read(cx);
             (
-                ws.file_tree.root_path.clone(),
+                ws.active_vcs_probe_dir(),
                 ws.plugins_version,
                 ws.plugin_manager.vcs_plugin_source(),
             )
@@ -2128,14 +2145,14 @@ impl WindowView {
             return;
         };
 
-        let cache_key = (root_path.clone(), plugins_version);
+        let cache_key = (probe_dir.clone(), plugins_version);
         if !self.vcs_status_cache.needs_refresh(&cache_key) {
             return;
         }
 
         let generation = self.vcs_status_cache.begin_refresh(cache_key.clone());
         let bg_executor = cx.background_executor().clone();
-        let bg_root = root_path;
+        let bg_root = probe_dir;
 
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
@@ -2148,12 +2165,23 @@ impl WindowView {
 
                 let _ = this.update(&mut cx, |view, cx| {
                     let cache_changed = view.vcs_status_cache.apply_result(cache_key.clone(), generation, status.clone());
-                    let current_root = view.workspace.read(cx).file_tree.root_path.clone();
+                    let current_probe = view.workspace.read(cx).active_vcs_probe_dir();
                     let mut panel_changed = false;
-                    if current_root == cache_key.0 {
+                    if current_probe == cache_key.0 {
+                        let expected_repo_root = if status.is_repo {
+                            if !status.repo_root.is_empty() {
+                                Some(PathBuf::from(&status.repo_root))
+                            } else {
+                                Some(view.workspace.read(cx).file_tree.root_path.clone())
+                            }
+                        } else {
+                            None
+                        };
                         let needs_update = {
                             let w = view.workspace.read(cx);
                             w.vcs_is_repo != status.is_repo
+                                || w.vcs_repo_root != expected_repo_root
+                                || w.vcs_has_nested_repos != status.has_nested_repos
                                 || w.vcs_branch != status.branch
                                 || w.vcs_commits != status.commits
                         };
@@ -2788,17 +2816,19 @@ impl WindowView {
     fn execute_vcs_action(
         &mut self,
         action_id: String,
+        repo_root: PathBuf,
         target_path: PathBuf,
         is_root: bool,
         is_dir: bool,
+        is_repo: bool,
         cx: &mut Context<Self>,
     ) {
-        let (root_path, has_custom_root, is_repo, vcs_source, lang) = {
+        let (workspace_root, has_custom_root, has_nested_repos, vcs_source, lang) = {
             let w = self.workspace.read(cx);
             (
                 w.file_tree.root_path.clone(),
                 w.has_custom_root,
-                w.vcs_is_repo,
+                w.vcs_has_nested_repos,
                 w.plugin_manager.vcs_plugin_source(),
                 I18n::resolve_lang(&w.config.language),
             )
@@ -2808,12 +2838,18 @@ impl WindowView {
         };
 
         // Host-side safety guard: never allow initializing version control on a subfolder,
-        // inside an existing repository, or on the default home directory.
-        if action_id == "init_snapshot" && (!is_root || !has_custom_root || is_repo) {
+        // inside an existing repository, on a parent containing nested repos, or on default home dir.
+        let is_workspace_root = zee_core::vcs::paths_refer_to_same_dir(&repo_root, &workspace_root);
+        if action_id == "init_snapshot" && (!is_root || !is_workspace_root || !has_custom_root || is_repo || has_nested_repos) {
+            let msg_key = if has_nested_repos {
+                "sidebar.vcs_nested_repos_hint"
+            } else {
+                "sidebar.vcs_open_folder_first"
+            };
             self.show_dialog(
                 DialogType::Message {
                     title: self.i18n.get("sidebar.vcs_init_btn").to_string(),
-                    message: self.i18n.get("sidebar.vcs_open_folder_first").to_string(),
+                    message: self.i18n.get(msg_key).to_string(),
                 },
                 None,
                 cx,
@@ -2822,7 +2858,7 @@ impl WindowView {
         }
 
         let action_ctx = zee_core::vcs::VcsActionContext {
-            root: root_path.to_string_lossy().into_owned(),
+            root: repo_root.to_string_lossy().into_owned(),
             target_path: target_path.to_string_lossy().into_owned(),
             is_root,
             is_dir,
@@ -2832,6 +2868,7 @@ impl WindowView {
         };
         let action_id_for_ui = action_id.clone();
         let target_path_for_reload = target_path;
+        let repo_root_for_history = repo_root;
         let bg_executor = cx.background_executor().clone();
 
         cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -2871,6 +2908,7 @@ impl WindowView {
                                         w.update_outline();
                                     }
                                     if res.open_history {
+                                        w.vcs_selected_dir = Some(repo_root_for_history.clone());
                                         w.sidebar_visible = true;
                                         if w.should_show_vcs_history_tab() {
                                             w.sidebar_tab = crate::workspace::SidebarTab::History;

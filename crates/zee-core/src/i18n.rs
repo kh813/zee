@@ -478,6 +478,7 @@ impl I18n {
         m.insert("sidebar.vcs_init_btn".to_string(), "Initialize Version Control".to_string());
         m.insert("sidebar.vcs_init_hint".to_string(), "Initializes version control in this folder and saves the first snapshot.".to_string());
         m.insert("sidebar.vcs_open_folder_first".to_string(), "Open a project folder first (File > Open Folder) to initialize version control safely.".to_string());
+        m.insert("sidebar.vcs_nested_repos_hint".to_string(), "Existing repositories were found in subfolders. Right-click a subfolder or open a file inside it to manage its history.".to_string());
         m.insert("sidebar.vcs_not_repo".to_string(), "Version control is not initialized".to_string());
         m.insert("sidebar.vcs_loading".to_string(), "Loading…".to_string());
         m.insert("sidebar.history_empty".to_string(), "No snapshot history yet".to_string());
@@ -807,6 +808,7 @@ impl I18n {
         m.insert("sidebar.vcs_init_btn".to_string(), "バージョン管理を開始".to_string());
         m.insert("sidebar.vcs_init_hint".to_string(), "このフォルダでバージョン管理を開始し、初回スナップショットを保存します。".to_string());
         m.insert("sidebar.vcs_open_folder_first".to_string(), "誤初期化を防ぐため、先にプロジェクトフォルダを開いてからバージョン管理を開始してください。".to_string());
+        m.insert("sidebar.vcs_nested_repos_hint".to_string(), "サブフォルダ内に既存のリポジトリがあります。配下のフォルダやファイルを右クリックするか、ファイルを開いて履歴を操作してください。".to_string());
         m.insert("sidebar.vcs_not_repo".to_string(), "バージョン管理が開始されていません。".to_string());
         m.insert("sidebar.vcs_loading".to_string(), "読み込み中…".to_string());
         m.insert("sidebar.history_empty".to_string(), "まだスナップショット履歴がありません。".to_string());

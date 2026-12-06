@@ -78,9 +78,18 @@ pub struct Workspace {
     /// Cached VCS repository state produced asynchronously by the active `vcs_provider` Lua
     /// plugin so the UI thread never spawns blocking VCS subprocesses during render.
     pub vcs_is_repo: bool,
-    /// Cached current VCS branch/bookmark name for the active root folder.
+    /// Resolved repository root path for the currently displayed VCS history/branch
+    /// (may be a subfolder of `file_tree.root_path` in multi-repo workspaces like `Documents/`).
+    pub vcs_repo_root: Option<PathBuf>,
+    /// True when the probed directory is not itself a repository yet contains child repositories,
+    /// so outer initialization is withheld to prevent embedded repositories.
+    pub vcs_has_nested_repos: bool,
+    /// Optional explicit directory pinned for the History tab (set when choosing "History" from
+    /// a sidebar context menu on a subfolder repo; cleared when switching tabs or root folder).
+    pub vcs_selected_dir: Option<PathBuf>,
+    /// Cached current VCS branch/bookmark name for the active repository.
     pub vcs_branch: String,
-    /// Cached recent VCS history entries for the active root folder.
+    /// Cached recent VCS history entries for the active repository.
     pub vcs_commits: Vec<zee_core::vcs::VcsCommitItem>,
     pub file_tree: FileTree,
     pub outline_nodes: Vec<OutlineNode>,
@@ -132,6 +141,9 @@ impl Workspace {
             sidebar_visible,
             sidebar_tab: SidebarTab::Files,
             vcs_is_repo: false,
+            vcs_repo_root: None,
+            vcs_has_nested_repos: false,
+            vcs_selected_dir: None,
             vcs_branch: String::new(),
             vcs_commits: Vec::new(),
             file_tree,
@@ -496,6 +508,9 @@ impl Workspace {
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
         self.vcs_is_repo = false;
+        self.vcs_repo_root = None;
+        self.vcs_has_nested_repos = false;
+        self.vcs_selected_dir = None;
         self.vcs_branch.clear();
         self.vcs_commits.clear();
     }
@@ -508,7 +523,36 @@ impl Workspace {
         self.has_custom_root = true;
         self.sidebar_visible = true;
         self.sidebar_tab = SidebarTab::Files;
+        self.vcs_selected_dir = None;
         self.set_vcs_status(vcs_status);
+    }
+
+    /// Resolves which directory the `History` tab should probe for VCS status.
+    ///
+    /// Priority:
+    /// 1. Explicit `vcs_selected_dir` (e.g., user right-clicked a subfolder repo and chose History).
+    /// 2. Parent directory of the active editor file when it lies inside `file_tree.root_path`
+    ///    (enables automatic multi-repo History tracking when opening a parent folder like `Documents/`).
+    /// 3. Fallback to `file_tree.root_path`.
+    pub fn active_vcs_probe_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.vcs_selected_dir {
+            if dir.is_dir() {
+                return dir.clone();
+            }
+        }
+        if let Some(parent) = self
+            .active_editor()
+            .and_then(|e| e.path.as_deref())
+            .and_then(|p| p.parent())
+        {
+            if !parent.as_os_str().is_empty()
+                && parent.is_dir()
+                && parent.starts_with(&self.file_tree.root_path)
+            {
+                return parent.to_path_buf();
+            }
+        }
+        self.file_tree.root_path.clone()
     }
 
     /// Returns `true` whenever a `vcs_provider` Lua plugin is installed so the sidebar `History`
@@ -517,14 +561,21 @@ impl Workspace {
         self.plugin_manager.has_vcs_provider()
     }
 
-    /// Updates cached VCS side-panel metadata (`is_repo`, branch name, commit history)
-    /// produced on the background executor so `SidebarView` stays completely non-blocking.
+    /// Updates cached VCS side-panel metadata (`is_repo`, `repo_root`, `has_nested_repos`, branch,
+    /// commit history) produced on the background executor so `SidebarView` stays non-blocking.
     pub fn set_vcs_status(&mut self, status: zee_core::vcs::VcsStatus) {
         self.vcs_is_repo = status.is_repo;
+        self.vcs_has_nested_repos = status.has_nested_repos;
         if status.is_repo {
+            self.vcs_repo_root = if !status.repo_root.is_empty() {
+                Some(PathBuf::from(&status.repo_root))
+            } else {
+                Some(self.file_tree.root_path.clone())
+            };
             self.vcs_branch = status.branch;
             self.vcs_commits = status.commits;
         } else {
+            self.vcs_repo_root = None;
             self.vcs_branch.clear();
             self.vcs_commits.clear();
         }
@@ -3868,6 +3919,7 @@ mod tests {
                 time_ago: "1 min ago".to_string(),
                 message: "Initial".to_string(),
             }],
+            ..Default::default()
         };
         assert!(cache.apply_result(key1.clone(), gen1, repo_status.clone()));
         assert_eq!(cache.status_for(&key1), repo_status);
@@ -5001,6 +5053,7 @@ mod tests {
             is_repo: true,
             branch: "main".to_string(),
             commits: Vec::new(),
+            ..Default::default()
         });
         assert!(!ws.should_show_vcs_history_tab());
 
@@ -5036,6 +5089,7 @@ mod tests {
             is_repo: true,
             branch: "main".to_string(),
             commits: Vec::new(),
+            ..Default::default()
         });
         assert!(ws.should_show_vcs_history_tab());
         assert_eq!(ws.sidebar_tab, SidebarTab::History);
@@ -5152,6 +5206,7 @@ mod tests {
             is_repo: true,
             branch: "main".to_string(),
             commits: vec![sample_commit.clone()],
+            ..Default::default()
         });
         assert!(ws.vcs_is_repo);
         assert_eq!(ws.vcs_branch, "main");
@@ -5239,7 +5294,7 @@ mod tests {
         );
         let window_view_src = include_str!("window_view.rs").replace("\r\n", "\n");
         assert!(
-            window_view_src.contains("action_id == \"init_snapshot\" && (!is_root || !has_custom_root || is_repo)"),
+            window_view_src.contains("action_id == \"init_snapshot\" && (!is_root || !is_workspace_root || !has_custom_root || is_repo || has_nested_repos)"),
             "WindowView::execute_vcs_action must guard init_snapshot against subfolder/home/nested repo execution"
         );
 
@@ -5254,6 +5309,7 @@ mod tests {
                 time_ago: "now".to_string(),
                 message: "msg".to_string(),
             }],
+            ..Default::default()
         });
         ws.sidebar_tab = SidebarTab::History;
         let new_root = std::env::temp_dir();
@@ -5294,6 +5350,7 @@ mod tests {
                 time_ago: "just now".to_string(),
                 message: "Initial".to_string(),
             }],
+            ..Default::default()
         };
         let mut ws = Workspace::new(Config::default());
         ws.apply_loaded_folder(tree, status.clone());
@@ -5361,10 +5418,69 @@ mod tests {
             .expect("toggle_outline_node must follow open_context_menu");
         let ctx_menu_section = &sidebar_src[ctx_menu_start..toggle_outline_start];
         assert!(
-            ctx_menu_section.contains("vcs.vcs_status(&root_for_bg")
+            ctx_menu_section.contains("vcs.vcs_status(&probe_dir")
                 && ctx_menu_section.contains("w.set_vcs_status(status)"),
-            "SidebarView::open_context_menu must probe live vcs_status asynchronously and sync Workspace"
+            "SidebarView::open_context_menu must probe live vcs_status from probe_dir asynchronously and sync Workspace"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_multi_repo_parent_folder_history_tracking_and_nested_init_guard() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "zee_test_multi_repo_parent_{}",
+            std::process::id()
+        ));
+        let blog_dir = temp_dir.join("blog-drafts");
+        let notes_dir = temp_dir.join("notes");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&blog_dir).unwrap();
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let blog_file = blog_dir.join("post1.md");
+        let notes_file = notes_dir.join("todo.md");
+        std::fs::write(&blog_file, "# Post 1\n").unwrap();
+        std::fs::write(&notes_file, "# Todo\n").unwrap();
+
+        let mut ws = Workspace::new_with_root(Config::default(), Some(temp_dir.clone()));
+
+        // 1. With no file open, active_vcs_probe_dir falls back to workspace root (`Documents/`)
+        assert_eq!(ws.active_vcs_probe_dir(), temp_dir);
+
+        // 2. Opening a file inside `blog-drafts/` shifts active_vcs_probe_dir to `blog-drafts/`
+        ws.add_editor(Editor::from_file(&blog_file).unwrap());
+        assert_eq!(ws.active_vcs_probe_dir(), blog_dir);
+
+        // 3. Opening a file inside `notes/` shifts active_vcs_probe_dir to `notes/`
+        ws.add_editor(Editor::from_file(&notes_file).unwrap());
+        assert_eq!(ws.active_vcs_probe_dir(), notes_dir);
+
+        // 4. Explicit sidebar-selected repo (`vcs_selected_dir`) overrides active editor folder
+        ws.vcs_selected_dir = Some(blog_dir.clone());
+        assert_eq!(ws.active_vcs_probe_dir(), blog_dir);
+
+        // 5. set_vcs_status stores `vcs_repo_root` and `vcs_has_nested_repos` accurately
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            repo_root: blog_dir.to_string_lossy().into_owned(),
+            has_nested_repos: false,
+            branch: "main".to_string(),
+            commits: Vec::new(),
+        });
+        assert!(ws.vcs_is_repo);
+        assert_eq!(ws.vcs_repo_root, Some(blog_dir.clone()));
+        assert!(!ws.vcs_has_nested_repos);
+
+        ws.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: false,
+            repo_root: String::new(),
+            has_nested_repos: true,
+            branch: String::new(),
+            commits: Vec::new(),
+        });
+        assert!(!ws.vcs_is_repo);
+        assert!(ws.vcs_repo_root.is_none());
+        assert!(ws.vcs_has_nested_repos);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

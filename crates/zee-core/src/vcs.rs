@@ -5,12 +5,25 @@
 //! Zee itself intentionally contains **no** VCS-specific implementation (no hardcoded Git,
 //! Jujutsu, Mercurial, or Pijul commands). Any version control system is supplied by a
 //! Lua plugin declaring `capabilities.vcs_provider = true` in `plugin.toml` and implementing:
-//! - `vcs_status(root, max_commits)` -> `{ is_repo, branch, commits }`
+//! - `vcs_status(root, max_commits)` -> `{ is_repo, repo_root, has_nested_repos, branch, commits }`
 //! - `vcs_commit_details(root, hash)` -> `string`
 //! - `vcs_actions(ctx)` -> `[{ id, label }, ...]`
 //! - `vcs_run(action_id, ctx)` -> `{ title, message, refresh_tree, reload_buffers, open_history }`
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Compares two filesystem paths by identity, resolving symlinks when both exist
+/// (e.g. `/var/...` vs `/private/var/...` on macOS).
+pub fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
 
 /// A single history entry returned by a `vcs_provider` plugin.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +38,14 @@ pub struct VcsCommitItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VcsStatus {
     pub is_repo: bool,
+    /// Resolved top-level repository root directory when `is_repo == true` (may be a subfolder
+    /// of the workspace root when a parent directory containing multiple repositories is opened).
+    #[serde(default)]
+    pub repo_root: String,
+    /// True when `is_repo == false` yet child subdirectories already contain repositories,
+    /// indicating outer initialization should be withheld to avoid embedded repositories.
+    #[serde(default)]
+    pub has_nested_repos: bool,
     pub branch: String,
     pub commits: Vec<VcsCommitItem>,
 }

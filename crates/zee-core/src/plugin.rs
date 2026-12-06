@@ -243,6 +243,29 @@ impl LuaPlugin {
         })?;
         zee_table.set("basename", basename_fn)?;
 
+        let list_dir_fn = lua.create_function(|lua_ctx, path: String| {
+            let tbl = lua_ctx.create_table()?;
+            if let Ok(entries) = fs::read_dir(&path) {
+                let mut idx = 1usize;
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    let name = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned();
+                    let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                    let item = lua_ctx.create_table()?;
+                    item.set("name", name)?;
+                    item.set("path", entry_path.to_string_lossy().into_owned())?;
+                    item.set("is_dir", is_dir)?;
+                    tbl.set(idx, item)?;
+                    idx += 1;
+                }
+            }
+            Ok(tbl)
+        })?;
+        zee_table.set("list_dir", list_dir_fn)?;
+
         let now_fn = lua.create_function(|_, ()| {
             Ok(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string())
         })?;
@@ -295,6 +318,8 @@ impl LuaPlugin {
         let root_str = root.to_string_lossy().into_owned();
         let res: mlua::Table = func.call((root_str, max_commits))?;
         let is_repo: bool = res.get("is_repo").unwrap_or(false);
+        let repo_root: String = res.get("repo_root").unwrap_or_default();
+        let has_nested_repos: bool = res.get("has_nested_repos").unwrap_or(false);
         let branch: String = res.get("branch").unwrap_or_default();
         let mut commits = Vec::new();
         if let Ok(commits_tbl) = res.get::<_, mlua::Table>("commits") {
@@ -311,6 +336,8 @@ impl LuaPlugin {
         }
         Ok(VcsStatus {
             is_repo,
+            repo_root,
+            has_nested_repos,
             branch,
             commits,
         })
@@ -2276,6 +2303,91 @@ new = "Nova"
         assert!(st_merged.commits.len() >= 3);
         assert_eq!(fs::read_to_string(&note_path).unwrap(), "# Hello Draft\n");
 
+        // 7. Multi-repo parent folder scenario (`Documents/` containing `blog-drafts/.git`,
+        //    `notes/.git`, and uninitialized `scratch/`):
+        let docs_dir = std::env::temp_dir().join(format!(
+            "zee_test_multi_repo_e2e_{}",
+            std::process::id()
+        ));
+        let blog_dir = docs_dir.join("blog-drafts");
+        let blog_sub = blog_dir.join("posts");
+        let notes_dir = docs_dir.join("notes");
+        let scratch_dir = docs_dir.join("scratch");
+        let _ = fs::remove_dir_all(&docs_dir);
+        fs::create_dir_all(&blog_sub).unwrap();
+        fs::create_dir_all(&notes_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+        let blog_post = blog_sub.join("hello.md");
+        let notes_file = notes_dir.join("todo.md");
+        fs::write(&blog_post, "# Blog\n").unwrap();
+        fs::write(&notes_file, "# Notes\n").unwrap();
+
+        // Initialize `blog-drafts` and `notes` as separate Git repos
+        let init_blog = VcsActionContext {
+            root: blog_dir.to_string_lossy().into_owned(),
+            target_path: blog_dir.to_string_lossy().into_owned(),
+            is_root: true,
+            is_dir: true,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "ja".to_string(),
+        };
+        assert!(vcs.vcs_run("init_snapshot", &init_blog).unwrap().refresh_tree);
+        let init_notes = VcsActionContext {
+            root: notes_dir.to_string_lossy().into_owned(),
+            target_path: notes_dir.to_string_lossy().into_owned(),
+            is_root: true,
+            is_dir: true,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "ja".to_string(),
+        };
+        assert!(vcs.vcs_run("init_snapshot", &init_notes).unwrap().refresh_tree);
+
+        // Parent `Documents/` itself is NOT a repo, reports `has_nested_repos == true`, and refuses `init_snapshot`
+        let docs_st = vcs.vcs_status(&docs_dir, 20).unwrap();
+        assert!(!docs_st.is_repo);
+        assert!(docs_st.has_nested_repos, "Parent folder with child .git repos must report has_nested_repos=true");
+        let docs_ctx = VcsActionContext {
+            root: docs_dir.to_string_lossy().into_owned(),
+            target_path: docs_dir.to_string_lossy().into_owned(),
+            is_root: true,
+            is_dir: true,
+            has_custom_root: true,
+            is_repo: false,
+            lang: "ja".to_string(),
+        };
+        assert!(
+            vcs.vcs_actions(&docs_ctx).unwrap().is_empty(),
+            "Parent folder containing child .git repos must NOT offer outer git init"
+        );
+        let docs_init_refused = vcs.vcs_run("init_snapshot", &docs_ctx).unwrap();
+        assert!(!docs_init_refused.refresh_tree);
+        assert!(!docs_dir.join(".git").exists(), "Outer .git must NOT be created in Documents/");
+
+        // Probing nested subdir `Documents/blog-drafts/posts` resolves `repo_root` up to `blog-drafts`
+        let blog_sub_st = vcs.vcs_status(&blog_sub, 20).unwrap();
+        assert!(blog_sub_st.is_repo);
+        assert!(crate::vcs::paths_refer_to_same_dir(
+            Path::new(&blog_sub_st.repo_root),
+            &blog_dir
+        ));
+        let notes_st = vcs.vcs_status(&notes_dir, 20).unwrap();
+        assert!(notes_st.is_repo);
+        assert!(crate::vcs::paths_refer_to_same_dir(
+            Path::new(&notes_st.repo_root),
+            &notes_dir
+        ));
+
+        // Snapshot on `blog-drafts` tags title with `[blog-drafts]` and leaves `notes` untouched
+        fs::write(&blog_post, "# Blog v2\n").unwrap();
+        let blog_snap = vcs.vcs_run("snapshot", &VcsActionContext { is_repo: true, ..init_blog }).unwrap();
+        assert!(blog_snap.refresh_tree);
+        assert!(blog_snap.title.contains("[blog-drafts]"));
+        assert_eq!(vcs.vcs_status(&blog_dir, 20).unwrap().commits.len(), 2);
+        assert_eq!(vcs.vcs_status(&notes_dir, 20).unwrap().commits.len(), 1);
+
+        let _ = fs::remove_dir_all(&docs_dir);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -2357,6 +2469,13 @@ function M.vcs_status(root, max_commits)
     local content = zee.read_file(nested_file)
     local rel = zee.rel_path(root, nested_file):gsub("\\", "/")
     local base = zee.basename(nested_file)
+    local entries = zee.list_dir(root)
+    local has_nested_entry = false
+    for _, e in ipairs(entries) do
+        if e.name == "nested" and e.is_dir then
+            has_nested_entry = true
+        end
+    end
     local ok_all = (missing == nil)
         and (not bad_exec.ok)
         and (ts:match("^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d$") ~= nil)
@@ -2364,6 +2483,7 @@ function M.vcs_status(root, max_commits)
         and (rel == "nested/hello.txt")
         and (base == "hello.txt")
         and zee.path_exists(nested_file)
+        and has_nested_entry
     return {
         is_repo = ok_all,
         branch = ok_all and "verified" or "failed",

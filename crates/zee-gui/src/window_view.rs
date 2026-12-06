@@ -453,7 +453,8 @@ impl WindowView {
                             w.close_editor(idx);
                             cx.notify();
                         });
-                        Self::close_window_if_empty(this.window_handle, &this.workspace, None, cx);
+                        // Keep the window open even when closing its last tab (per app_specs.md).
+                        this.update_native_menus(cx);
                     }
                 }
                 TabBarEvent::TogglePin(idx) => {
@@ -853,11 +854,8 @@ impl WindowView {
                         this.continue_close_window(cx);
                         return;
                     }
-                    if intent == UnsavedChangesIntent::CloseTab
-                        && Self::close_window_if_empty(this.window_handle, &this.workspace, None, cx)
-                    {
-                        return;
-                    }
+                    // Keep the window open even when discarding & closing its last tab (CloseTab).
+                    this.update_native_menus(cx);
                     
                     cx.spawn(move |_, cx: &mut AsyncApp| {
                         let cx = cx.clone();
@@ -1360,6 +1358,15 @@ impl WindowView {
     fn handle_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.read(cx);
         if workspace.editors.is_empty() {
+            // Window is already empty (0 tabs): a second Cmd+W / Ctrl+W closes the window.
+            if cx.windows().len() <= 1 {
+                let ws_entity = self.workspace.clone();
+                let state = crate::app::window_bounds_to_state(window.window_bounds());
+                crate::app::persist_session_on_exit_or_last_close(
+                    Some((window.window_handle(), &ws_entity, Some(state))),
+                    cx,
+                );
+            }
             window.remove_window();
             return;
         }
@@ -1381,7 +1388,8 @@ impl WindowView {
                 w.close_active_editor();
                 cx.notify();
             });
-            Self::close_window_if_empty(self.window_handle, &self.workspace, Some(window), cx);
+            // Keep the window open even when closing its last tab (per app_specs.md).
+            self.update_native_menus(cx);
         }
     }
 
@@ -1838,8 +1846,6 @@ impl WindowView {
                 None,
                 cx,
             );
-        } else {
-            Self::close_window_if_empty(self.window_handle, &self.workspace, None, cx);
         }
         self.update_native_menus(cx);
     }
@@ -3471,12 +3477,8 @@ impl WindowView {
                                         w.close_editor(tab_index);
                                         cx.notify();
                                     });
-                                    Self::close_window_if_empty(
-                                        this.window_handle,
-                                        &this.workspace,
-                                        None,
-                                        cx,
-                                    );
+                                    // Keep the window open even when closing its last tab.
+                                    this.update_native_menus(cx);
                                 }
                             }),
                         ))

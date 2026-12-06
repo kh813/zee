@@ -381,6 +381,14 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         });
     });
 
+    // Safety net for OS-level quit paths (macOS Dock -> Quit, Cmd+Tab -> Q, system logout)
+    // that bypass the Quit/Exit action: persist all open windows before termination.
+    app.on_app_quit(|cx| {
+        persist_session_on_exit_or_last_close(None, cx);
+        async {}
+    })
+    .detach();
+
     #[cfg(not(target_os = "macos"))]
     app.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
@@ -531,22 +539,32 @@ pub fn window_state_to_bounds(state: &zee_core::window_state::WindowState) -> Wi
     }
 }
 
-pub fn is_bounds_on_any_display(bounds: Bounds<Pixels>, cx: &App) -> bool {
+pub fn find_display_id_for_bounds(bounds: Bounds<Pixels>, cx: &App) -> Option<DisplayId> {
     let displays = cx.displays();
-    if displays.is_empty() {
-        return true;
-    }
+    let mut best: Option<(DisplayId, f32)> = None;
     for display in displays {
         let db = display.bounds();
         let intersect_x = bounds.origin.x.max(db.origin.x);
         let intersect_y = bounds.origin.y.max(db.origin.y);
-        let intersect_w = (bounds.origin.x + bounds.size.width).min(db.origin.x + db.size.width) - intersect_x;
-        let intersect_h = (bounds.origin.y + bounds.size.height).min(db.origin.y + db.size.height) - intersect_y;
-        if intersect_w >= px(100.0) && intersect_h >= px(100.0) {
-            return true;
+        let intersect_w =
+            ((bounds.origin.x + bounds.size.width).min(db.origin.x + db.size.width) - intersect_x) / px(1.0);
+        let intersect_h =
+            ((bounds.origin.y + bounds.size.height).min(db.origin.y + db.size.height) - intersect_y) / px(1.0);
+        if intersect_w >= 100.0 && intersect_h >= 100.0 {
+            let area = intersect_w * intersect_h;
+            if best.map(|(_, a)| area > a).unwrap_or(true) {
+                best = Some((display.id(), area));
+            }
         }
     }
-    false
+    best.map(|(id, _)| id)
+}
+
+pub fn is_bounds_on_any_display(bounds: Bounds<Pixels>, cx: &App) -> bool {
+    if cx.displays().is_empty() {
+        return true;
+    }
+    find_display_id_for_bounds(bounds, cx).is_some()
 }
 
 pub fn default_window_options(cx: &App) -> WindowOptions {
@@ -713,6 +731,29 @@ pub fn open_window_with_editor(
     .expect("Failed to open torn-off window");
 }
 
+/// Merges front-to-back visible window order (`window_stack`) with the complete set of open
+/// windows (`all_windows`) so minimized, hidden, or other-Space windows (which macOS
+/// `[NSApplication orderedWindows]` omits) are never dropped when capturing multi-window sessions.
+pub fn merge_window_handle_order<T: std::marker::Copy + PartialEq>(
+    stacked: Option<Vec<T>>,
+    all_windows: Vec<T>,
+) -> Vec<T> {
+    let mut merged = Vec::with_capacity(all_windows.len());
+    if let Some(stack) = stacked {
+        for h in stack {
+            if !merged.contains(&h) {
+                merged.push(h);
+            }
+        }
+    }
+    for h in all_windows {
+        if !merged.contains(&h) {
+            merged.push(h);
+        }
+    }
+    merged
+}
+
 /// Capture all open Zee windows into per-window session snapshots.
 /// Pass `current_window` when called from inside an active window update callback
 /// so that window is read directly without re-entering `update_window`.
@@ -724,7 +765,7 @@ pub fn capture_all_windows_sessions(
     )>,
     cx: &mut App,
 ) -> Vec<zee_core::session::WindowSession> {
-    let handles = cx.window_stack().unwrap_or_else(|| cx.windows());
+    let handles = merge_window_handle_order(cx.window_stack(), cx.windows());
     let mut windows = Vec::with_capacity(handles.len());
 
     for hw in handles {
@@ -901,9 +942,10 @@ pub fn prepare_startup_session(
         })
         .collect();
 
-    let has_restorable = windows.iter().any(|w| {
-        w.root_folder.is_some() || w.files.iter().any(has_restorable_file)
-    });
+    let has_restorable = windows.len() > 1
+        || windows.iter().any(|w| {
+            w.root_folder.is_some() || w.files.iter().any(has_restorable_file)
+        });
 
     if has_restorable {
         Some(zee_core::session::UpdateSession::from_windows(windows))
@@ -1045,7 +1087,10 @@ pub fn restore_session_windows(session: zee_core::session::UpdateSession, config
     let theme_to_use = resolve_theme(&config, cx.window_appearance());
     let all_windows = session.all_windows();
 
-    for win_session in all_windows {
+    // `capture_all_windows_sessions` stores windows front-to-back (index 0 = active frontmost
+    // window). Restore in reverse (back-to-front) so the previously frontmost window ends up
+    // cleanly focused on top across multi-window restarts.
+    for win_session in all_windows.into_iter().rev() {
         let config_clone = config.clone();
         let i18n_clone = i18n.clone();
         let theme_clone = theme_to_use.clone();
@@ -1055,6 +1100,7 @@ pub fn restore_session_windows(session: zee_core::session::UpdateSession, config
             if is_bounds_on_any_display(wb.get_bounds(), cx) {
                 WindowOptions {
                     window_bounds: Some(wb),
+                    display_id: find_display_id_for_bounds(wb.get_bounds(), cx),
                     ..Default::default()
                 }
             } else {

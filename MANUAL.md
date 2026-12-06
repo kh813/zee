@@ -164,7 +164,7 @@ In the desktop GUI, hold the `Alt` key (`Option` on macOS) while dragging the mo
 | Reload File / ファイル再読み込み | `⌘Shift+R` | `Ctrl+Shift+R` |
 | Save / 保存 | `⌘S` | `Ctrl+S` |
 | Save As / 名前を付けて保存 | `⌘Shift+S` | `Ctrl+Shift+S` |
-| Close Tab / タブを閉じる | `⌘W` | `Ctrl+W` |
+| Close Tab / タブを閉じる (最後のタブを閉じてもウィンドウは維持；空ウィンドウで再実行するとウィンドウを閉じる) | `⌘W` | `Ctrl+W` |
 | Quit / 終了 | `⌘Q` | `Ctrl+Q` |
 
 ### Edit Menu / 編集操作
@@ -271,8 +271,9 @@ sidebar = false
 sidebar_position = "right"
 
 # Startup window & folder behavior (GUI) / 起動時のウィンドウ・フォルダ設定（GUI）
-# startup_window: "new" (New File, default) or "previous" (Previous Files)
+# startup_window: "new" (New File, default) or "previous" (Restore all previously open windows & tabs / 前回の複数ウィンドウ・全タブを復元)
 # startup_folder: "previous" (Previous Folder, default) or "home" (Home Directory)
+# Note: Auto-update restarts always restore all open windows (including minimized / other-Space windows) regardless of startup_window.
 startup_window = "new"
 startup_folder = "previous"
 

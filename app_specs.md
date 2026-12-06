@@ -403,6 +403,7 @@ Line Ending ▶  ✓ LF
 - **Visual**: active tab highlighted with theme accent + bold; inactive tabs dimmed
 - Each tab shows `[+]` prefix for unsaved changes, `[RO]` for read-only
 - Close button `×` visible on each tab; middle-click also closes
+- **Closing the last tab (GUI)**: Closing the last remaining tab in a window (whether unmodified, saved via Save, or discarded via "Don't Save" in the Unsaved Changes dialog, via `×`, tab context menu, or `⌘W`/`Ctrl+W`) removes the tab and **keeps the window open** (displaying the empty workspace with sidebar and menus intact). Pressing `⌘W`/`Ctrl+W` again on an already-empty window (0 tabs), or clicking the OS window close button, closes the window.
 - Scrollable horizontally if tabs exceed screen width (scroll arrows `<` `>` appear at edges when needed; `Ctrl+Tab` always scrolls to keep the active tab visible)
 - **Keyboard**: `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle
 
@@ -780,6 +781,12 @@ In-window menu item clicked (Windows/Linux)
   - Only process files that can be read as text.
   - Ignore non-file drops (e.g., text snippets, images) or show a non-intrusive error message if a file cannot be opened.
   - Ensure the drag-and-drop operation does not interrupt any ongoing modal dialogs unless the dialog is dismissed.
+
+### Multi-Window Session Persistence & Restoration (GUI)
+
+- **All Open Windows Captured**: On graceful quit (`⌘Q`/`Ctrl+Q`, OS-level Dock/application quit via `on_app_quit`, or closing the last window) and on auto-update restart, Zee captures **every open window** — including visible, minimized, hidden, and other-Space windows — preserving each window's open tabs, active tab, pinned state, cursor/scroll positions, sidebar folder/expanded tree, bounds/display, and front-to-back stacking order.
+- **Auto-Update Restart**: Always saves and restores **all open windows** via `update_session.json`, taking precedence over `startup_window` / `startup_folder` preferences.
+- **Normal Quit & Relaunch**: Saves all open windows to `gui_session.json` respecting `startup_window` / `startup_folder`. When `startup_window = "previous"`, relaunching Zee restores **all previously open windows** in their original stacking order and monitor/position bounds.
 
 ### Default Window Size
 

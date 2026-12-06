@@ -5484,6 +5484,125 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_closing_last_tab_keeps_window_open_across_all_close_paths() {
+        // 1. Workspace state: closing the sole modified/unmodified tab empties editors cleanly
+        let mut ws = Workspace::new(Config::default());
+        assert_eq!(ws.editors.len(), 1);
+        ws.active_editor_mut().unwrap().insert(0, "unsaved draft");
+        assert!(ws.active_editor().unwrap().is_modified());
+        ws.close_active_editor();
+        assert!(ws.editors.is_empty());
+
+        // 2. Structural regression guards: NO tab-close path in window_view.rs may call
+        //    `close_window_if_empty` when closing the last tab (window must stay open).
+        let src = include_str!("window_view.rs").replace("\r\n", "\n");
+
+        // 2a. DialogEvent::DontSave(CloseTab) must keep the window open
+        let dont_save_start = src
+            .find("DialogEvent::DontSave(intent) => {")
+            .expect("DialogEvent::DontSave must exist");
+        let export_start = src[dont_save_start..]
+            .find("DialogEvent::ExportConfig => {")
+            .map(|o| dont_save_start + o)
+            .expect("DialogEvent::ExportConfig must follow DialogEvent::DontSave");
+        assert!(
+            !src[dont_save_start..export_start].contains("close_window_if_empty"),
+            "DialogEvent::DontSave(CloseTab) must NOT close the window when discarding the last tab"
+        );
+
+        // 2b. TabBarEvent::Close must keep the window open
+        let tb_close_start = src
+            .find("TabBarEvent::Close(idx) => {")
+            .expect("TabBarEvent::Close must exist");
+        let tb_pin_start = src[tb_close_start..]
+            .find("TabBarEvent::TogglePin(idx) => {")
+            .map(|o| tb_close_start + o)
+            .expect("TabBarEvent::TogglePin must follow TabBarEvent::Close");
+        assert!(
+            !src[tb_close_start..tb_pin_start].contains("close_window_if_empty"),
+            "TabBarEvent::Close must NOT close the window when closing the last tab"
+        );
+
+        // 2c. handle_close_tab (Cmd+W / Ctrl+W) must keep the window open when closing a tab
+        let close_tab_start = src
+            .find("fn handle_close_tab(")
+            .expect("handle_close_tab must exist");
+        let close_win_helper_start = src[close_tab_start..]
+            .find("fn close_window_if_empty(")
+            .map(|o| close_tab_start + o)
+            .expect("close_window_if_empty must follow handle_close_tab");
+        assert!(
+            !src[close_tab_start..close_win_helper_start].contains("close_window_if_empty"),
+            "handle_close_tab must NOT close the window when closing the last tab"
+        );
+
+        // 2d. close_tab_batch must keep the window open
+        let batch_start = src
+            .find("fn close_tab_batch(")
+            .expect("close_tab_batch must exist");
+        let move_new_win_start = src[batch_start..]
+            .find("fn handle_move_tab_to_new_window(")
+            .map(|o| batch_start + o)
+            .expect("handle_move_tab_to_new_window must follow close_tab_batch");
+        assert!(
+            !src[batch_start..move_new_win_start].contains("close_window_if_empty"),
+            "close_tab_batch must NOT close the window when closing tabs"
+        );
+    }
+
+    #[test]
+    fn test_multi_window_capture_merge_order_and_restore_guarantees() {
+        // 1. merge_window_handle_order keeps visible z-order AND includes minimized/other-Space windows
+        assert_eq!(
+            crate::app::merge_window_handle_order(Some(vec![2, 1]), vec![1, 2, 3, 4]),
+            vec![2, 1, 3, 4]
+        );
+        assert_eq!(
+            crate::app::merge_window_handle_order(None, vec![10, 20]),
+            vec![10, 20]
+        );
+        assert_eq!(
+            crate::app::merge_window_handle_order(Some(vec![3, 3, 1]), vec![1, 2, 3]),
+            vec![3, 1, 2]
+        );
+
+        // 2. prepare_startup_session with startup_window="previous" preserves multi-window layouts
+        //    even when windows only hold empty/untitled buffers.
+        let mut cfg = Config::default();
+        cfg.startup_window = "previous".to_string();
+        cfg.startup_folder = "home".to_string();
+        let make_empty_win = || zee_core::session::WindowSession {
+            files: vec![],
+            active_index: 0,
+            root_folder: None,
+            expanded_folders: vec![],
+            sidebar_visible: false,
+            sidebar_tab: "files".to_string(),
+            window_state: None,
+        };
+        let two_empty = zee_core::session::UpdateSession::from_windows(vec![
+            make_empty_win(),
+            make_empty_win(),
+        ]);
+        let prepared = crate::app::prepare_startup_session(two_empty, &cfg)
+            .expect("Two open windows must still restore when startup_window=previous");
+        assert_eq!(prepared.all_windows().len(), 2);
+
+        // 3. Structural guards in app.rs:
+        //    - on_app_quit persists session on OS-level quit (Dock Quit / Cmd+Tab+Q / logout)
+        //    - capture_all_windows_sessions merges window_stack() with cx.windows()
+        //    - restore_session_windows opens back-to-front (.rev()) and restores display_id
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        assert!(
+            app_src.contains("app.on_app_quit(")
+                && app_src.contains("merge_window_handle_order(cx.window_stack(), cx.windows())")
+                && app_src.contains("all_windows.into_iter().rev()")
+                && app_src.contains("display_id: find_display_id_for_bounds("),
+            "app.rs must persist all windows on OS quit, merge window_stack+windows, and restore back-to-front with display_id"
+        );
+    }
 }
 
 

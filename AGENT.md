@@ -81,6 +81,8 @@ gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_linux_gui=tr
 
 ### Self-Update & Session Preservation
 - Both CLI and GUI must automatically preserve buffer state (all open files, dirty/unsaved scratch content, cursor positions, scroll rows, active tab, sidebar tree) into `UpdateSession` before self-updating.
+- **Multi-Window GUI Session Preservation**: On both auto-update restart and normal application quit (`Quit`/`Exit`, OS `on_app_quit`, or closing the last window), GUI must capture **every open window** (merging `cx.window_stack()` with `cx.windows()` so minimized/other-Space windows are never dropped) and restore all windows back-to-front so the previously frontmost window stays on top (always on update restart; and on normal relaunch when `startup_window = "previous"`).
+- **Last-Tab Close Keeps Window Open (GUI)**: Closing the last tab in a window (clean, saved, or discarded via "Don't Save") must close the tab while **keeping the window open**. Only pressing `Cmd+W`/`Ctrl+W` when 0 tabs are open, dragging a window's sole tab into another window, or clicking the OS window close button should close the window.
 - Upon relaunch, the application must automatically restore all buffers and UI state.
 - CLI must use in-place `exec` (Unix) or spawn (Windows) to automatically restart within the same terminal session.
 

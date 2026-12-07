@@ -289,6 +289,7 @@ impl SingleLineInput {
             self.selection_anchor = None;
             return true;
         }
+        self.selection_anchor = None;
         if self.cursor == 0 {
             return false;
         }
@@ -308,6 +309,7 @@ impl SingleLineInput {
             self.selection_anchor = None;
             return true;
         }
+        self.selection_anchor = None;
         if self.cursor >= self.text.len() {
             return false;
         }
@@ -323,6 +325,9 @@ impl SingleLineInput {
                 self.selection_anchor = Some(self.cursor);
             }
             self.cursor = self.prev_char_boundary(self.cursor);
+            if self.selection_anchor == Some(self.cursor) {
+                self.selection_anchor = None;
+            }
         } else if let Some(sel) = self.selection_range() {
             self.cursor = sel.start;
             self.selection_anchor = None;
@@ -339,6 +344,9 @@ impl SingleLineInput {
                 self.selection_anchor = Some(self.cursor);
             }
             self.cursor = self.next_char_boundary(self.cursor);
+            if self.selection_anchor == Some(self.cursor) {
+                self.selection_anchor = None;
+            }
         } else if let Some(sel) = self.selection_range() {
             self.cursor = sel.end;
             self.selection_anchor = None;
@@ -358,6 +366,9 @@ impl SingleLineInput {
             self.selection_anchor = None;
         }
         self.cursor = 0;
+        if self.selection_anchor == Some(self.cursor) {
+            self.selection_anchor = None;
+        }
     }
 
     pub fn move_end(&mut self, extend_selection: bool) {
@@ -370,6 +381,9 @@ impl SingleLineInput {
             self.selection_anchor = None;
         }
         self.cursor = self.text.len();
+        if self.selection_anchor == Some(self.cursor) {
+            self.selection_anchor = None;
+        }
     }
 
     /// Returns the selected text if a selection exists, or the full text when non-empty.
@@ -670,5 +684,42 @@ mod tests {
     #[test]
     fn test_sanitize_single_line() {
         assert_eq!(sanitize_single_line("foo\r\nbar\nbaz\rqux"), "foo bar baz qux");
+    }
+
+    #[test]
+    fn test_collapsed_selection_anchor_cleared_prevents_oob_and_utf8_panic() {
+        // Case 1: Shift+Right at EOL followed by Backspace must not leave stale anchor past text.len()
+        let mut input = SingleLineInput::from_text("ab");
+        input.move_right(true);
+        assert_eq!(input.selection_range(), None);
+        assert!(input.backspace());
+        assert_eq!(input.text(), "a");
+        assert_eq!(input.selection_range(), None);
+        assert_eq!(input.selected_text(), None);
+
+        // Case 2: Shift+Right then Shift+Left before CJK char followed by Backspace must not
+        // leave a mid-UTF-8-char selection anchor
+        let mut utf8 = SingleLineInput::from_text("ab日");
+        utf8.move_home(false);
+        utf8.move_right(false);
+        utf8.move_right(false); // cursor = 2 (before '日')
+        utf8.move_right(true);
+        utf8.move_left(true); // collapsed back to 2
+        assert!(utf8.backspace());
+        assert_eq!(utf8.text(), "a日");
+        assert_eq!(utf8.selection_range(), None);
+        assert_eq!(utf8.selected_text(), None);
+
+        // Case 3: delete_forward with collapsed anchor followed by backspace
+        let mut del = SingleLineInput::from_text("ab日");
+        del.move_home(false);
+        del.move_right(false);
+        del.move_right(false);
+        del.move_right(true);
+        del.move_left(true);
+        assert!(del.delete_forward());
+        assert!(del.backspace());
+        assert_eq!(del.text(), "a");
+        assert_eq!(del.selection_range(), None);
     }
 }

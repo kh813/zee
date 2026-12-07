@@ -207,10 +207,16 @@ impl FileTree {
         if name.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, empty_msg));
         }
-        if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        if name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Name must not contain path separators or traversal segments",
+                "Name must not contain path separators, drive prefixes, or traversal segments",
             ));
         }
         Ok(())
@@ -227,10 +233,13 @@ impl FileTree {
             }
         }
         let target = parent.join(filename);
-        if target.exists() {
+        if std::fs::symlink_metadata(&target).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File already exists"));
         }
-        std::fs::File::create(&target)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
         self.ensure_expanded(&parent);
         self.refresh();
         Ok(target)
@@ -247,10 +256,10 @@ impl FileTree {
             }
         }
         let target = parent.join(folder_name);
-        if target.exists() {
+        if std::fs::symlink_metadata(&target).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Folder already exists"));
         }
-        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir(&target)?;
         self.ensure_expanded(&parent);
         self.refresh();
         Ok(target)
@@ -266,15 +275,15 @@ impl FileTree {
         if old == new_target {
             return Ok(new_target);
         }
-        if new_target.exists() {
-            // Allow case-only renames (e.g. `readme.md` -> `README.md`) on case-insensitive
-            // filesystems (macOS APFS, Windows NTFS), while still refusing to overwrite a
-            // genuinely different file on case-sensitive filesystems (Linux ext4).
+        if std::fs::symlink_metadata(&new_target).is_ok() {
+            // Allow case-only renames (including Unicode, e.g. `café.txt` -> `CAFÉ.txt`) on
+            // case-insensitive filesystems (macOS APFS, Windows NTFS), while refusing to overwrite
+            // a genuinely distinct file on case-sensitive filesystems (Linux ext4, case-sensitive NTFS).
             let is_same_file_case_rename = {
                 let case_diff = old
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|old_name| old_name != new_name && old_name.eq_ignore_ascii_case(new_name))
+                    .map(|old_name| old_name != new_name && old_name.to_lowercase() == new_name.to_lowercase())
                     .unwrap_or(false);
                 if !case_diff {
                     false
@@ -289,7 +298,13 @@ impl FileTree {
                     }
                     #[cfg(not(unix))]
                     {
-                        true
+                        // On Windows, `canonicalize` resolves via `GetFinalPathNameByHandleW` to the
+                        // exact on-disk casing; two distinct files in a case-sensitive NTFS directory
+                        // resolve to different canonical paths, whereas the same file matches.
+                        match (std::fs::canonicalize(old), std::fs::canonicalize(&new_target)) {
+                            (Ok(c1), Ok(c2)) => c1 == c2,
+                            _ => false,
+                        }
                     }
                 }
             };
@@ -305,13 +320,27 @@ impl FileTree {
         Ok(new_target)
     }
 
-    /// Delete a file or directory at `target_path`.
+    /// Delete a file, directory, or symlink at `target_path`.
     pub fn delete_item<P: AsRef<Path>>(&mut self, target_path: P) -> std::io::Result<()> {
         let target = target_path.as_ref();
-        if !target.exists() {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Target does not exist"));
-        }
-        if target.is_dir() {
+        let meta = std::fs::symlink_metadata(target).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "Target does not exist")
+        })?;
+        if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                if meta.file_type().is_symlink_dir() {
+                    std::fs::remove_dir(target)?;
+                } else {
+                    std::fs::remove_file(target)?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::remove_file(target)?;
+            }
+        } else if meta.is_dir() {
             std::fs::remove_dir_all(target)?;
         } else {
             std::fs::remove_file(target)?;
@@ -358,7 +387,10 @@ impl FileTree {
                     continue;
                 }
 
-                let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                let is_dir = entry
+                    .file_type()
+                    .map(|ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+                    .unwrap_or(false);
 
                 children.push(FileTreeNode {
                     name: file_name,
@@ -610,8 +642,8 @@ mod tests {
             .expect_err("Renaming onto a different existing file must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
 
-        // Path traversal and absolute path injection must be rejected with InvalidInput
-        for bad in ["../escape.txt", "/tmp/abs.txt", "sub/nested.txt", "..", "."] {
+        // Path traversal, drive prefix (`:`), and absolute path injection must be rejected with InvalidInput
+        for bad in ["../escape.txt", "/tmp/abs.txt", "sub/nested.txt", "D:evil.txt", "..", "."] {
             assert_eq!(
                 tree.create_file(&temp_dir, bad).unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput
@@ -624,6 +656,34 @@ mod tests {
                 tree.rename_item(&renamed, bad).unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput
             );
+        }
+
+        // Symlink handling on Unix: dir symlink is a dir, broken symlink blocks create & can be deleted
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_sub = temp_dir.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            let dir_link = temp_dir.join("link_sub");
+            symlink(&real_sub, &dir_link).unwrap();
+            let broken_link = temp_dir.join("dangling.txt");
+            symlink(temp_dir.join("does_not_exist.txt"), &broken_link).unwrap();
+
+            tree.refresh();
+            let flat = tree.flatten();
+            assert!(
+                flat.iter().any(|i| i.path == dir_link && i.is_dir),
+                "Symlink to directory must be classified as directory"
+            );
+            assert_eq!(
+                tree.create_file(&temp_dir, "dangling.txt").unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "create_file must not follow dangling symlink"
+            );
+            tree.delete_item(&broken_link).expect("Must delete dangling symlink");
+            assert!(fs::symlink_metadata(&broken_link).is_err());
+            tree.delete_item(&dir_link).expect("Must unlink dir symlink without deleting target");
+            assert!(real_sub.exists(), "Unlinking dir symlink must preserve target directory");
         }
 
         let _ = fs::remove_dir_all(&temp_dir);

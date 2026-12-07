@@ -17,19 +17,26 @@ pub struct FileTarget {
 pub fn parse_file_targets(args: &[String]) -> Vec<FileTarget> {
     let mut targets: Vec<FileTarget> = Vec::new();
     let mut pending_line = None;
+    let mut parse_options = true;
 
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
 
+        if parse_options && arg == "--" {
+            parse_options = false;
+            i += 1;
+            continue;
+        }
+
         // Skip command-line options/flags like --gui, -g, -v, --help, etc.
-        if arg.starts_with('-') && arg != "-" {
+        if parse_options && arg.starts_with('-') && arg != "-" {
             i += 1;
             continue;
         }
 
         // Format: +<line> (e.g. +42)
-        if arg.starts_with('+') && arg.len() > 1 && arg[1..].chars().all(|c| c.is_ascii_digit()) {
+        if parse_options && arg.starts_with('+') && arg.len() > 1 && arg[1..].chars().all(|c| c.is_ascii_digit()) {
             if let Ok(line) = arg[1..].parse::<usize>() {
                 if let Some(last) = targets.last_mut() {
                     if last.line.is_none() {
@@ -61,32 +68,34 @@ pub fn parse_file_targets(args: &[String]) -> Vec<FileTarget> {
             continue;
         }
 
-        // Try parsing path:line:col or path:line
-        let parts: Vec<&str> = arg.rsplitn(3, ':').collect();
-        if parts.len() >= 2 {
-            if parts.len() == 3 {
-                if let (Ok(line), Ok(col)) = (parts[1].parse::<usize>(), parts[0].parse::<usize>()) {
-                    let path = PathBuf::from(parts[2]);
+        // Try parsing path:line:col or path:line using sequential `rsplit_once(':')`
+        // so Windows drive prefixes (`C:\foo.rs:42`) and Unix colons (`/12:30/a.log:42`) stay intact.
+        if let Some((prefix, last)) = arg.rsplit_once(':') {
+            if let Ok(n1) = last.parse::<usize>() {
+                if let Some((path_str, line_str)) = prefix.rsplit_once(':') {
+                    if let Ok(line) = line_str.parse::<usize>() {
+                        if !path_str.is_empty() {
+                            targets.push(FileTarget {
+                                path: PathBuf::from(path_str),
+                                line: Some(line),
+                                col: Some(n1),
+                            });
+                            pending_line = None;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+                if !prefix.is_empty() {
                     targets.push(FileTarget {
-                        path,
-                        line: Some(line),
-                        col: Some(col),
+                        path: PathBuf::from(prefix),
+                        line: Some(n1),
+                        col: None,
                     });
                     pending_line = None;
                     i += 1;
                     continue;
                 }
-            }
-            if let Ok(line) = parts[0].parse::<usize>() {
-                let path = PathBuf::from(parts[1]);
-                targets.push(FileTarget {
-                    path,
-                    line: Some(line),
-                    col: None,
-                });
-                pending_line = None;
-                i += 1;
-                continue;
             }
         }
 
@@ -154,5 +163,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app_dir);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].path, PathBuf::from("valid.rs"));
+
+        // Windows drive-letter paths and Unix paths containing colons must preserve prefixes
+        let win_args = vec![r"C:\Users\alice\main.rs:42".to_string()];
+        let win_targets = parse_file_targets(&win_args);
+        assert_eq!(win_targets.len(), 1);
+        assert_eq!(win_targets[0].path, PathBuf::from(r"C:\Users\alice\main.rs"));
+        assert_eq!(win_targets[0].line, Some(42));
+        assert_eq!(win_targets[0].col, None);
+
+        let win_col_args = vec![r"C:\Users\alice\main.rs:42:7".to_string()];
+        let win_col_targets = parse_file_targets(&win_col_args);
+        assert_eq!(win_col_targets[0].path, PathBuf::from(r"C:\Users\alice\main.rs"));
+        assert_eq!(win_col_targets[0].line, Some(42));
+        assert_eq!(win_col_targets[0].col, Some(7));
+
+        let colon_dir = vec!["/var/log/12:30/app.log:99".to_string()];
+        let colon_targets = parse_file_targets(&colon_dir);
+        assert_eq!(colon_targets[0].path, PathBuf::from("/var/log/12:30/app.log"));
+        assert_eq!(colon_targets[0].line, Some(99));
+
+        // Leading colon `:42` must not produce an empty path
+        let leading_colon = vec![":42".to_string()];
+        let lc_targets = parse_file_targets(&leading_colon);
+        assert_eq!(lc_targets[0].path, PathBuf::from(":42"));
+        assert_eq!(lc_targets[0].line, None);
+
+        // `--` stops option parsing so dash-prefixed filenames can be opened
+        let dash_args = vec!["--".to_string(), "-notes.md".to_string()];
+        let dash_targets = parse_file_targets(&dash_args);
+        assert_eq!(dash_targets.len(), 1);
+        assert_eq!(dash_targets[0].path, PathBuf::from("-notes.md"));
     }
 }

@@ -185,14 +185,18 @@ impl FindPanel {
                 .active_editor()
                 .and_then(|ed| {
                     let range = ed.selection.clone()?;
-                    if range.start >= range.end {
+                    let total_chars = ed.rope.len_chars();
+                    let clamped_start = range.start.min(total_chars);
+                    let clamped_end = range.end.min(total_chars);
+                    if clamped_start >= clamped_end {
                         return None;
                     }
-                    let s = ed.rope.slice(range.clone()).to_string();
+                    let clamped_range = clamped_start..clamped_end;
+                    let s = ed.rope.slice(clamped_range.clone()).to_string();
                     if let Some(single) = Self::extract_prefill_from_selection(Some(&s)) {
                         Some((Some(single), None))
                     } else if replace {
-                        Some((None, Some(range)))
+                        Some((None, Some(clamped_range)))
                     } else {
                         None
                     }
@@ -209,6 +213,8 @@ impl FindPanel {
             self.selection_scope = None;
             self.scope_editor_id = None;
         }
+        self.find_input.unmark_text();
+        self.replace_input.unmark_text();
         if let Some(prefill) = selected_prefill {
             self.find_input.set_text(prefill);
             self.find_input.select_all();
@@ -305,7 +311,36 @@ impl FindPanel {
         self.regex_error = search_err;
     }
 
+    fn ensure_results_fresh_for_active_editor(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.find_input.is_empty() {
+            return false;
+        }
+        let needs_rerun = {
+            let ws = self.workspace.read(cx);
+            ws.active_editor()
+                .map(|ed| {
+                    ed.find_results.is_empty()
+                        || ed
+                            .find_results
+                            .iter()
+                            .any(|m| m.char_range.end > ed.rope.len_chars())
+                })
+                .unwrap_or(false)
+        };
+        if needs_rerun {
+            self.run_search(window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_search_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ensure_results_fresh_for_active_editor(window, cx) {
+            // `run_search` already jumped to the first match on the active editor
+            cx.notify();
+            return;
+        }
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
@@ -320,6 +355,10 @@ impl FindPanel {
     }
 
     fn handle_search_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ensure_results_fresh_for_active_editor(window, cx) {
+            cx.notify();
+            return;
+        }
         let vp = window.viewport_size();
         let is_visible = self.is_visible;
         let is_replace_mode = self.is_replace_mode;
@@ -490,7 +529,10 @@ impl FindPanel {
         if self.handle_field_shortcuts(ActiveField::Find, event, window, cx) {
             return;
         }
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
             return;
         }
         // Let the OS IME commit/cancel active composition before Find handles Enter/Escape.
@@ -501,6 +543,7 @@ impl FindPanel {
         let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "enter" => {
+                cx.stop_propagation();
                 if shift {
                     self.handle_search_prev(window, cx);
                 } else {
@@ -508,24 +551,43 @@ impl FindPanel {
                 }
             }
             "tab" if self.is_replace_mode => {
+                cx.stop_propagation();
+                self.find_input.unmark_text();
                 self.active_field = ActiveField::Replace;
                 self.replace_focus.focus(window, cx);
             }
-            "escape" => self.hide(cx),
+            "escape" => {
+                cx.stop_propagation();
+                self.hide(cx);
+            }
             "backspace" => {
+                cx.stop_propagation();
                 if self.find_input.backspace() {
                     self.run_search(window, cx);
                 }
             }
             "delete" => {
+                cx.stop_propagation();
                 if self.find_input.delete_forward() {
                     self.run_search(window, cx);
                 }
             }
-            "left" => self.find_input.move_left(shift),
-            "right" => self.find_input.move_right(shift),
-            "home" => self.find_input.move_home(shift),
-            "end" => self.find_input.move_end(shift),
+            "left" => {
+                cx.stop_propagation();
+                self.find_input.move_left(shift);
+            }
+            "right" => {
+                cx.stop_propagation();
+                self.find_input.move_right(shift);
+            }
+            "home" => {
+                cx.stop_propagation();
+                self.find_input.move_home(shift);
+            }
+            "end" => {
+                cx.stop_propagation();
+                self.find_input.move_end(shift);
+            }
             _ => {}
         }
         cx.notify();
@@ -538,7 +600,10 @@ impl FindPanel {
         if self.handle_field_shortcuts(ActiveField::Replace, event, window, cx) {
             return;
         }
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
             return;
         }
         if self.replace_input.is_composing() {
@@ -548,23 +613,43 @@ impl FindPanel {
         let shift = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "enter" => {
+                cx.stop_propagation();
                 self.handle_search_replace(window, cx);
             }
             "tab" => {
+                cx.stop_propagation();
+                self.replace_input.unmark_text();
                 self.active_field = ActiveField::Find;
                 self.find_focus.focus(window, cx);
             }
-            "escape" => self.hide(cx),
+            "escape" => {
+                cx.stop_propagation();
+                self.hide(cx);
+            }
             "backspace" => {
+                cx.stop_propagation();
                 self.replace_input.backspace();
             }
             "delete" => {
+                cx.stop_propagation();
                 self.replace_input.delete_forward();
             }
-            "left" => self.replace_input.move_left(shift),
-            "right" => self.replace_input.move_right(shift),
-            "home" => self.replace_input.move_home(shift),
-            "end" => self.replace_input.move_end(shift),
+            "left" => {
+                cx.stop_propagation();
+                self.replace_input.move_left(shift);
+            }
+            "right" => {
+                cx.stop_propagation();
+                self.replace_input.move_right(shift);
+            }
+            "home" => {
+                cx.stop_propagation();
+                self.replace_input.move_home(shift);
+            }
+            "end" => {
+                cx.stop_propagation();
+                self.replace_input.move_end(shift);
+            }
             _ => {}
         }
         cx.notify();
@@ -627,9 +712,12 @@ impl EntityInputHandler for FindPanel {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = self.resolved_active_field(window);
-        self.input_for_field_mut(field).unmark_text();
-        if field == ActiveField::Find {
+        // Unmark whichever field(s) are currently composing so focus switches never leave
+        // the outgoing field stuck in `is_composing() == true`.
+        let find_was_composing = self.find_input.is_composing();
+        self.find_input.unmark_text();
+        self.replace_input.unmark_text();
+        if find_was_composing || self.resolved_active_field(window) == ActiveField::Find {
             self.run_search(window, cx);
         }
         cx.notify();
@@ -801,6 +889,7 @@ impl Render for FindPanel {
                             .cursor_text()
                             .track_focus(&self.find_focus)
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                this.replace_input.unmark_text();
                                 this.active_field = ActiveField::Find;
                                 this.find_focus.focus(window, cx);
                                 this.cursor_blink_visible = true;
@@ -1035,6 +1124,10 @@ impl Render for FindPanel {
                             .cursor_text()
                             .track_focus(&self.replace_focus)
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                if this.find_input.is_composing() {
+                                    this.find_input.unmark_text();
+                                    this.run_search(window, cx);
+                                }
                                 this.active_field = ActiveField::Replace;
                                 this.replace_focus.focus(window, cx);
                                 this.cursor_blink_visible = true;

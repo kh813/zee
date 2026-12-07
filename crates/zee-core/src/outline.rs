@@ -36,16 +36,29 @@ pub struct FlatOutlineItem {
 pub fn parse_markdown_outline(content: &str) -> Vec<OutlineNode> {
     let mut root_nodes: Vec<OutlineNode> = Vec::new();
     let mut stack: Vec<OutlineNode> = Vec::new();
-    let mut in_code_block = false;
+    let mut open_fence: Option<(char, usize)> = None;
 
     for (line_idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code_block = !in_code_block;
+        if let Some((fence_ch, min_len)) = open_fence {
+            let fence_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if fence_len >= min_len && trimmed[fence_len * fence_ch.len_utf8()..].trim().is_empty() {
+                open_fence = None;
+            }
             continue;
-        }
-        if in_code_block {
-            continue;
+        } else if let Some(first) = trimmed.chars().next() {
+            if first == '`' || first == '~' {
+                let fence_len = trimmed.chars().take_while(|&c| c == first).count();
+                if fence_len >= 3 {
+                    let info = &trimmed[fence_len * first.len_utf8()..];
+                    // CommonMark: backtick code fence info strings cannot contain backticks
+                    // (otherwise it's an inline code span like ```inline```).
+                    if first == '~' || !info.contains('`') {
+                        open_fence = Some((first, fence_len));
+                        continue;
+                    }
+                }
+            }
         }
 
         if let Some((level, title)) = parse_heading_line(trimmed) {
@@ -151,24 +164,28 @@ pub fn parse_rust_outline(content: &str) -> Vec<OutlineNode> {
     let mut in_block_comment = false;
 
     for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
+        let mut trimmed = line.trim();
         if in_block_comment {
             if let Some(end) = trimmed.find("*/") {
                 in_block_comment = false;
-                if trimmed[end + 2..].trim().is_empty() {
+                trimmed = trimmed[end + 2..].trim();
+                if trimmed.is_empty() {
                     continue;
                 }
             } else {
                 continue;
             }
         }
-        if trimmed.starts_with("/*") {
-            if !trimmed.contains("*/") {
+        while trimmed.starts_with("/*") {
+            if let Some(end) = trimmed[2..].find("*/") {
+                trimmed = trimmed[2 + end + 2..].trim();
+            } else {
                 in_block_comment = true;
-                continue;
+                trimmed = "";
+                break;
             }
         }
-        if trimmed.starts_with("//") {
+        if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
 
@@ -320,7 +337,9 @@ pub fn parse_html_outline(content: &str) -> Vec<OutlineNode> {
 
     for (line_idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
+        // Use ASCII lowercasing so byte offsets in `lower` stay identical to `trimmed`
+        // even for Unicode characters whose full `to_lowercase()` expands UTF-8 byte length (e.g. `İ`).
+        let lower = trimmed.to_ascii_lowercase();
 
         if let Some(pos) = lower.find("<title>") {
             let after = &trimmed[pos + 7..];
@@ -701,6 +720,30 @@ jobs:
         assert!(titles.contains(&"name: CI"));
         assert!(titles.contains(&"on:"));
         assert!(titles.contains(&"jobs:"));
+    }
+
+    #[test]
+    fn test_outline_unicode_html_fences_and_rust_block_comments() {
+        // Turkish capital I with dot (`İ`, U+0130) expands from 2 -> 3 UTF-8 bytes in `to_lowercase()`.
+        // Must not panic or drop headings.
+        let html = "İ<TITLE>あ</TITLE>\nİİ<h1>日本語見出し</h1>\nİİİİİİİİİİ<title>OK</title>";
+        let html_nodes = parse_html_outline(html);
+        assert_eq!(html_nodes.len(), 3);
+        assert_eq!(html_nodes[0].title, "<title> あ");
+        assert_eq!(html_nodes[1].title, "H1: 日本語見出し");
+        assert_eq!(html_nodes[2].title, "<title> OK");
+
+        // Markdown: inline triple-backtick code span and nested fences must not invert state.
+        let md = "# Top\n```inline```\n# AfterInline\n````markdown\n```rust\n# NotAHeading\n```\n````\n# AfterNested\n";
+        let md_nodes = parse_markdown_outline(md);
+        let md_titles: Vec<&str> = md_nodes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(md_titles, vec!["Top", "AfterInline", "AfterNested"]);
+
+        // Rust: item after closing `*/` on the same line must be extracted; `/*/` opens a comment.
+        let rs = "/* comment\n */ pub fn after_close() {}\n/*/\npub fn hidden_in_comment() {}\n*/\n/* inline */ pub fn after_inline() {}\n";
+        let rs_nodes = parse_rust_outline(rs);
+        let rs_titles: Vec<&str> = rs_nodes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(rs_titles, vec!["fn after_close()", "fn after_inline()"]);
     }
 }
 

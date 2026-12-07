@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use crate::workspace::{Workspace, SidebarTab};
@@ -95,6 +97,7 @@ pub struct SidebarView {
     pub is_hidden_hovered: bool,
     pub context_menu: Option<SidebarContextMenu>,
     context_menu_generation: u64,
+    sidebar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
 }
 
 impl SidebarView {
@@ -111,6 +114,7 @@ impl SidebarView {
             is_hidden_hovered: false,
             context_menu: None,
             context_menu_generation: 0,
+            sidebar_bounds: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -346,12 +350,6 @@ impl Render for SidebarView {
             .px_2()
             .border_b_1()
             .border_color(border_color)
-            .on_mouse_move(cx.listener(|this, _, _, cx| {
-                if this.is_hidden_hovered {
-                    this.is_hidden_hovered = false;
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .flex()
@@ -426,6 +424,7 @@ impl Render for SidebarView {
                     .when(active_tab == SidebarTab::Files, |h| {
                         h.child(
                             div()
+                                .id("sidebar-hidden-toggle")
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -435,10 +434,9 @@ impl Render for SidebarView {
                                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                                     cx.emit(SidebarEvent::ToggleShowHidden);
                                 }))
-                                .on_mouse_move(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.is_hidden_hovered {
-                                        this.is_hidden_hovered = true;
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if this.is_hidden_hovered != *hovered {
+                                        this.is_hidden_hovered = *hovered;
                                         cx.notify();
                                     }
                                 }))
@@ -458,30 +456,23 @@ impl Render for SidebarView {
                             .text_size(px(11.5))
                             .text_color(muted_fg)
                             .hover(move |s| s.text_color(active_fg))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.workspace.update(cx, |w, cx| {
-                                    w.file_tree.refresh();
-                                    w.update_outline();
-                                    cx.notify();
-                                });
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                                 cx.emit(SidebarEvent::Refresh);
                             }))
                             .child("↻")
                     )
             );
 
-        let root_is_repo = vcs_is_repo
-            && vcs_repo_root
-                .as_deref()
-                .map(|r| zee_core::vcs::paths_refer_to_same_dir(r, &root_path))
-                .unwrap_or(true);
+        let root_is_repo = vcs_is_repo && self.workspace.read(cx).vcs_root_is_workspace_root;
         let content = match active_tab {
             SidebarTab::Files => self.render_files(&root_path, root_is_repo, &vcs_branch, file_items, active_path.as_ref(), text_color, active_fg, muted_fg, border_color, hover_bg, sel_bg, cx).into_any_element(),
             SidebarTab::Outline => self.render_outline(&outline_nodes, text_color, active_fg, muted_fg, hover_bg, cx).into_any_element(),
             SidebarTab::History => self.render_vcs_history_panel(&root_path, vcs_repo_root.as_deref(), vcs_is_repo, vcs_has_nested_repos, has_custom_root, &vcs_branch, &vcs_commits, text_color, active_fg, muted_fg, border_color, hover_bg, cx).into_any_element(),
         };
 
+        let sidebar_bounds_cell = self.sidebar_bounds.clone();
         let mut container = div()
+            .relative()
             .w(px(240.0))
             .h_full()
             .flex()
@@ -489,7 +480,17 @@ impl Render for SidebarView {
             .bg(bg_color)
             .border_color(border_color)
             .font_family(ui_font_family())
-            .track_focus(&self.focus_handle);
+            .track_focus(&self.focus_handle)
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *sidebar_bounds_cell.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
 
         if is_right_sidebar {
             container = container.border_l_1();
@@ -517,12 +518,6 @@ impl Render for SidebarView {
                     .overflow_y_scroll()
                     .overflow_x_scroll()
                     .py_1()
-                    .on_mouse_move(cx.listener(|this, _, _, cx| {
-                        if this.is_hidden_hovered {
-                            this.is_hidden_hovered = false;
-                            cx.notify();
-                        }
-                    }))
                     .child(content)
             )
             .child(properties_panel);
@@ -543,20 +538,39 @@ impl Render for SidebarView {
             let vcs_actions = ctx_menu.vcs_actions.clone();
             let vcs_loading = ctx_menu.vcs_loading;
 
-            // Clamped coordinates relative to sidebar
-            // Sidebar width is 240px, context menu width is up to 220px.
+            // Convert window-space click position into sidebar-local coordinates and clamp
+            // within the rendered sidebar bounds so lower items are never clipped off-screen.
             let menu_width = px(220.0);
-            let sidebar_width = px(240.0);
-            let pos_x = click_pos.x.clamp(px(4.0), (sidebar_width - menu_width - px(4.0)).max(px(4.0)));
-            let pos_y = click_pos.y.max(px(32.0));
-
+            let bounds_opt = *self.sidebar_bounds.borrow();
+            let (local_x, local_y, sidebar_width, sidebar_height) = if let Some(b) = bounds_opt {
+                (
+                    click_pos.x - b.origin.x,
+                    click_pos.y - b.origin.y,
+                    b.size.width.max(px(240.0)),
+                    b.size.height,
+                )
+            } else {
+                (click_pos.x, click_pos.y, px(240.0), px(600.0))
+            };
             let has_vcs_section = show_vcs && (vcs_loading || !vcs_actions.is_empty());
+            let mut item_count = 0usize;
+            if is_dir && !is_root { item_count += 1; }
+            if is_dir { item_count += 2; }
+            if !is_root { item_count += 2; }
+            if has_vcs_section {
+                item_count += if vcs_loading { 1 } else { vcs_actions.len() };
+            }
+            let est_menu_height = px((item_count as f32 * 28.0) + if has_vcs_section { 20.0 } else { 12.0 });
+            let pos_x = local_x.clamp(px(4.0), (sidebar_width - menu_width - px(4.0)).max(px(4.0)));
+            let max_y = (sidebar_height - est_menu_height - px(4.0)).max(px(32.0));
+            let pos_y = local_y.clamp(px(32.0), max_y);
 
             let menu = div()
                 .absolute()
                 .top(pos_y)
                 .left(pos_x)
                 .w(menu_width)
+                .occlude()
                 .bg(bg_color)
                 .border_1()
                 .border_color(border_color)
@@ -566,8 +580,11 @@ impl Render for SidebarView {
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.context_menu = None;
+                    if event.button == MouseButton::Left {
+                        cx.stop_propagation();
+                    }
                     cx.notify();
                 }))
                 .when(is_dir && !is_root, |m| {
@@ -580,6 +597,7 @@ impl Render for SidebarView {
                             .text_size(px(12.0))
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = None;
                                 cx.emit(SidebarEvent::OpenAsRoot(p_open_root.clone()));
                             }))
@@ -596,6 +614,7 @@ impl Render for SidebarView {
                             .text_size(px(12.0))
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = None;
                                 cx.emit(SidebarEvent::NewFile(p_new_file.clone()));
                             }))
@@ -610,6 +629,7 @@ impl Render for SidebarView {
                             .text_size(px(12.0))
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = None;
                                 cx.emit(SidebarEvent::NewFolder(p_new_folder.clone()));
                             }))
@@ -626,6 +646,7 @@ impl Render for SidebarView {
                             .text_size(px(12.0))
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = None;
                                 cx.emit(SidebarEvent::Rename(p_rename.clone()));
                             }))
@@ -640,6 +661,7 @@ impl Render for SidebarView {
                             .text_size(px(12.0))
                             .hover(move |s| s.bg(hover_bg))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = None;
                                 cx.emit(SidebarEvent::Delete(p_delete.clone()));
                             }))
@@ -671,6 +693,7 @@ impl Render for SidebarView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.context_menu = None;
                                         cx.emit(SidebarEvent::VcsAction {
                                             action_id: action_id.clone(),
@@ -691,7 +714,7 @@ impl Render for SidebarView {
             res = res.child(menu);
         }
 
-        if self.is_hidden_hovered {
+        if self.is_hidden_hovered && active_tab == SidebarTab::Files {
             let tooltip_text = if show_hidden {
                 self.i18n.get("sidebar.hide_hidden").to_string()
             } else {

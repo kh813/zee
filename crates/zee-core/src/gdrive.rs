@@ -403,8 +403,8 @@ impl GDriveManager {
         let port = listener.local_addr()?.port();
         let redirect_uri = format!("http://127.0.0.1:{}", port);
 
-        // Requested scopes: drive.file (create/edit/save) and drive.readonly (browse/read), plus userinfo.email
-        let scopes = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/userinfo.email";
+        // Requested scopes: full drive scope (browse, read, and write back existing opened files) plus userinfo.email
+        let scopes = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email";
         let auth_url = format!(
             "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
             GOOGLE_AUTH_URL,
@@ -416,53 +416,78 @@ impl GDriveManager {
         // Open the browser
         open_url(&auth_url).context("Failed to open default web browser for Google authentication")?;
 
-        // Wait for incoming callback connection with timeout (60 seconds)
+        // Wait for incoming OAuth callback connection with timeout (60 seconds),
+        // ignoring non-callback browser probes such as `/favicon.ico` or speculative preconnects.
         listener.set_nonblocking(true)?;
         let start_time = std::time::Instant::now();
         let timeout = Duration::from_secs(60);
 
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((s, _)) => break s,
+        let code = loop {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if start_time.elapsed() >= timeout {
                         return Err(anyhow::anyhow!("Authentication timed out (60s). If Google blocked access, please ensure your email is registered under 'Test users' in OAuth Consent Screen."));
                     }
                     std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
                 Err(e) => return Err(anyhow::anyhow!("OAuth server error: {}", e)),
+            };
+
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_nonblocking(false);
+
+            let request_line = {
+                let mut reader = BufReader::new(&stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.trim().is_empty() {
+                    continue;
+                }
+                // Drain remaining HTTP headers up to the empty line so closing the socket
+                // does not trigger a TCP RST while unread bytes sit in the receive buffer.
+                let mut header_line = String::new();
+                for _ in 0..64 {
+                    header_line.clear();
+                    match reader.read_line(&mut header_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if header_line == "\r\n" || header_line == "\n" {
+                                break;
+                            }
+                        }
+                    }
+                }
+                req_line
+            };
+
+            // Check for error in callback (e.g. user cancelled on consent screen)
+            if let Some(err_code) = extract_query_param(&request_line, "error") {
+                let html_err = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Authentication Cancelled</title><style>body{{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1e1e1e;color:#fff;}}.box{{text-align:center;padding:40px;background:#2d2d2d;border-radius:12px;}}h1{{color:#ff5555;}}p{{color:#aaa;}}</style></head><body><div class=\"box\"><h1>Authentication Cancelled</h1><p>Reason: {}</p><p>You can close this tab.</p></div></body></html>", err_code);
+                let http_err_resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html_err.len(), html_err);
+                let _ = stream.write_all(http_err_resp.as_bytes());
+                let _ = stream.flush();
+                return Err(anyhow::anyhow!("Google authentication was denied: {}", err_code));
             }
-        };
 
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_nonblocking(false)?;
+            // Parse: GET /?code=...&scope=... HTTP/1.1
+            if let Some(auth_code) = extract_query_param(&request_line, "code") {
+                // Respond with success HTML page
+                let html_response = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Zee - Google Drive Connected</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1e1e1e;color:#fff;}.box{text-align:center;padding:40px 60px;background:#2d2d2d;border-radius:12px;box-shadow:0 8px 32px rgba(0,0,0,0.4);border:1px solid #444;}h1{color:#4caf50;margin:0 0 12px 0;font-size:24px;}p{color:#aaa;margin:0;font-size:15px;}</style></head><body><div class=\"box\"><h1>✓ Connected to Google Drive</h1><p>You can close this tab and return to Zee.</p></div></body></html>";
+                let http_response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_response.len(),
+                    html_response
+                );
+                let _ = stream.write_all(http_response.as_bytes());
+                let _ = stream.flush();
+                break auth_code;
+            }
 
-        let mut reader = BufReader::new(&stream);
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line)?;
-
-        // Check for error in callback (e.g. user cancelled on consent screen)
-        if let Some(err_code) = extract_query_param(&request_line, "error") {
-            let html_err = format!("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Authentication Cancelled</title><style>body{{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1e1e1e;color:#fff;}}.box{{text-align:center;padding:40px;background:#2d2d2d;border-radius:12px;}}h1{{color:#ff5555;}}p{{color:#aaa;}}</style></head><body><div class=\"box\"><h1>Authentication Cancelled</h1><p>Reason: {}</p><p>You can close this tab.</p></div></body></html>", err_code);
-            let http_err_resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html_err.len(), html_err);
-            let _ = stream.write_all(http_err_resp.as_bytes());
+            // Non-callback request (e.g. /favicon.ico): reply 404 and keep waiting
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = stream.flush();
-            return Err(anyhow::anyhow!("Google authentication was denied: {}", err_code));
-        }
-
-        // Parse: GET /?code=...&scope=... HTTP/1.1
-        let code = extract_query_param(&request_line, "code")
-            .context("Authorization code not found in callback request")?;
-
-        // Respond with success HTML page
-        let html_response = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Zee - Google Drive Connected</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#1e1e1e;color:#fff;}.box{text-align:center;padding:40px 60px;background:#2d2d2d;border-radius:12px;box-shadow:0 8px 32px rgba(0,0,0,0.4);border:1px solid #444;}h1{color:#4caf50;margin:0 0 12px 0;font-size:24px;}p{color:#aaa;margin:0;font-size:15px;}</style></head><body><div class=\"box\"><h1>✓ Connected to Google Drive</h1><p>You can close this tab and return to Zee.</p></div></body></html>";
-        let http_response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            html_response.len(),
-            html_response
-        );
-        let _ = stream.write_all(http_response.as_bytes());
-        let _ = stream.flush();
+        };
 
         // Exchange code for token
         let resp = ureq::post(GOOGLE_TOKEN_URL)
@@ -507,23 +532,23 @@ impl GDriveManager {
         Ok(token)
     }
 
+    fn build_list_files_query(parent_id: Option<&str>, search_query: Option<&str>) -> String {
+        let escape_q = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
+        let mut q_parts = vec!["trashed = false".to_string()];
+        if let Some(sq) = search_query.map(str::trim).filter(|s| !s.is_empty()) {
+            q_parts.push(format!("name contains '{}'", escape_q(sq)));
+        } else {
+            let parent = parent_id.unwrap_or("root");
+            q_parts.push(format!("'{}' in parents", escape_q(parent)));
+        }
+        q_parts.join(" and ")
+    }
+
     /// List files and folders in Google Drive.
     /// If `parent_id` is None, lists files in root ("My Drive").
     pub fn list_files(parent_id: Option<&str>, search_query: Option<&str>) -> Result<Vec<GDriveItem>> {
         let access_token = Self::get_valid_access_token()?;
-
-        let mut q_parts = vec!["trashed = false".to_string()];
-        if let Some(sq) = search_query {
-            let sanitized = sq.replace('\'', "\\'");
-            if !sanitized.is_empty() {
-                q_parts.push(format!("name contains '{}'", sanitized));
-            }
-        } else {
-            let parent = parent_id.unwrap_or("root");
-            q_parts.push(format!("'{}' in parents", parent));
-        }
-
-        let q = q_parts.join(" and ");
+        let q = Self::build_list_files_query(parent_id, search_query);
         let url = format!("{}/files", GOOGLE_DRIVE_API_BASE);
 
         let resp = ureq::get(&url)
@@ -647,12 +672,24 @@ impl GDriveManager {
 
     /// Upload/update file content back to Google Drive (creates a new revision).
     pub fn upload_file(file_id: &str, data: &[u8]) -> Result<()> {
+        Self::upload_file_with_mime(file_id, data, "text/plain")
+    }
+
+    /// Upload/update file content back to Google Drive preserving the file's MIME type.
+    pub fn upload_file_with_mime(file_id: &str, data: &[u8], mime_type: &str) -> Result<()> {
         let access_token = Self::get_valid_access_token()?;
         let upload_url = format!("{}/files/{}?uploadType=media", GOOGLE_DRIVE_UPLOAD_BASE, file_id);
+        let content_type = if mime_type.trim().is_empty()
+            || mime_type.starts_with("application/vnd.google-apps.")
+        {
+            "text/plain"
+        } else {
+            mime_type
+        };
 
         let _ = ureq::patch(&upload_url)
             .set("Authorization", &format!("Bearer {}", access_token))
-            .set("Content-Type", "application/octet-stream")
+            .set("Content-Type", content_type)
             .send_bytes(data)
             .map_err(|e| parse_ureq_error(e, "Failed to upload updated file content to Google Drive"))?;
 
@@ -675,14 +712,18 @@ impl GDriveManager {
         serde_json::from_str(&content).unwrap_or_default()
     }
 
-    /// Save the metadata map to disk.
+    /// Save the metadata map to disk atomically (serialized via process-wide lock).
     pub fn save_metadata(map: &HashMap<PathBuf, CachedFileMeta>) -> Result<()> {
+        static META_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = META_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
         let path = Self::metadata_file_path().context("Could not determine metadata path")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(map)?;
-        fs::write(&path, json)?;
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, &path)?;
         Ok(())
     }
 
@@ -732,37 +773,54 @@ impl GDriveManager {
     }
 
     /// Upload a saved local cache file back to Google Drive asynchronously in the background.
-    /// Does not block the editor UI.
+    /// Serializes uploads so rapid saves cannot overwrite newer content with stale bytes.
     pub fn sync_in_background<P: AsRef<Path>>(path: P, is_syncing_flag: Option<Arc<AtomicBool>>) {
+        use std::sync::atomic::AtomicUsize;
+        static SYNC_SERIAL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        static ACTIVE_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
         let path = path.as_ref().to_path_buf();
         let file_id = match Self::get_file_id_for_path(&path) {
             Some(id) => id,
             None => return,
         };
+        let cached_mime = Self::load_metadata()
+            .get(&path)
+            .map(|m| m.mime_type.clone())
+            .unwrap_or_else(|| "text/plain".to_string());
+
+        ACTIVE_SYNCS.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref flag) = is_syncing_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
 
         std::thread::spawn(move || {
-            if let Some(ref flag) = is_syncing_flag {
-                flag.store(true, Ordering::SeqCst);
-            }
-
-            if let Ok(bytes) = fs::read(&path) {
-                if let Err(e) = Self::upload_file(&file_id, &bytes) {
-                    eprintln!("Google Drive background sync failed for file {}: {}", file_id, e);
-                } else {
-                    // Update metadata timestamp
-                    let mut meta_map = Self::load_metadata();
-                    if let Some(item) = meta_map.get_mut(&path) {
-                        item.last_synced_at = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
+            {
+                let _serial = SYNC_SERIAL_LOCK
+                    .get_or_init(|| std::sync::Mutex::new(()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // Read bytes *after* acquiring the serial lock so we always upload the latest saved content
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Err(e) = Self::upload_file_with_mime(&file_id, &bytes, &cached_mime) {
+                        eprintln!("Google Drive background sync failed for file {}: {}", file_id, e);
+                    } else {
+                        let mut meta_map = Self::load_metadata();
+                        if let Some(item) = meta_map.get_mut(&path) {
+                            item.last_synced_at = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                        }
+                        let _ = Self::save_metadata(&meta_map);
                     }
-                    let _ = Self::save_metadata(&meta_map);
                 }
             }
 
-            if let Some(ref flag) = is_syncing_flag {
-                flag.store(false, Ordering::SeqCst);
+            if ACTIVE_SYNCS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                if let Some(ref flag) = is_syncing_flag {
+                    flag.store(false, Ordering::SeqCst);
+                }
             }
         });
     }
@@ -786,12 +844,11 @@ fn urlencoding_encode(s: &str) -> String {
 
 /// Extract query parameter value from an HTTP request line.
 fn extract_query_param(request_line: &str, param: &str) -> Option<String> {
-    // E.g. "GET /?code=4/0A...&scope=... HTTP/1.1"
+    // E.g. "GET /?code=4/0A...==&scope=... HTTP/1.1"
     let path = request_line.split_whitespace().nth(1)?;
     let query_str = path.split('?').nth(1)?;
     for pair in query_str.split('&') {
-        let mut parts = pair.split('=');
-        if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+        if let Some((k, v)) = pair.split_once('=') {
             if k == param {
                 return Some(urlencoding_decode(v));
             }
@@ -800,29 +857,29 @@ fn extract_query_param(request_line: &str, param: &str) -> Option<String> {
     None
 }
 
-/// Simple URL decode helper for query param.
+/// UTF-8-safe URL percent-decoding helper for query parameters.
 fn urlencoding_decode(s: &str) -> String {
-    let mut res = String::new();
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..=i + 2]) {
                 if let Ok(b) = u8::from_str_radix(hex_str, 16) {
-                    res.push(b as char);
+                    out.push(b);
                     i += 3;
                     continue;
                 }
             }
         } else if bytes[i] == b'+' {
-            res.push(' ');
+            out.push(b' ');
             i += 1;
             continue;
         }
-        res.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    res
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Parse ureq HTTP/network errors into user-friendly diagnostic messages.
@@ -1151,6 +1208,26 @@ mod tests {
         assert_eq!(GDriveManager::sanitize_local_component(".."), "untitled");
         assert_eq!(GDriveManager::sanitize_local_component("."), "untitled");
         assert_eq!(GDriveManager::sanitize_local_component("   "), "untitled");
+    }
+
+    #[test]
+    fn test_gdrive_query_escaping_url_decode_and_query_param_equals() {
+        // Escapes backslashes before quotes and falls back to parent_id on blank search
+        assert_eq!(
+            GDriveManager::build_list_files_query(Some("folder_1"), Some(r"a\'b\")),
+            r"trashed = false and name contains 'a\\\'b\\'"
+        );
+        assert_eq!(
+            GDriveManager::build_list_files_query(Some("folder_1"), Some("   ")),
+            "trashed = false and 'folder_1' in parents"
+        );
+        // Preserves `=` in query parameter values
+        assert_eq!(
+            extract_query_param("GET /?code=abc==&scope=read HTTP/1.1", "code").as_deref(),
+            Some("abc==")
+        );
+        // Properly decodes UTF-8 percent-encoded sequences (not Latin-1 mojibake)
+        assert_eq!(urlencoding_decode("%E6%97%A5%E6%9C%AC%E8%AA%9E"), "日本語");
     }
 }
 

@@ -43,6 +43,7 @@ impl Layout {
         show_sidebar: bool,
         sidebar_position: &str,
         vi_mode: bool,
+        no_name_label: &str,
     ) {
         self.is_right_sidebar = sidebar_position != "left";
         self.cmdline_height = if vi_mode { 1 } else { 0 };
@@ -66,7 +67,7 @@ impl Layout {
             let name = buffer.path.as_ref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "[No Name]".to_string());
+                .unwrap_or_else(|| no_name_label.to_string());
             let modified = if buffer.is_modified() { "[+] " } else { "" };
             let ro = if buffer.read_only { "[RO] " } else { "" };
             let label = format!(" {}{}{} × ", ro, modified, name);
@@ -159,7 +160,8 @@ impl Layout {
     }
 
     pub fn dialog_bounds(&self, dims: (u16, u16)) -> (u16, u16, u16, u16) {
-        let (dw, dh) = dims;
+        let dw = dims.0.min(self.width);
+        let dh = dims.1.min(self.height);
         let x = self.width.saturating_sub(dw) / 2;
         let y = self.height.saturating_sub(dh) / 2;
         (x, y, dw, dh)
@@ -177,7 +179,7 @@ mod tests {
         let buffers = vec![];
 
         // Left sidebar
-        layout.recompute(&menus, &buffers, 0, true, true, "left", false);
+        layout.recompute(&menus, &buffers, 0, true, true, "left", false, "[No Name]");
         assert!(!layout.is_right_sidebar);
         assert!(layout.sidebar_width > 0);
         let (sx, _sy, sw, _sh) = layout.sidebar_bounds();
@@ -188,7 +190,7 @@ mod tests {
         assert_eq!(ew, 100 - layout.sidebar_width - layout.gutter_width);
 
         // Right sidebar
-        layout.recompute(&menus, &buffers, 0, true, true, "right", false);
+        layout.recompute(&menus, &buffers, 0, true, true, "right", false, "[No Name]");
         assert!(layout.is_right_sidebar);
         let (sx, _sy, sw, _sh) = layout.sidebar_bounds();
         assert_eq!(sx, 100 - layout.sidebar_width);
@@ -196,6 +198,15 @@ mod tests {
         let (ex, _ey, ew, _eh) = layout.editor_bounds();
         assert_eq!(ex, layout.gutter_width);
         assert_eq!(ew, 100 - layout.sidebar_width - layout.gutter_width);
+
+        // Localized untitled tab hitboxes match display width and dialog bounds clamp to terminal
+        let untitled = vec![zee_core::buffer::Editor::new()];
+        layout.recompute(&menus, &untitled, 0, true, false, "right", false, "[無題]");
+        // " [無題] × " -> 1 + (1+2+2+1) + 3 = 10 cells, +1 separator = 11
+        assert_eq!(layout.tab_rects[0], (0, 0, 11));
+        let small = Layout::new(50, 18);
+        let (dx, dy, dw, dh) = small.dialog_bounds((80, 25));
+        assert_eq!((dx, dy, dw, dh), (0, 0, 50, 18));
     }
 }
 

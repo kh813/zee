@@ -19,14 +19,10 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<i64> {
     let mut p_idx = 0;
     let mut score = 0i64;
     let mut prev_match_idx = None;
+    let is_exact = p_chars == c_chars;
 
-    // Check exact equality bonus
-    if pattern.eq_ignore_ascii_case(candidate) {
-        return Some(1000);
-    }
-
-    // Check exact suffix (e.g. filename matches) bonus
-    if candidate.ends_with(pattern) {
+    // Check case-insensitive exact suffix (e.g. filename matches) bonus
+    if c_chars.ends_with(&p_chars) {
         score += 200;
     }
 
@@ -62,6 +58,10 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<i64> {
     }
 
     if p_idx == p_chars.len() {
+        if is_exact {
+            // Exact match always outranks longer nested paths regardless of filename length
+            return Some(score + 10_000);
+        }
         // Penalty for longer candidate paths so shorter/more relevant paths rank higher
         let penalty = (c_chars.len() - p_chars.len()) as i64;
         Some(score - penalty)
@@ -73,6 +73,9 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<i64> {
 /// Recursively scans `root` for files, skipping common heavy/ignored folders
 /// (like .git, target, node_modules, dist, etc.) up to `max_files`.
 pub fn index_workspace_files<P: AsRef<Path>>(root: P, max_files: usize) -> Vec<PathBuf> {
+    if max_files == 0 {
+        return Vec::new();
+    }
     let root = root.as_ref();
     if !root.exists() || !root.is_dir() {
         return Vec::new();
@@ -84,7 +87,7 @@ pub fn index_workspace_files<P: AsRef<Path>>(root: P, max_files: usize) -> Vec<P
         .into_iter()
         .filter_entry(|entry| {
             let file_name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_dir() {
+            if entry.depth() > 0 && entry.file_type().is_dir() {
                 !matches!(
                     file_name.as_ref(),
                     ".git" | "target" | "node_modules" | "dist" | "build" | ".idea" | ".vscode" | ".zed"
@@ -159,5 +162,25 @@ mod tests {
             score_cjk_dir_fname > score_cjk_dir_parent,
             "Filename match inside a multibyte CJK folder must rank above a directory-name match"
         );
+
+        // Long exact filename must outrank nested path with the same filename
+        let long_exact = fuzzy_match("application_config.rs", "application_config.rs").unwrap();
+        let long_nested = fuzzy_match("application_config.rs", "src/application_config.rs").unwrap();
+        assert!(long_exact > long_nested);
+
+        // Case-insensitive suffix bonus & Unicode exact match
+        let ci_suffix = fuzzy_match("readme.md", "docs/README.md").unwrap();
+        let ci_non_suffix = fuzzy_match("readme.md", "docs/README.md.bak").unwrap();
+        assert!(ci_suffix > ci_non_suffix);
+        assert!(fuzzy_match("über.txt", "ÜBER.txt").unwrap() > 10_000);
+
+        // Root directory named `build` must not be pruned, and max_files == 0 returns empty
+        let root_build = std::env::temp_dir().join(format!("zee_fuzzy_root_{}", std::process::id())).join("build");
+        let _ = std::fs::remove_dir_all(root_build.parent().unwrap());
+        std::fs::create_dir_all(&root_build).unwrap();
+        std::fs::write(root_build.join("ok.rs"), "").unwrap();
+        assert_eq!(index_workspace_files(&root_build, 10).len(), 1);
+        assert!(index_workspace_files(&root_build, 0).is_empty());
+        let _ = std::fs::remove_dir_all(root_build.parent().unwrap());
     }
 }

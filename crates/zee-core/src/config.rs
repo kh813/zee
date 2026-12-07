@@ -159,7 +159,12 @@ impl Config {
                             config.sidebar_position = s;
                         }
                     },
-                    "tab_size" => if let Some(i) = v.as_integer() { config.tab_size = i as usize; },
+                    "show_hidden" => if let Some(b) = v.as_bool() { config.show_hidden = b; },
+                    "tab_size" => if let Some(i) = v.as_integer() {
+                        if i >= 1 {
+                            config.tab_size = (i as usize).min(32);
+                        }
+                    },
                     "expand_tab" => if let Some(b) = v.as_bool() { config.expand_tab = b; },
                     "trim_trailing_whitespace" => if let Some(b) = v.as_bool() { config.trim_trailing_whitespace = b; },
                     "ensure_final_newline" => if let Some(b) = v.as_bool() { config.ensure_final_newline = b; },
@@ -227,6 +232,24 @@ impl Config {
                             config.include_prerelease = b;
                         }
                     }
+                    "check_for_updates" => {
+                        if let Some(b) = v.as_bool() {
+                            config.check_for_updates = b;
+                        }
+                    }
+                    "keybindings" => {
+                        if let Some(kb_table) = v.as_table() {
+                            for (kb_key, kb_val) in kb_table {
+                                if let Some(action) = kb_val.as_str() {
+                                    let norm_key = kb_key.trim().to_lowercase();
+                                    let norm_action = action.trim().to_string();
+                                    if !norm_key.is_empty() && !norm_action.is_empty() {
+                                        config.keybindings.insert(norm_key, norm_action);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -281,9 +304,22 @@ impl Config {
     }
 
     pub fn write_key(key: &str, value: &str) -> Result<()> {
+        // Ensure string values are properly escaped and quoted for valid TOML
+        let formatted_val = match key {
+            "language" | "theme" | "font_family" | "ui_font_family" | "sidebar_position"
+            | "startup_window" | "startup_folder" => {
+                Self::format_toml_string_arg(value)
+            }
+            _ => value.to_string(),
+        };
+
+        Self::write_toml_literal(key, &formatted_val)
+    }
+
+    fn write_toml_literal(key: &str, formatted_val: &str) -> Result<()> {
         let path = Self::config_file_path().context("Could not determine config path")?;
         let dir = path.parent().context("Could not determine config directory")?;
-        
+
         if !dir.exists() {
             fs::create_dir_all(dir).context("Failed to create config directory")?;
         }
@@ -294,51 +330,115 @@ impl Config {
             "# zee configuration file\n\n".to_string()
         };
 
-        // Ensure string values are quoted for valid TOML
-        let formatted_val = match key {
-            "language" | "theme" | "font_family" | "ui_font_family" | "sidebar_position"
-            | "startup_window" | "startup_folder" => {
-                let trimmed = value.trim();
-                if trimmed.starts_with('"') && trimmed.ends_with('"') {
-                    trimmed.to_string()
-                } else {
-                    format!("\"{}\"", trimmed)
-                }
-            }
-            _ => value.to_string(),
-        };
-
         let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-        let mut found = false;
-        for line in lines.iter_mut() {
-            if line.trim().starts_with(key) && line.contains('=') {
-                *line = format!("{} = {}", key, formatted_val);
-                found = true;
+        let mut first_section_idx: Option<usize> = None;
+        let mut found_range: Option<(usize, usize)> = None;
+
+        let mut idx = 0;
+        while idx < lines.len() {
+            let trimmed = lines[idx].trim();
+            if trimmed.starts_with('[') {
+                first_section_idx = Some(idx);
                 break;
             }
+            if !trimmed.starts_with('#') {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    if lhs.trim() == key {
+                        // Consume continuation lines if the existing value is a multi-line `[...]` array
+                        let mut end_idx = idx;
+                        let mut bracket_depth = Self::toml_bracket_delta(rhs);
+                        while bracket_depth > 0 && end_idx + 1 < lines.len() {
+                            end_idx += 1;
+                            bracket_depth += Self::toml_bracket_delta(&lines[end_idx]);
+                        }
+                        found_range = Some((idx, end_idx));
+                        break;
+                    }
+                }
+            }
+            idx += 1;
         }
 
-        if !found {
-            lines.push(format!("{} = {}", key, formatted_val));
+        let new_line = format!("{} = {}", key, formatted_val);
+        if let Some((start_idx, end_idx)) = found_range {
+            lines.splice(start_idx..=end_idx, std::iter::once(new_line));
+        } else if let Some(sec_idx) = first_section_idx {
+            lines.insert(sec_idx, new_line);
+        } else {
+            lines.push(new_line);
         }
 
         fs::write(&path, lines.join("\n")).context("Failed to write config file")?;
         Ok(())
     }
 
+    fn format_toml_string_arg(value: &str) -> String {
+        let trimmed = value.trim();
+        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let probe = format!("v = {}", trimmed);
+            if let Ok(toml::Value::Table(tbl)) = toml::from_str::<toml::Value>(&probe) {
+                if matches!(tbl.get("v"), Some(toml::Value::String(_))) {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        toml::Value::String(trimmed.to_string()).to_string()
+    }
+
+    fn toml_bracket_delta(fragment: &str) -> isize {
+        let mut delta = 0isize;
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+        for ch in fragment.chars() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+            } else {
+                match ch {
+                    '#' => break,
+                    '"' => in_double = true,
+                    '\'' => in_single = true,
+                    '[' => delta += 1,
+                    ']' => delta -= 1,
+                    _ => {}
+                }
+            }
+        }
+        delta
+    }
+
     pub fn save_plugin_registries(registries: &[String]) -> Result<()> {
-        let items: Vec<String> = registries.iter().map(|s| format!("\"{}\"", s)).collect();
+        let items: Vec<String> = registries
+            .iter()
+            .map(|s| toml::Value::String(s.clone()).to_string())
+            .collect();
         let val = format!("[{}]", items.join(", "));
-        Self::write_key("plugin_registries", &val)
+        Self::write_toml_literal("plugin_registries", &val)
     }
 
     pub fn save_show_hidden(show_hidden: bool) -> Result<()> {
-        Self::write_key("show_hidden", &show_hidden.to_string())
+        Self::write_toml_literal("show_hidden", &show_hidden.to_string())
     }
 
     pub fn save_gdrive_credentials(client_id: &str, client_secret: &str) -> Result<()> {
-        Self::write_key("gdrive_client_id", &format!("\"{}\"", client_id.trim()))?;
-        Self::write_key("gdrive_client_secret", &format!("\"{}\"", client_secret.trim()))?;
+        Self::write_toml_literal(
+            "gdrive_client_id",
+            &toml::Value::String(client_id.trim().to_string()).to_string(),
+        )?;
+        Self::write_toml_literal(
+            "gdrive_client_secret",
+            &toml::Value::String(client_secret.trim().to_string()).to_string(),
+        )?;
         Ok(())
     }
 
@@ -353,6 +453,9 @@ impl Config {
 
     pub fn remove_plugin_registry(&mut self, url: &str) -> Result<bool> {
         let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
         let initial_len = self.plugin_registries.len();
         self.plugin_registries.retain(|r| {
             let r_trim = r.trim();
@@ -434,7 +537,9 @@ pub fn export_backup_from_dir(config_dir: &Path, dest_path: &Path, include_plugi
     report.total_files = files_to_pack.len();
 
     if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
 
     let dest_name = dest_path.to_string_lossy().to_lowercase();
@@ -866,6 +971,75 @@ plugin_registries = [
         assert_eq!(sanitize_archive_rel_path("/etc/passwd"), None);
         assert_eq!(sanitize_archive_rel_path("C:\\Windows\\evil.dll"), None);
         assert_eq!(sanitize_archive_rel_path(""), None);
+    }
+
+    #[test]
+    fn test_config_deserialize_write_key_registry_and_bare_backup() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_cfg_pass1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        Config::set_custom_config_dir(Some(temp_dir.clone()));
+
+        // 1. show_hidden, check_for_updates, keybindings, and tab_size <= 0 validation
+        let raw_toml = r#"
+sidebar_position = "right"
+tab_size = 0
+show_hidden = true
+check_for_updates = false
+plugin_registries = [
+  "https://example.com/a.json",
+  "https://example.com/b.json",
+]
+
+[keybindings]
+"Ctrl-P" = "fuzzy_finder"
+"#;
+        fs::write(temp_dir.join("config.toml"), raw_toml).unwrap();
+        let mut cfg = Config::load();
+        assert!(cfg.show_hidden);
+        assert!(!cfg.check_for_updates);
+        assert_eq!(cfg.tab_size, 4, "tab_size = 0 must be ignored to prevent div-by-zero");
+        assert_eq!(cfg.get_keybinding_action("ctrl-p"), Some(crate::Action::FuzzyFinder));
+
+        // Negative tab_size must also be rejected
+        let neg_val: toml::Value = toml::from_str("tab_size = -1").unwrap();
+        let neg_cfg = Config::deserialize_from_value(&neg_val).unwrap();
+        assert_eq!(neg_cfg.tab_size, 4);
+
+        // 2. write_key must NOT overwrite sidebar_position when writing `sidebar`,
+        //    must insert new top-level keys BEFORE `[keybindings]`,
+        //    must cleanly replace multi-line arrays, and must escape quotes/backslashes.
+        Config::write_key("sidebar", "false").unwrap();
+        Config::save_plugin_registries(&["https://example.com/only.json".to_string()]).unwrap();
+        Config::save_gdrive_credentials("id\"quote", "sec\\slash").unwrap();
+        Config::write_key("font_family", "\"").unwrap();
+
+        let reloaded = Config::load();
+        assert_eq!(reloaded.sidebar_position, "right");
+        assert!(!reloaded.sidebar);
+        assert_eq!(reloaded.plugin_registries, vec!["https://example.com/only.json"]);
+        assert_eq!(reloaded.gdrive_client_id.as_deref(), Some("id\"quote"));
+        assert_eq!(reloaded.gdrive_client_secret.as_deref(), Some("sec\\slash"));
+        assert_eq!(reloaded.font_family.as_deref(), Some("\""));
+        assert_eq!(reloaded.get_keybinding_action("ctrl-p"), Some(crate::Action::FuzzyFinder));
+
+        // 3. remove_plugin_registry with empty/whitespace input must not wipe registries
+        cfg.plugin_registries = vec!["https://example.com/only.json".to_string()];
+        assert!(!cfg.remove_plugin_registry("").unwrap());
+        assert!(!cfg.remove_plugin_registry("   ").unwrap());
+        assert_eq!(cfg.plugin_registries.len(), 1);
+
+        // 4. export_backup_from_dir must handle bare relative filenames (empty parent)
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&temp_dir).unwrap();
+        let export_res = export_backup_from_dir(&temp_dir, Path::new("bare_backup.zip"), false);
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        assert!(export_res.is_ok(), "bare relative backup path failed: {:?}", export_res.err());
+        assert!(temp_dir.join("bare_backup.zip").exists());
+
+        Config::set_custom_config_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 

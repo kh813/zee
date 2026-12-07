@@ -38,16 +38,22 @@ impl SearchQuery {
             || p.contains(r"\r")
             || p.contains(r"\s")
             || p.contains(r"\S")
+            || p.contains(r"\W")
+            || p.contains(r"\D")
+            || p.contains(r"\A")
+            || p.contains(r"\z")
             || p.contains(r"\p")
             || p.contains(r"\P")
             || p.contains("[^")
-            || p.contains("(?s")
-            || p.contains("(?-")
+            || p.contains("[:")
+            || p.contains("(?")
             || p.contains(r"\x0a")
             || p.contains(r"\x0A")
             || p.contains(r"\x0d")
             || p.contains(r"\x0D")
+            || p.contains(r"\x{")
             || p.contains(r"\u")
+            || p.contains(r"\U")
             || p.contains(r"\v")
             || p.contains(r"\f");
         if may_span_newlines {
@@ -69,7 +75,7 @@ impl SearchQuery {
         };
 
         let pattern = if self.flags.whole_word {
-            format!(r"\b{}\b", pattern)
+            format!(r"\b(?:{})\b", pattern)
         } else {
             pattern
         };
@@ -77,6 +83,7 @@ impl SearchQuery {
         let mut builder = RegexBuilder::new(&pattern);
         builder.case_insensitive(!self.flags.match_case);
         builder.multi_line(true);
+        builder.crlf(true);
 
         builder.build().map_err(|err| {
             // `regex::Error::Syntax` formats multi-line caret diagrams; keep the concise summary line.
@@ -211,7 +218,7 @@ pub fn search_project<P: AsRef<std::path::Path>>(
     query: &SearchQuery,
     max_results: usize,
 ) -> Vec<ProjectSearchMatch> {
-    if query.pattern.is_empty() {
+    if query.pattern.is_empty() || max_results == 0 {
         return Vec::new();
     }
 
@@ -227,7 +234,7 @@ pub fn search_project<P: AsRef<std::path::Path>>(
     };
 
     let pattern = if query.flags.whole_word {
-        format!(r"\b{}\b", pattern)
+        format!(r"\b(?:{})\b", pattern)
     } else {
         pattern
     };
@@ -247,7 +254,7 @@ pub fn search_project<P: AsRef<std::path::Path>>(
         .into_iter()
         .filter_entry(|entry| {
             let file_name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_dir() {
+            if entry.depth() > 0 && entry.file_type().is_dir() {
                 !matches!(
                     file_name.as_ref(),
                     ".git" | "target" | "node_modules" | "dist" | "build" | ".idea" | ".vscode" | ".zed"
@@ -419,5 +426,45 @@ mod tests {
             nl_only.is_empty(),
             "Scope covering only a non-empty line's trailing newline must be skipped"
         );
+
+        // whole_word + regex alternation must group alternatives: `foo|bar` must NOT match inside `foobar`
+        let mut ww = Editor::new();
+        ww.insert(0, "foobar foo bar");
+        let q_ww = SearchQuery {
+            pattern: "foo|bar".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: true, use_regex: true },
+        };
+        let ww_res = ww.search_checked(&q_ww).unwrap();
+        assert_eq!(ww_res.len(), 2);
+        assert_eq!(ww_res[0].char_range, 7..10);
+        assert_eq!(ww_res[1].char_range, 11..14);
+
+        // Whole-buffer anchor `\Afoo` must only match line 0, and CRLF `foo$` must match in scoped fallback
+        let mut anch = Editor::new();
+        anch.insert(0, "foo\r\nfoo\r\n");
+        let q_start = SearchQuery {
+            pattern: r"\Afoo".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: false, use_regex: true },
+        };
+        assert!(!q_start.can_scan_line_by_line(false));
+        assert_eq!(anch.search_checked(&q_start).unwrap().len(), 1);
+        let q_eol = SearchQuery {
+            pattern: "foo$".to_string(),
+            flags: SearchFlags { match_case: false, whole_word: false, use_regex: true },
+        };
+        assert_eq!(anch.search_in_range_checked(&q_eol, Some(0..10)).unwrap().len(), 2);
+
+        // search_project must NOT prune a root directory named `build` and must return empty on max_results == 0
+        let root_build = std::env::temp_dir().join(format!("zee_search_root_{}", std::process::id())).join("build");
+        let _ = std::fs::remove_dir_all(root_build.parent().unwrap());
+        std::fs::create_dir_all(&root_build).unwrap();
+        std::fs::write(root_build.join("a.txt"), "needle here\n").unwrap();
+        let q_proj = SearchQuery {
+            pattern: "needle".to_string(),
+            flags: SearchFlags::default(),
+        };
+        assert_eq!(search_project(&root_build, &q_proj, 10).len(), 1);
+        assert!(search_project(&root_build, &q_proj, 0).is_empty());
+        let _ = std::fs::remove_dir_all(root_build.parent().unwrap());
     }
 }

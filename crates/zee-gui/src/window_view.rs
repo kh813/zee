@@ -88,21 +88,22 @@ impl VcsStatusCache {
     }
 
     /// Applies the result of a background VCS status query if it still matches the latest
-    /// in-flight key and generation. Returns `true` if the status changed.
+    /// in-flight key and generation. Returns `None` when the response is stale and must be
+    /// ignored, or `Some(changed)` when accepted into the cache.
     pub(crate) fn apply_result(
         &mut self,
         key: (PathBuf, usize),
         generation: u64,
         status: zee_core::vcs::VcsStatus,
-    ) -> bool {
+    ) -> Option<bool> {
         if generation != self.generation || self.in_flight_key.as_ref() != Some(&key) {
-            return false;
+            return None;
         }
         let prev = self.status_for(&key);
         self.in_flight_key = None;
         self.cached_key = Some(key);
         self.status = status;
-        prev != self.status
+        Some(prev != self.status)
     }
 
     /// Directly stores a known-fresh VCS status (e.g. computed atomically during async folder open)
@@ -186,6 +187,9 @@ pub struct WindowView {
     external_check_in_flight: bool,
     /// Monotonic counter so stale background folder loads never overwrite a newer selection.
     folder_load_generation: u64,
+    /// Optional explicit encoding requested by `ReopenWithEncoding` while an Unsaved Changes
+    /// confirmation modal is open for that editor.
+    pending_reopen_encoding: Option<(u64, zee_core::Encoding)>,
 }
 
 impl WindowView {
@@ -601,27 +605,10 @@ impl WindowView {
             }
         }).detach();
 
-        cx.subscribe(&find_panel, |_this, _find_panel, event: &FindPanelEvent, cx| {
+        cx.subscribe(&find_panel, |this, _find_panel, event: &FindPanelEvent, cx| {
             match event {
                 FindPanelEvent::Close => {
-                    cx.spawn(|_, cx: &mut AsyncApp| {
-                        let cx = cx.clone();
-                        async move {
-                            cx.update(|cx| {
-                                if let Some(window_handle) = cx.active_window() {
-                                    let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                                        if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                                            view_handle.update(cx, |view, cx| {
-                                                view.editor.update(cx, |editor, cx| {
-                                                    editor.focus_handle.focus(window, cx);
-                                                });
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    }).detach();
+                    this.restore_editor_focus(cx);
                 }
             }
         }).detach();
@@ -651,6 +638,7 @@ impl WindowView {
             open_dialog_in_flight: false,
             external_check_in_flight: false,
             folder_load_generation: 0,
+            pending_reopen_encoding: None,
         };
         // Prime VCS status cache asynchronously on startup without blocking the UI thread.
         view.schedule_vcs_refresh(cx);
@@ -671,6 +659,26 @@ impl WindowView {
         cx.notify();
     }
 
+    /// Defers restoring keyboard focus to this specific window's editor view (never targeting an
+    /// unrelated `cx.active_window()` in multi-window sessions) to avoid GPUI update re-entrancy.
+    fn restore_editor_focus(&self, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        let editor = self.editor.clone();
+        cx.spawn(move |_, cx: &mut AsyncApp| {
+            let cx = cx.clone();
+            async move {
+                let _ = cx.update(|cx| {
+                    let _ = cx.update_window(window_handle, |_any_view, window, cx| {
+                        editor.update(cx, |editor, cx| {
+                            editor.focus_handle.focus(window, cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     fn show_dialog(&mut self, dialog_type: DialogType, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| Dialog::new(self.workspace.clone(), self.i18n.clone(), dialog_type, cx));
         cx.subscribe(&dialog, |this, dialog_entity, event, cx| {
@@ -681,6 +689,7 @@ impl WindowView {
                     if this.dialog.as_ref().map(|d| d.entity_id()) != Some(dialog_entity.entity_id()) {
                         return;
                     }
+                    this.pending_reopen_encoding = None;
                     this.dismiss_dialog(cx);
                     if this.workspace.read(cx).pending_alert.is_some() {
                         if let Some((title, message)) = this.workspace.update(cx, |w, _| w.take_pending_alert()) {
@@ -688,26 +697,9 @@ impl WindowView {
                             return;
                         }
                     }
-                    
-                    // Defer focus restoration to avoid re-entrancy
-                    cx.spawn(|_, cx: &mut AsyncApp| {
-                        let cx = cx.clone();
-                        async move {
-                            cx.update(|cx| {
-                                if let Some(window_handle) = cx.active_window() {
-                                    let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                                        if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                                            view_handle.update(cx, |view, cx| {
-                                                view.editor.update(cx, |editor, cx| {
-                                                    editor.focus_handle.focus(window, cx);
-                                                });
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    }).detach();
+
+                    // Defer focus restoration to this window to avoid re-entrancy
+                    this.restore_editor_focus(cx);
                 }
                 DialogEvent::Save(intent) => {
                     // Use the two-phase async save pipeline so saving from the Unsaved Changes
@@ -715,25 +707,48 @@ impl WindowView {
                     // (and a Save As sheet when saving an untitled buffer) to finish before
                     // closing the tab/window, reloading, or quitting.
                     let intent = *intent;
-                    let save_job = this.workspace.update(cx, |w, _| {
-                        w.prepare_active_editor_save_payload(None)
-                    });
-                    let untitled_prompt = if save_job.is_none() {
-                        let ws = this.workspace.read(cx);
-                        ws.active_editor().filter(|e| e.path.is_none()).map(|active| {
-                            let (dir, suggested) = resolve_save_prompt_defaults(
-                                None,
-                                active.syntax_highlighter.as_ref(),
-                                &ws.file_tree.root_path,
-                                ws.has_custom_root,
-                            );
-                            cx.prompt_for_new_path(&dir, suggested.as_deref())
+                    let pending_reopen_enc = if intent == UnsavedChangesIntent::Reload {
+                        this.pending_reopen_encoding.take()
+                    } else {
+                        this.pending_reopen_encoding = None;
+                        None
+                    };
+                    let target_editor_id = this.workspace.read(cx).active_editor().map(|e| e.id);
+                    let save_job = target_editor_id.and_then(|id| {
+                        this.workspace.update(cx, |w, _| {
+                            w.prepare_editor_save_payload_by_id(id, None)
                         })
+                    });
+                    let mut opened_save_sheet = false;
+                    let untitled_prompt = if save_job.is_none() && !this.save_dialog_in_flight {
+                        let prompt_args = {
+                            let ws = this.workspace.read(cx);
+                            target_editor_id
+                                .and_then(|id| ws.editors.iter().find(|e| e.id == id))
+                                .filter(|e| e.path.is_none())
+                                .map(|active| {
+                                    resolve_save_prompt_defaults(
+                                        None,
+                                        active.syntax_highlighter.as_ref(),
+                                        &ws.file_tree.root_path,
+                                        ws.has_custom_root,
+                                    )
+                                })
+                        };
+                        if let Some((dir, suggested)) = prompt_args {
+                            this.save_dialog_in_flight = true;
+                            opened_save_sheet = true;
+                            Some(cx.prompt_for_new_path(&dir, suggested.as_deref()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
                     this.dismiss_dialog(cx);
 
+                    let window_handle = this.window_handle;
+                    let editor_view = this.editor.clone();
                     let bg_executor = cx.background_executor().clone();
                     cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
                         let mut cx = cx.clone();
@@ -745,48 +760,57 @@ impl WindowView {
                                     Ok(Ok(path)) => path,
                                     _ => None,
                                 };
+                                if opened_save_sheet {
+                                    let _ = this_weak.update(&mut cx, |view, _| {
+                                        view.save_dialog_in_flight = false;
+                                    });
+                                }
                                 let Some(path) = chosen_path else {
                                     // User cancelled Save As:
                                     // - If an auto-update restart is waiting on exit, immediately
                                     //   re-open the Unsaved Changes dialog so the user can choose
                                     //   another filename, Don't Save, or explicitly Cancel back to
                                     //   the editor (where the persistent restart banner remains visible).
-                                    // - Otherwise, restore keyboard focus to the editor cleanly.
+                                    // - Otherwise, restore keyboard focus to this window's editor cleanly.
                                     let _ = cx.update(|cx| {
                                         let update_pending = crate::app::pending_restart_kind(cx)
                                             == crate::app::PendingRestartKind::AfterUpdate;
                                         if intent == UnsavedChangesIntent::Quit && update_pending {
                                             cx.dispatch_action(&Quit {});
-                                        } else if let Some(window_handle) = cx.active_window() {
-                                            let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                                                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                                                    view_handle.update(cx, |view, cx| {
-                                                        view.editor.update(cx, |editor, cx| {
-                                                            editor.focus_handle.focus(window, cx);
-                                                        });
-                                                    });
-                                                }
+                                        } else {
+                                            let _ = cx.update_window(window_handle, |_any_view, window, cx| {
+                                                editor_view.update(cx, |editor, cx| {
+                                                    editor.focus_handle.focus(window, cx);
+                                                });
                                             });
                                         }
                                     });
                                     return;
                                 };
-                                this_weak
-                                    .update(&mut cx, |view, cx| {
-                                        view.workspace.update(cx, |w, _| {
-                                            let completed = zee_core::buffer::ensure_default_extension(
-                                                path,
-                                                w.active_editor().and_then(|e| e.syntax_highlighter.as_ref()),
-                                            );
-                                            w.prepare_active_editor_save_payload(Some(completed))
+                                target_editor_id.and_then(|editor_id| {
+                                    this_weak
+                                        .update(&mut cx, |view, cx| {
+                                            view.workspace.update(cx, |w, _| {
+                                                let syntax = w
+                                                    .editors
+                                                    .iter()
+                                                    .find(|e| e.id == editor_id)
+                                                    .and_then(|e| e.syntax_highlighter.as_ref());
+                                                let completed = zee_core::buffer::ensure_default_extension(
+                                                    path,
+                                                    syntax,
+                                                );
+                                                w.prepare_editor_save_payload_by_id(editor_id, Some(completed))
+                                            })
                                         })
-                                    })
-                                    .ok()
-                                    .flatten()
+                                        .ok()
+                                        .flatten()
+                                })
                             } else {
                                 None
                             };
 
+                            let mut saved_editor_id = None;
                             if let Some((editor_id, payload)) = save_job {
                                 let target_path = payload.target_path.clone();
                                 let snapshot_undo_len = payload.snapshot_undo_len;
@@ -820,6 +844,7 @@ impl WindowView {
                                         return;
                                     }
                                     Ok(disk_snapshot) => {
+                                        saved_editor_id = Some(editor_id);
                                         let _ = this_weak.update(&mut cx, |view, cx| {
                                             view.workspace.update(cx, |w, cx| {
                                                 w.complete_editor_save(
@@ -833,7 +858,15 @@ impl WindowView {
                                                 cx.notify();
                                             });
                                             if intent == UnsavedChangesIntent::Reload {
-                                                view.spawn_async_reload_by_id(editor_id, false, cx);
+                                                let enc = pending_reopen_enc
+                                                    .filter(|(id, _)| *id == editor_id)
+                                                    .map(|(_, enc)| enc);
+                                                view.spawn_async_reload_by_id_with_encoding(
+                                                    editor_id,
+                                                    enc,
+                                                    false,
+                                                    cx,
+                                                );
                                             }
                                             view.update_native_menus(cx);
                                         });
@@ -841,8 +874,13 @@ impl WindowView {
                                 }
                             } else if intent == UnsavedChangesIntent::Reload {
                                 let _ = this_weak.update(&mut cx, |view, cx| {
-                                    if let Some(active_id) = view.workspace.read(cx).active_editor().map(|e| e.id) {
-                                        view.spawn_async_reload_by_id(active_id, false, cx);
+                                    if let Some(reload_id) = target_editor_id
+                                        .or_else(|| view.workspace.read(cx).active_editor().map(|e| e.id))
+                                    {
+                                        let enc = pending_reopen_enc
+                                            .filter(|(id, _)| *id == reload_id)
+                                            .map(|(_, enc)| enc);
+                                        view.spawn_async_reload_by_id_with_encoding(reload_id, enc, false, cx);
                                     }
                                 });
                             }
@@ -854,26 +892,41 @@ impl WindowView {
                                 return;
                             }
 
-                            cx.update(|cx| {
-                                // Restore focus
-                                if let Some(window_handle) = cx.active_window() {
-                                    let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                                        if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                                            view_handle.update(cx, |view, cx| {
-                                                view.editor.update(cx, |editor, cx| {
-                                                    editor.focus_handle.focus(window, cx);
-                                                });
-                                            });
+                            if intent == UnsavedChangesIntent::CloseTab {
+                                if let Some(close_id) = saved_editor_id {
+                                    let _ = this_weak.update(&mut cx, |view, cx| {
+                                        let closed = view.workspace.update(cx, |w, cx| {
+                                            let is_clean = w
+                                                .editors
+                                                .iter()
+                                                .find(|e| e.id == close_id)
+                                                .map(|e| !e.is_modified())
+                                                .unwrap_or(false);
+                                            if is_clean && w.close_editor_by_id(close_id) {
+                                                cx.notify();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if closed {
+                                            view.update_native_menus(cx);
                                         }
                                     });
                                 }
+                            }
+
+                            let _ = cx.update(|cx| {
+                                // Restore focus to this window's editor
+                                let _ = cx.update_window(window_handle, |_any_view, window, cx| {
+                                    editor_view.update(cx, |editor, cx| {
+                                        editor.focus_handle.focus(window, cx);
+                                    });
+                                });
 
                                 // Dispatch follow-up action after disk write has completed
-                                match intent {
-                                    UnsavedChangesIntent::Quit => cx.dispatch_action(&Quit {}),
-                                    UnsavedChangesIntent::CloseTab => cx.dispatch_action(&CloseTab {}),
-                                    UnsavedChangesIntent::CloseWindow => {},
-                                    UnsavedChangesIntent::Reload => {},
+                                if intent == UnsavedChangesIntent::Quit {
+                                    cx.dispatch_action(&Quit {});
                                 }
                             });
                         }
@@ -881,6 +934,12 @@ impl WindowView {
                 }
                 DialogEvent::DontSave(intent) => {
                     let intent = *intent;
+                    let pending_reopen_enc = if intent == UnsavedChangesIntent::Reload {
+                        this.pending_reopen_encoding.take()
+                    } else {
+                        this.pending_reopen_encoding = None;
+                        None
+                    };
                     let reload_editor_id = if intent == UnsavedChangesIntent::Reload {
                         this.workspace.read(cx).active_editor().map(|e| e.id)
                     } else {
@@ -894,7 +953,10 @@ impl WindowView {
                     }
                     this.dismiss_dialog(cx);
                     if let Some(editor_id) = reload_editor_id {
-                        this.spawn_async_reload_by_id(editor_id, false, cx);
+                        let enc = pending_reopen_enc
+                            .filter(|(id, _)| *id == editor_id)
+                            .map(|(_, enc)| enc);
+                        this.spawn_async_reload_by_id_with_encoding(editor_id, enc, false, cx);
                     }
                     if intent == UnsavedChangesIntent::CloseWindow {
                         this.continue_close_window(cx);
@@ -902,30 +964,23 @@ impl WindowView {
                     }
                     // Keep the window open even when discarding & closing its last tab (CloseTab).
                     this.update_native_menus(cx);
-                    
+
+                    let window_handle = this.window_handle;
+                    let editor_view = this.editor.clone();
                     cx.spawn(move |_, cx: &mut AsyncApp| {
                         let cx = cx.clone();
                         async move {
-                            cx.update(|cx| {
-                                // Restore focus
-                                if let Some(window_handle) = cx.active_window() {
-                                    let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                                        if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                                            view_handle.update(cx, |view, cx| {
-                                                view.editor.update(cx, |editor, cx| {
-                                                    editor.focus_handle.focus(window, cx);
-                                                });
-                                            });
-                                        }
+                            let _ = cx.update(|cx| {
+                                // Restore focus to this window's editor
+                                let _ = cx.update_window(window_handle, |_any_view, window, cx| {
+                                    editor_view.update(cx, |editor, cx| {
+                                        editor.focus_handle.focus(window, cx);
                                     });
-                                }
-                                
-                                // Dispatch action
-                                match intent {
-                                    UnsavedChangesIntent::Quit => cx.dispatch_action(&Quit {}),
-                                    UnsavedChangesIntent::CloseTab => {},
-                                    UnsavedChangesIntent::CloseWindow => {},
-                                    UnsavedChangesIntent::Reload => {},
+                                });
+
+                                // Dispatch follow-up action
+                                if intent == UnsavedChangesIntent::Quit {
+                                    cx.dispatch_action(&Quit {});
                                 }
                             });
                         }
@@ -935,6 +990,7 @@ impl WindowView {
                     let editor_id = *editor_id;
                     this.dismiss_dialog(cx);
                     this.spawn_async_reload_by_id(editor_id, false, cx);
+                    this.restore_editor_focus(cx);
                 }
                 DialogEvent::ExternalKeepLocal { editor_id, disk_snapshot } => {
                     let editor_id = *editor_id;
@@ -944,46 +1000,51 @@ impl WindowView {
                         cx.notify();
                     });
                     this.dismiss_dialog(cx);
+                    this.restore_editor_focus(cx);
                 }
                 DialogEvent::ExternalOverwrite { editor_id } => {
                     let editor_id = *editor_id;
                     this.dismiss_dialog(cx);
-                    let is_active = this.workspace.read(cx).active_editor().map(|e| e.id) == Some(editor_id);
-                    if is_active {
-                        this.spawn_async_save(None, cx);
-                    }
+                    this.spawn_async_save_by_id(editor_id, None, cx);
+                    this.restore_editor_focus(cx);
                 }
                 DialogEvent::ExportConfig => {
                     this.dismiss_dialog(cx);
-                    Self::trigger_export(false, this.i18n.clone(), cx);
+                    this.trigger_export(false, cx);
                 }
                 DialogEvent::ExportAll => {
                     this.dismiss_dialog(cx);
-                    Self::trigger_export(true, this.i18n.clone(), cx);
+                    this.trigger_export(true, cx);
                 }
                 DialogEvent::ImportBackup => {
                     this.dismiss_dialog(cx);
-                    Self::trigger_import(this.i18n.clone(), cx);
+                    this.trigger_import(cx);
                 }
                 DialogEvent::CreateFile { parent_dir, filename } => {
                     this.dismiss_dialog(cx);
                     let parent_dir = parent_dir.clone();
                     let filename = filename.clone();
                     let err_title = this.i18n.get("dialog.file_op_error_title").to_string();
-                    this.workspace.update(cx, |w, cx| {
-                        match w.file_tree.create_file(&parent_dir, &filename) {
+                    let had_error = this.workspace.update(cx, |w, cx| {
+                        let failed = match w.file_tree.create_file(&parent_dir, &filename) {
                             Ok(path) => {
                                 if let Ok(editor) = zee_core::buffer::Editor::from_file(&path) {
                                     w.add_editor(editor);
                                     w.update_outline();
                                 }
+                                false
                             }
                             Err(e) => {
                                 w.set_alert(err_title, e.to_string());
+                                true
                             }
-                        }
+                        };
                         cx.notify();
+                        failed
                     });
+                    if !had_error {
+                        this.restore_editor_focus(cx);
+                    }
                     cx.notify();
                 }
                 DialogEvent::CreateFolder { parent_dir, folder_name } => {
@@ -991,12 +1052,19 @@ impl WindowView {
                     let parent_dir = parent_dir.clone();
                     let folder_name = folder_name.clone();
                     let err_title = this.i18n.get("dialog.file_op_error_title").to_string();
-                    this.workspace.update(cx, |w, cx| {
-                        if let Err(e) = w.file_tree.create_folder(&parent_dir, &folder_name) {
+                    let had_error = this.workspace.update(cx, |w, cx| {
+                        let failed = if let Err(e) = w.file_tree.create_folder(&parent_dir, &folder_name) {
                             w.set_alert(err_title, e.to_string());
-                        }
+                            true
+                        } else {
+                            false
+                        };
                         cx.notify();
+                        failed
                     });
+                    if !had_error {
+                        this.restore_editor_focus(cx);
+                    }
                     cx.notify();
                 }
                 DialogEvent::RenameItem { target_path, new_name } => {
@@ -1004,25 +1072,31 @@ impl WindowView {
                     let target_path = target_path.clone();
                     let new_name = new_name.clone();
                     let err_title = this.i18n.get("dialog.file_op_error_title").to_string();
-                    this.workspace.update(cx, |w, cx| {
-                        match w.file_tree.rename_item(&target_path, &new_name) {
+                    let had_error = this.workspace.update(cx, |w, cx| {
+                        let failed = match w.file_tree.rename_item(&target_path, &new_name) {
                             Ok(new_path) => {
                                 w.update_editor_paths_for_rename(&target_path, &new_path);
+                                false
                             }
                             Err(e) => {
                                 w.set_alert(err_title, e.to_string());
+                                true
                             }
-                        }
+                        };
                         cx.notify();
+                        failed
                     });
+                    if !had_error {
+                        this.restore_editor_focus(cx);
+                    }
                     cx.notify();
                 }
                 DialogEvent::DeleteItem { target_path } => {
                     this.dismiss_dialog(cx);
                     let target_path = target_path.clone();
                     let err_title = this.i18n.get("dialog.file_op_error_title").to_string();
-                    this.workspace.update(cx, |w, cx| {
-                        match w.file_tree.delete_item(&target_path) {
+                    let had_error = this.workspace.update(cx, |w, cx| {
+                        let failed = match w.file_tree.delete_item(&target_path) {
                             Ok(()) => {
                                 let to_close: Vec<usize> = w.editors.iter().enumerate()
                                     .filter_map(|(idx, e)| {
@@ -1037,13 +1111,19 @@ impl WindowView {
                                 for idx in to_close.into_iter().rev() {
                                     w.close_editor(idx);
                                 }
+                                false
                             }
                             Err(e) => {
                                 w.set_alert(err_title, e.to_string());
+                                true
                             }
-                        }
+                        };
                         cx.notify();
+                        failed
                     });
+                    if !had_error {
+                        this.restore_editor_focus(cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -1056,17 +1136,16 @@ impl WindowView {
         if let Some(window) = window {
             dialog.update(cx, |d, cx| d.focus(window, cx));
         } else {
-            cx.spawn(|_, cx: &mut AsyncApp| {
+            let window_handle = self.window_handle;
+            cx.spawn(move |_, cx: &mut AsyncApp| {
                 let cx = cx.clone();
                 async move {
-                    cx.update(|cx| {
-                        if let Some(window_handle) = cx.active_window() {
-                            let _ = cx.update_window(window_handle, |_any_view, window, cx| {
-                                dialog.update(cx, |d, cx| {
-                                    d.focus(window, cx);
-                                });
+                    let _ = cx.update(|cx| {
+                        let _ = cx.update_window(window_handle, |_any_view, window, cx| {
+                            dialog.update(cx, |d, cx| {
+                                d.focus(window, cx);
                             });
-                        }
+                        });
                     });
                 }
             }).detach();
@@ -1284,8 +1363,15 @@ impl WindowView {
     ///   tab switching/reordering/closing during disk I/O cannot affect another buffer, and
     ///   refreshes native menus asynchronously.
     fn spawn_async_save(&mut self, target_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(editor_id) = self.workspace.read(cx).active_editor().map(|e| e.id) else {
+            return;
+        };
+        self.spawn_async_save_by_id(editor_id, target_path, cx);
+    }
+
+    fn spawn_async_save_by_id(&mut self, editor_id: u64, target_path: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some((editor_id, payload)) = self.workspace.update(cx, |w, _| {
-            w.prepare_active_editor_save_payload(target_path)
+            w.prepare_editor_save_payload_by_id(editor_id, target_path)
         }) else {
             return;
         };
@@ -1379,7 +1465,7 @@ impl WindowView {
         if self.save_dialog_in_flight {
             return;
         }
-        let (dir, suggested, was_untitled) = {
+        let (editor_id, dir, suggested, was_untitled) = {
             let ws = self.workspace.read(cx);
             let Some(active) = ws.active_editor() else {
                 return;
@@ -1390,7 +1476,7 @@ impl WindowView {
                 &ws.file_tree.root_path,
                 ws.has_custom_root,
             );
-            (dir, suggested, active.path.is_none())
+            (active.id, dir, suggested, active.path.is_none())
         };
 
         self.save_dialog_in_flight = true;
@@ -1413,14 +1499,16 @@ impl WindowView {
                     if let Some(path) = chosen_path {
                         let final_path = if was_untitled {
                             let ws = view.workspace.read(cx);
-                            zee_core::buffer::ensure_default_extension(
-                                path,
-                                ws.active_editor().and_then(|e| e.syntax_highlighter.as_ref()),
-                            )
+                            let syntax = ws
+                                .editors
+                                .iter()
+                                .find(|e| e.id == editor_id)
+                                .and_then(|e| e.syntax_highlighter.as_ref());
+                            zee_core::buffer::ensure_default_extension(path, syntax)
                         } else {
                             path
                         };
-                        view.spawn_async_save(Some(final_path), cx);
+                        view.spawn_async_save_by_id(editor_id, Some(final_path), cx);
                     }
                 });
             }
@@ -1432,6 +1520,18 @@ impl WindowView {
     /// When `only_if_clean` is `true` (auto-reload on focus regain), aborts silently if the user
     /// modified the buffer while the background read was in flight.
     fn spawn_async_reload_by_id(&mut self, editor_id: u64, only_if_clean: bool, cx: &mut Context<Self>) {
+        self.spawn_async_reload_by_id_with_encoding(editor_id, None, only_if_clean, cx);
+    }
+
+    /// Reloads the buffer matching `editor_id` off the UI thread, optionally decoding the file
+    /// bytes with an explicit [`zee_core::Encoding`] instead of auto-detecting.
+    fn spawn_async_reload_by_id_with_encoding(
+        &mut self,
+        editor_id: u64,
+        explicit_encoding: Option<zee_core::Encoding>,
+        only_if_clean: bool,
+        cx: &mut Context<Self>,
+    ) {
         let path = {
             let ws = self.workspace.read(cx);
             ws.editors
@@ -1449,7 +1549,13 @@ impl WindowView {
             let mut cx = cx.clone();
             async move {
                 let res = bg_executor
-                    .spawn(async move { Editor::read_reload_payload(&path) })
+                    .spawn(async move {
+                        if let Some(enc) = explicit_encoding {
+                            Editor::read_reload_payload_with_encoding(&path, enc)
+                        } else {
+                            Editor::read_reload_payload(&path)
+                        }
+                    })
                     .await;
                 match res {
                     Ok(payload) => {
@@ -1558,14 +1664,29 @@ impl WindowView {
                     }
 
                     if let zee_core::buffer::ExternalChangeStatus::Modified(disk_snapshot) = status {
-                        let still_clean = view
+                        // Look up the target editor first so a tab closed while the stat was in
+                        // flight never opens a ghost `[No Name]` dialog, and ensure its baseline
+                        // snapshot still matches (i.e. the user didn't save/reload in the meantime).
+                        let editor_state = view
                             .workspace
                             .read(cx)
                             .editors
                             .iter()
                             .find(|e| e.id == editor_id)
-                            .map(|e| !e.is_modified())
-                            .unwrap_or(false);
+                            .map(|e| {
+                                let filename = e
+                                    .path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| view.i18n.get("status.no_name").to_string());
+                                (!e.is_modified(), e.disk_snapshot, filename)
+                            });
+                        let Some((still_clean, current_baseline, filename)) = editor_state else {
+                            return;
+                        };
+                        if current_baseline != Some(baseline) {
+                            return;
+                        }
 
                         if still_clean {
                             if let Some(payload) = reload_payload {
@@ -1578,15 +1699,6 @@ impl WindowView {
                                 view.spawn_async_reload_by_id(editor_id, true, cx);
                             }
                         } else if view.dialog.is_none() {
-                            let filename = view
-                                .workspace
-                                .read(cx)
-                                .editors
-                                .iter()
-                                .find(|e| e.id == editor_id)
-                                .and_then(|e| e.path.as_ref())
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| view.i18n.get("status.no_name").to_string());
                             view.show_dialog(
                                 DialogType::ExternalChange {
                                     editor_id,
@@ -2658,7 +2770,13 @@ impl WindowView {
                     .await;
 
                 let _ = this.update(&mut cx, |view, cx| {
-                    let cache_changed = view.vcs_status_cache.apply_result(cache_key.clone(), generation, status.clone());
+                    let Some(cache_changed) = view
+                        .vcs_status_cache
+                        .apply_result(cache_key.clone(), generation, status.clone())
+                    else {
+                        // Stale generation or superseded key: do not overwrite newer Workspace VCS state.
+                        return;
+                    };
                     let current_probe = view.workspace.read(cx).active_vcs_probe_dir();
                     let mut panel_changed = false;
                     if current_probe == cache_key.0 {
@@ -3160,15 +3278,15 @@ impl WindowView {
     }
 
     fn handle_export_config(&mut self, _: &ExportConfig, _window: &mut Window, cx: &mut Context<Self>) {
-        Self::trigger_export(false, self.i18n.clone(), cx);
+        self.trigger_export(false, cx);
     }
 
     fn handle_export_all(&mut self, _: &ExportAll, _window: &mut Window, cx: &mut Context<Self>) {
-        Self::trigger_export(true, self.i18n.clone(), cx);
+        self.trigger_export(true, cx);
     }
 
     fn handle_import_config(&mut self, _: &ImportConfig, _window: &mut Window, cx: &mut Context<Self>) {
-        Self::trigger_import(self.i18n.clone(), cx);
+        self.trigger_import(cx);
     }
 
     fn handle_manage_plugins(&mut self, _: &ManagePlugins, window: &mut Window, cx: &mut Context<Self>) {
@@ -3200,6 +3318,7 @@ impl WindowView {
         };
 
         if is_modified {
+            self.pending_reopen_encoding = None;
             self.show_dialog(
                 DialogType::UnsavedChanges {
                     filename: file_name,
@@ -3250,14 +3369,17 @@ impl WindowView {
         }
     }
 
-    fn trigger_export(include_plugins: bool, _i18n: I18n, cx: &mut Context<Self>) {
+    fn trigger_export(&mut self, include_plugins: bool, cx: &mut Context<Self>) {
+        if self.save_dialog_in_flight {
+            return;
+        }
         let default_name = if include_plugins { "zee-backup.zip" } else { "zee-config.zip" };
         let default_dir = zee_core::file_tree::user_root_dir();
+        self.save_dialog_in_flight = true;
         let path_receiver = cx.prompt_for_new_path(&default_dir, Some(default_name));
         let bg_executor = cx.background_executor().clone();
-        let view_handle = cx.entity().clone();
-        cx.spawn(move |_, cx: &mut AsyncApp| {
-            let cx = cx.clone();
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
             async move {
                 let chosen = match path_receiver.await {
                     Ok(Ok(path)) => path,
@@ -3267,36 +3389,41 @@ impl WindowView {
                     }
                     Err(_) => None,
                 };
+                let _ = this_weak.update(&mut cx, |this, _| {
+                    this.save_dialog_in_flight = false;
+                });
 
                 if let Some(path) = chosen {
                     let path_for_bg = path.clone();
                     let res = bg_executor
                         .spawn(async move { zee_core::export_backup(&path_for_bg, include_plugins) })
                         .await;
-                    let _ = cx.update(|cx| {
-                        view_handle.update(cx, |this, cx| {
-                            match res {
-                                Ok(report) => {
-                                    let title = this.i18n.get("dialog.backup.export_title").to_string();
-                                    let msg = this.i18n.get("dialog.backup.export_success")
-                                        .replace("{count}", &report.total_files.to_string())
-                                        .replace("{path}", &path.to_string_lossy());
-                                    this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
-                                }
-                                Err(e) => {
-                                    let title = this.i18n.get("dialog.backup.error_title").to_string();
-                                    let msg = format!("{}", e);
-                                    this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
-                                }
+                    let _ = this_weak.update(&mut cx, |this, cx| {
+                        match res {
+                            Ok(report) => {
+                                let title = this.i18n.get("dialog.backup.export_title").to_string();
+                                let msg = this.i18n.get("dialog.backup.export_success")
+                                    .replace("{count}", &report.total_files.to_string())
+                                    .replace("{path}", &path.to_string_lossy());
+                                this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
                             }
-                        });
+                            Err(e) => {
+                                let title = this.i18n.get("dialog.backup.error_title").to_string();
+                                let msg = format!("{}", e);
+                                this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
+                            }
+                        }
                     });
                 }
             }
         }).detach();
     }
 
-    fn trigger_import(_i18n: I18n, cx: &mut Context<Self>) {
+    fn trigger_import(&mut self, cx: &mut Context<Self>) {
+        if self.open_dialog_in_flight {
+            return;
+        }
+        self.open_dialog_in_flight = true;
         let path_receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -3304,9 +3431,8 @@ impl WindowView {
             prompt: None,
         });
         let bg_executor = cx.background_executor().clone();
-        let view_handle = cx.entity().clone();
-        cx.spawn(move |_, cx: &mut AsyncApp| {
-            let cx = cx.clone();
+        cx.spawn(move |this_weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
             async move {
                 let chosen = match path_receiver.await {
                     Ok(Ok(paths)) => paths.and_then(|mut v| v.drain(..).next()),
@@ -3316,34 +3442,36 @@ impl WindowView {
                     }
                     Err(_) => None,
                 };
+                let _ = this_weak.update(&mut cx, |this, _| {
+                    this.open_dialog_in_flight = false;
+                });
 
                 if let Some(path) = chosen {
                     let path_for_bg = path.clone();
                     let res = bg_executor
                         .spawn(async move { zee_core::import_backup(&path_for_bg) })
                         .await;
-                    let _ = cx.update(|cx| {
-                        view_handle.update(cx, |this, cx| {
-                            match res {
-                                Ok(report) => {
-                                    this.workspace.update(cx, |w, cx| {
-                                        w.reload_config();
-                                        w.reload_plugins();
-                                        cx.notify();
-                                    });
-                                    crate::app::reload_plugins_all_windows(cx);
-                                    let title = this.i18n.get("dialog.backup.import_title").to_string();
-                                    let msg = this.i18n.get("dialog.backup.import_success")
-                                        .replace("{count}", &report.total_files.to_string());
-                                    this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
-                                }
-                                Err(e) => {
-                                    let title = this.i18n.get("dialog.backup.error_title").to_string();
-                                    let msg = format!("{}", e);
-                                    this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
-                                }
+                    let _ = this_weak.update(&mut cx, |this, cx| {
+                        match res {
+                            Ok(report) => {
+                                let appearance = cx.window_appearance();
+                                this.workspace.update(cx, |w, cx| {
+                                    w.reload_config_with_appearance(appearance);
+                                    w.reload_plugins();
+                                    cx.notify();
+                                });
+                                crate::app::reload_plugins_all_windows(cx);
+                                let title = this.i18n.get("dialog.backup.import_title").to_string();
+                                let msg = this.i18n.get("dialog.backup.import_success")
+                                    .replace("{count}", &report.total_files.to_string());
+                                this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
                             }
-                        });
+                            Err(e) => {
+                                let title = this.i18n.get("dialog.backup.error_title").to_string();
+                                let msg = format!("{}", e);
+                                this.show_dialog(DialogType::Message { title, message: msg }, None, cx);
+                            }
+                        }
                     });
                 }
             }
@@ -3444,25 +3572,20 @@ impl WindowView {
                                 if res.refresh_tree || res.open_history {
                                     view.vcs_status_cache.invalidate();
                                 }
+                                let mut reload_targets: Vec<(u64, bool)> = Vec::new();
                                 view.workspace.update(cx, |w, cx| {
                                     if res.refresh_tree {
                                         w.file_tree.refresh();
                                     }
                                     if res.reload_buffers {
-                                        let active_idx = w.active_editor_index;
-                                        for (idx, editor) in w.editors.iter_mut().enumerate() {
-                                            if let Some(path) = editor.path.clone() {
-                                                let should_reload = !editor.is_modified()
-                                                    || idx == active_idx
-                                                    || path == target_path_for_reload;
-                                                if should_reload {
-                                                    if let Ok(new_buf) = Editor::from_file(&path) {
-                                                        *editor = new_buf;
-                                                    }
+                                        for editor in &w.editors {
+                                            if let Some(path) = editor.path.as_ref() {
+                                                let is_explicit_target = *path == target_path_for_reload;
+                                                if is_explicit_target || !editor.is_modified() {
+                                                    reload_targets.push((editor.id, !is_explicit_target));
                                                 }
                                             }
                                         }
-                                        w.update_outline();
                                     }
                                     if res.open_history {
                                         w.vcs_selected_dir = Some(repo_root_for_history.clone());
@@ -3473,6 +3596,9 @@ impl WindowView {
                                     }
                                     cx.notify();
                                 });
+                                for (editor_id, only_if_clean) in reload_targets {
+                                    view.spawn_async_reload_by_id(editor_id, only_if_clean, cx);
+                                }
                                 if res.refresh_tree || res.open_history {
                                     view.schedule_vcs_refresh(cx);
                                 }
@@ -3510,20 +3636,37 @@ impl WindowView {
         .detach();
     }
 
-    fn handle_reopen_with_encoding(&mut self, action: &ReopenWithEncoding, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_reopen_with_encoding(&mut self, action: &ReopenWithEncoding, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
         let enc = self.parse_encoding(&action.encoding);
-        self.workspace.update(cx, |w, cx| {
-            if let Some(buffer) = w.active_editor() {
-                if let Some(path) = buffer.path.clone() {
-                    if let Ok(mut new_buffer) = Editor::from_file(&path) {
-                        new_buffer.encoding = enc;
-                        w.editors[w.active_editor_index] = new_buffer;
-                        cx.notify();
-                    }
-                }
-            }
+        let info = self.workspace.read(cx).active_editor().and_then(|e| {
+            let path = e.path.as_ref()?;
+            let file_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            Some((e.id, e.is_modified(), file_name))
         });
-        cx.notify();
+        let Some((editor_id, is_modified, file_name)) = info else {
+            return;
+        };
+
+        if is_modified {
+            self.pending_reopen_encoding = Some((editor_id, enc));
+            self.show_dialog(
+                DialogType::UnsavedChanges {
+                    filename: file_name,
+                    intent: UnsavedChangesIntent::Reload,
+                },
+                Some(window),
+                cx,
+            );
+        } else {
+            self.spawn_async_reload_by_id_with_encoding(editor_id, Some(enc), false, cx);
+        }
     }
 
     fn handle_convert_to_encoding(&mut self, action: &ConvertToEncoding, _window: &mut Window, cx: &mut Context<Self>) {

@@ -32,6 +32,8 @@ pub enum PendingOp {
     None,
     Open,
     SaveAs,
+    SaveAsThenClose,
+    SaveAsThenExit,
     Exit,
     Close,
     Reload,
@@ -201,7 +203,7 @@ impl App {
         );
 
         let mut layout = Layout::new(width, height);
-        layout.recompute(&menus, &buffers, active_buffer, config.line_numbers, config.sidebar, &config.sidebar_position, config.vi_mode);
+        layout.recompute(&menus, &buffers, active_buffer, config.line_numbers, config.sidebar, &config.sidebar_position, config.vi_mode, i18n.get("status.no_name"));
 
         let root_dir = root_dir.unwrap_or_else(zee_core::file_tree::user_root_dir);
         let sidebar = crate::widgets::sidebar::Sidebar::new(root_dir, config.sidebar, config.show_hidden);
@@ -287,6 +289,7 @@ impl App {
         };
 
         app.update_active_outline();
+        app.ensure_cursor_visible();
 
         if !errors.is_empty() {
             let message = errors.join("\n");
@@ -314,24 +317,45 @@ impl App {
             let editor = if let Some(path) = &file_state.path {
                 if let Ok(mut ed) = Editor::from_file(path) {
                     if let Some(unsaved) = &file_state.unsaved_content {
-                        ed.delete(0..ed.rope.len_chars());
-                        ed.insert(0, unsaved);
+                        let was_ro = ed.read_only;
+                        ed.read_only = false;
+                        ed.with_undo_group(|e| {
+                            let len = e.rope.len_chars();
+                            e.delete(0..len);
+                            if !unsaved.is_empty() {
+                                e.insert(0, unsaved);
+                            }
+                        });
+                        ed.read_only = was_ro;
                         ed.modified_since_save = file_state.is_modified;
+                        if !file_state.is_modified {
+                            ed.saved_undo_len = ed.undo_stack.len();
+                        }
                     }
                     Some(ed)
                 } else if let Some(unsaved) = &file_state.unsaved_content {
                     let mut ed = Editor::new();
                     ed.path = Some(path.clone());
-                    ed.insert(0, unsaved);
+                    if !unsaved.is_empty() {
+                        ed.insert(0, unsaved);
+                    }
                     ed.modified_since_save = file_state.is_modified;
+                    if !file_state.is_modified {
+                        ed.saved_undo_len = ed.undo_stack.len();
+                    }
                     Some(ed)
                 } else {
                     None
                 }
             } else if let Some(unsaved) = &file_state.unsaved_content {
                 let mut ed = Editor::new();
-                ed.insert(0, unsaved);
+                if !unsaved.is_empty() {
+                    ed.insert(0, unsaved);
+                }
                 ed.modified_since_save = file_state.is_modified;
+                if !file_state.is_modified {
+                    ed.saved_undo_len = ed.undo_stack.len();
+                }
                 Some(ed)
             } else {
                 None
@@ -343,7 +367,7 @@ impl App {
                     ed.update_syntax(syntax);
                 }
                 ed.cursor = file_state.cursor.min(ed.rope.len_chars());
-                ed.scroll_row = file_state.scroll_row;
+                ed.scroll_row = file_state.scroll_row.min(ed.line_count().saturating_sub(1));
                 ed.vi_mode = if self.config.vi_mode {
                     zee_core::ViMode::Normal
                 } else {
@@ -737,6 +761,7 @@ impl App {
             self.sidebar.visible,
             &self.config.sidebar_position,
             self.config.vi_mode,
+            self.i18n.get("status.no_name"),
         );
     }
 
@@ -951,7 +976,9 @@ impl App {
                 match action {
                     crate::widgets::sidebar::SidebarAction::OpenFile(path) => {
                         self.open_or_switch_to_file(path);
-                        self.focus = Focus::Editor;
+                        if self.current_dialog.is_none() {
+                            self.focus = Focus::Editor;
+                        }
                     }
                     crate::widgets::sidebar::SidebarAction::JumpToLine(line) => {
                         if let Some(buf) = self.buffers.get_mut(self.active_buffer) {
@@ -1047,6 +1074,10 @@ impl App {
         while self.running {
             if let Ok(ver) = self.update_rx.try_recv() {
                 self.available_update = Some(ver);
+            }
+
+            if let Some(dialog_res) = self.current_dialog.as_mut().and_then(|d| d.poll()) {
+                self.handle_dialog_result(dialog_res);
             }
 
             if let Ok((tw, th)) = terminal::size() {
@@ -1240,7 +1271,35 @@ impl App {
                         }
                     }
                     'f' => { self.perform_action(Action::Find); return; }
-                    'r' => { self.perform_action(Action::Replace); return; }
+                    'g' => { self.perform_action(Action::GoToLine); return; }
+                    'a' if self.focus == Focus::Editor => { self.perform_action(Action::SelectAll); return; }
+                    'c' if self.focus == Focus::Editor => { self.perform_action(Action::Copy); return; }
+                    'x' if self.focus == Focus::Editor => { self.perform_action(Action::Cut); return; }
+                    'v' if self.focus == Focus::Editor => {
+                        let vi_non_insert = self.config.vi_mode
+                            && self
+                                .buffers
+                                .get(self.active_buffer)
+                                .map(|b| b.vi_mode != zee_core::ViMode::Insert)
+                                .unwrap_or(false);
+                        if !vi_non_insert {
+                            self.perform_action(Action::Paste);
+                            return;
+                        }
+                    }
+                    'r' => {
+                        let vi_non_insert = self.focus == Focus::Editor
+                            && self.config.vi_mode
+                            && self
+                                .buffers
+                                .get(self.active_buffer)
+                                .map(|b| b.vi_mode != zee_core::ViMode::Insert)
+                                .unwrap_or(false);
+                        if !vi_non_insert {
+                            self.perform_action(Action::Replace);
+                            return;
+                        }
+                    }
                     'b' => { self.perform_action(Action::ToggleSidebar); return; }
                     'h' => { self.perform_action(Action::About); return; }
                     'e' => { self.perform_action(Action::ToggleViMode); return; }
@@ -1549,7 +1608,11 @@ impl App {
             if let KeyCode::Char(c) = code {
                 if (self.count == 0 && matches!(c, '1'..='9')) || (self.count > 0 && matches!(c, '0'..='9')) {
                     if let Some(digit) = c.to_digit(10) {
-                        self.count = self.count.saturating_mul(10).saturating_add(digit as usize);
+                        self.count = self
+                            .count
+                            .saturating_mul(10)
+                            .saturating_add(digit as usize)
+                            .min(1_000_000);
                         return;
                     }
                 }
@@ -1563,18 +1626,22 @@ impl App {
                     if let Some(range) = buffer.get_text_object_range(obj_char, inside) {
                         let text = buffer.rope.slice(range.clone()).to_string();
                         if self.pending_d {
-                            let _ = clipboard::set_clipboard(&text);
-                            buffer.delete(range.clone());
-                            buffer.cursor = range.start.min(buffer.rope.len_chars());
-                            buffer.selection = None;
-                            buffer.selection_anchor = None;
+                            if !buffer.read_only {
+                                let _ = clipboard::set_clipboard(&text);
+                                buffer.delete(range.clone());
+                                buffer.cursor = range.start.min(buffer.rope.len_chars());
+                                buffer.selection = None;
+                                buffer.selection_anchor = None;
+                            }
                         } else if self.pending_c {
-                            let _ = clipboard::set_clipboard(&text);
-                            buffer.delete(range.clone());
-                            buffer.cursor = range.start.min(buffer.rope.len_chars());
-                            buffer.selection = None;
-                            buffer.selection_anchor = None;
-                            buffer.vi_mode = zee_core::ViMode::Insert;
+                            if !buffer.read_only {
+                                let _ = clipboard::set_clipboard(&text);
+                                buffer.delete(range.clone());
+                                buffer.cursor = range.start.min(buffer.rope.len_chars());
+                                buffer.selection = None;
+                                buffer.selection_anchor = None;
+                                buffer.vi_mode = zee_core::ViMode::Insert;
+                            }
                         } else if self.pending_y {
                             let _ = clipboard::set_clipboard(&text);
                             buffer.selection = None;
@@ -1605,7 +1672,7 @@ impl App {
         let has_count = self.count > 0;
         let count_val = if has_count { self.count } else { 1 };
         let repeat = if self.pending_d || self.pending_c || self.pending_y {
-            self.pending_op_count.max(1) * count_val
+            self.pending_op_count.max(1).saturating_mul(count_val).min(1_000_000)
         } else {
             count_val
         };
@@ -1708,7 +1775,7 @@ impl App {
                     KeyCode::Char('d') | KeyCode::Char('っ') | KeyCode::Char('ッ') => {
                         let (line, _) = buffer.char_to_line_col(buffer.cursor);
                         let line_start = buffer.rope.line_to_char(line);
-                        let target_end_line = (line + repeat).min(buffer.rope.len_lines());
+                        let target_end_line = line.saturating_add(repeat).min(buffer.rope.len_lines());
                         let next_line_start = if target_end_line < buffer.rope.len_lines() {
                             buffer.rope.line_to_char(target_end_line)
                         } else {
@@ -2094,17 +2161,21 @@ impl App {
             }
             KeyCode::Char('o') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    buffer.move_cursor_end(false);
-                    buffer.insert(buffer.cursor, "\n");
-                    buffer.vi_mode = zee_core::ViMode::Insert;
+                    if !buffer.read_only {
+                        buffer.move_cursor_end(false);
+                        buffer.insert(buffer.cursor, "\n");
+                        buffer.vi_mode = zee_core::ViMode::Insert;
+                    }
                 }
             }
             KeyCode::Char('O') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    buffer.move_cursor_home(false);
-                    buffer.insert(buffer.cursor, "\n");
-                    buffer.move_cursor_up(false);
-                    buffer.vi_mode = zee_core::ViMode::Insert;
+                    if !buffer.read_only {
+                        buffer.move_cursor_home(false);
+                        buffer.insert(buffer.cursor, "\n");
+                        buffer.move_cursor_up(false);
+                        buffer.vi_mode = zee_core::ViMode::Insert;
+                    }
                 }
             }
             KeyCode::Char('v') => {
@@ -2151,7 +2222,7 @@ impl App {
             KeyCode::Char('H') => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     let offset = repeat.saturating_sub(1);
-                    let target_line = (buffer.scroll_row + offset).min(buffer.line_count().saturating_sub(1));
+                    let target_line = buffer.scroll_row.saturating_add(offset).min(buffer.line_count().saturating_sub(1));
                     let line_str = buffer.rope.line(target_line).to_string();
                     let indent = line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
                     buffer.cursor = buffer.line_col_to_char(target_line, indent);
@@ -2486,13 +2557,24 @@ impl App {
                                 }
                                 if text.ends_with('\n') {
                                     let (line, _) = b.char_to_line_col(b.cursor);
-                                    let next_line_start = if line + 1 < b.line_count() {
-                                        b.rope.line_to_char(line + 1)
+                                    if line + 1 < b.line_count() {
+                                        let next_line_start = b.rope.line_to_char(line + 1);
+                                        b.insert(next_line_start, &text);
+                                        b.cursor = next_line_start;
                                     } else {
-                                        b.rope.len_chars()
-                                    };
-                                    b.insert(next_line_start, &text);
-                                    b.cursor = next_line_start;
+                                        let end_pos = b.rope.len_chars();
+                                        let needs_leading_nl = end_pos > 0
+                                            && !matches!(b.rope.char(end_pos - 1), '\n' | '\r');
+                                        if needs_leading_nl {
+                                            let body = text.strip_suffix('\n').unwrap_or(&text);
+                                            let to_insert = format!("\n{}", body);
+                                            b.insert(end_pos, &to_insert);
+                                            b.cursor = end_pos + 1;
+                                        } else {
+                                            b.insert(end_pos, &text);
+                                            b.cursor = end_pos;
+                                        }
+                                    }
                                 } else {
                                     b.move_cursor_right(false);
                                     b.insert(b.cursor, &text);
@@ -2594,6 +2676,7 @@ impl App {
                         buffer.selection_anchor = None;
                     }
                     self.pending_g = false;
+                    self.ensure_cursor_visible();
                 } else {
                     self.pending_g = true;
                 }
@@ -2944,15 +3027,20 @@ impl App {
             KeyCode::Char('c') | KeyCode::Char('s') => {
                 if is_block {
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                        let text = buffer.get_visual_block_text();
-                        let _ = clipboard::set_clipboard(&text);
-                        buffer.delete_visual_block();
-                        buffer.vi_mode = zee_core::ViMode::Insert;
+                        if !buffer.read_only {
+                            let text = buffer.get_visual_block_text();
+                            let _ = clipboard::set_clipboard(&text);
+                            buffer.delete_visual_block();
+                            buffer.vi_mode = zee_core::ViMode::Insert;
+                        }
                     }
                 } else {
-                    self.perform_action(Action::Cut);
-                    if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                        buffer.vi_mode = zee_core::ViMode::Insert;
+                    let is_ro = self.buffers.get(self.active_buffer).map(|b| b.read_only).unwrap_or(true);
+                    if !is_ro {
+                        self.perform_action(Action::Cut);
+                        if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                            buffer.vi_mode = zee_core::ViMode::Insert;
+                        }
                     }
                 }
             }
@@ -2977,40 +3065,46 @@ impl App {
             KeyCode::Char('p') => {
                 if let Some(text) = clipboard::get_clipboard() {
                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                        if buffer.vi_mode == zee_core::ViMode::VisualBlock {
-                            buffer.delete_visual_block();
-                        } else if let Some(range) = buffer.selection.clone() {
-                            buffer.delete(range);
+                        if !buffer.read_only {
+                            if buffer.vi_mode == zee_core::ViMode::VisualBlock {
+                                buffer.delete_visual_block();
+                            } else if let Some(range) = buffer.selection.clone() {
+                                buffer.delete(range);
+                            }
+                            buffer.insert(buffer.cursor, &text);
+                            buffer.selection = None;
+                            buffer.selection_anchor = None;
+                            buffer.vi_mode = zee_core::ViMode::Normal;
                         }
-                        buffer.insert(buffer.cursor, &text);
-                        buffer.selection = None;
-                        buffer.selection_anchor = None;
-                        buffer.vi_mode = zee_core::ViMode::Normal;
                     }
                 }
             }
             KeyCode::Char('I') if is_block => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if let Some(anchor) = buffer.selection_anchor {
-                        let (anchor_line, anchor_col) = buffer.char_to_line_col(anchor);
-                        let (cursor_line, cursor_col) = buffer.char_to_line_col(buffer.cursor);
-                        let target_line = anchor_line.min(cursor_line);
-                        let target_col = anchor_col.min(cursor_col);
-                        buffer.cursor = buffer.line_col_to_char(target_line, target_col);
+                    if !buffer.read_only {
+                        if let Some(anchor) = buffer.selection_anchor {
+                            let (anchor_line, anchor_col) = buffer.char_to_line_col(anchor);
+                            let (cursor_line, cursor_col) = buffer.char_to_line_col(buffer.cursor);
+                            let target_line = anchor_line.min(cursor_line);
+                            let target_col = anchor_col.min(cursor_col);
+                            buffer.cursor = buffer.line_col_to_char(target_line, target_col);
+                        }
+                        buffer.vi_mode = zee_core::ViMode::Insert;
                     }
-                    buffer.vi_mode = zee_core::ViMode::Insert;
                 }
             }
             KeyCode::Char('A') if is_block => {
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                    if let Some(anchor) = buffer.selection_anchor {
-                        let (anchor_line, anchor_col) = buffer.char_to_line_col(anchor);
-                        let (cursor_line, cursor_col) = buffer.char_to_line_col(buffer.cursor);
-                        let target_line = anchor_line.min(cursor_line);
-                        let target_col = anchor_col.max(cursor_col) + 1;
-                        buffer.cursor = buffer.line_col_to_char(target_line, target_col);
+                    if !buffer.read_only {
+                        if let Some(anchor) = buffer.selection_anchor {
+                            let (anchor_line, anchor_col) = buffer.char_to_line_col(anchor);
+                            let (cursor_line, cursor_col) = buffer.char_to_line_col(buffer.cursor);
+                            let target_line = anchor_line.min(cursor_line);
+                            let target_col = anchor_col.max(cursor_col) + 1;
+                            buffer.cursor = buffer.line_col_to_char(target_line, target_col);
+                        }
+                        buffer.vi_mode = zee_core::ViMode::Insert;
                     }
-                    buffer.vi_mode = zee_core::ViMode::Insert;
                 }
             }
             KeyCode::Char(':') | KeyCode::Char('：') => {
@@ -3092,6 +3186,8 @@ impl App {
                             self.vi_message = Some(("E37: No write since last change (add ! to override)".into(), true));
                         } else if self.buffers.len() <= 1 {
                             self.running = false;
+                        } else if force {
+                            self.force_close_active_buffer();
                         } else {
                             self.perform_action(Action::Close);
                         }
@@ -3407,17 +3503,27 @@ impl App {
                                     let mut did_insert = false;
                                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                         let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                                        let insert_pos = if line + 1 < buffer.line_count() {
-                                            buffer.rope.line_to_char(line + 1)
+                                        if line + 1 < buffer.line_count() {
+                                            let insert_pos = buffer.rope.line_to_char(line + 1);
+                                            let formatted_content = if !content.ends_with('\n') {
+                                                format!("{}\n", content)
+                                            } else {
+                                                content.clone()
+                                            };
+                                            buffer.insert(insert_pos, &formatted_content);
                                         } else {
-                                            buffer.rope.len_chars()
-                                        };
-                                        let formatted_content = if !content.ends_with('\n') {
-                                            format!("{}\n", content)
-                                        } else {
-                                            content.clone()
-                                        };
-                                        buffer.insert(insert_pos, &formatted_content);
+                                            let end_pos = buffer.rope.len_chars();
+                                            let needs_leading_nl = end_pos > 0
+                                                && !matches!(buffer.rope.char(end_pos - 1), '\n' | '\r');
+                                            let formatted_content = if needs_leading_nl {
+                                                format!("\n{}", content.strip_suffix('\n').unwrap_or(&content))
+                                            } else if !content.ends_with('\n') {
+                                                format!("{}\n", content)
+                                            } else {
+                                                content.clone()
+                                            };
+                                            buffer.insert(end_pos, &formatted_content);
+                                        }
                                         let lines = content.lines().count();
                                         let bytes = content.len();
                                         self.vi_message = Some((format!("\"{}\" {}L, {}B", path_str, lines, bytes), false));
@@ -3449,18 +3555,30 @@ impl App {
                                     let mut did_insert = false;
                                     if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                                         let (line, _) = buffer.char_to_line_col(buffer.cursor);
-                                        let insert_pos = if line + 1 < buffer.line_count() {
-                                            buffer.rope.line_to_char(line + 1)
-                                        } else {
-                                            buffer.rope.len_chars()
-                                        };
-                                        let formatted = if !stdout.ends_with('\n') && !stdout.is_empty() {
-                                            format!("{}\n", stdout)
-                                        } else {
-                                            stdout.clone()
-                                        };
-                                        let lines = formatted.lines().count();
-                                        buffer.insert(insert_pos, &formatted);
+                                        let lines = stdout.lines().count();
+                                        if !stdout.is_empty() {
+                                            if line + 1 < buffer.line_count() {
+                                                let insert_pos = buffer.rope.line_to_char(line + 1);
+                                                let formatted = if !stdout.ends_with('\n') {
+                                                    format!("{}\n", stdout)
+                                                } else {
+                                                    stdout.clone()
+                                                };
+                                                buffer.insert(insert_pos, &formatted);
+                                            } else {
+                                                let end_pos = buffer.rope.len_chars();
+                                                let needs_leading_nl = end_pos > 0
+                                                    && !matches!(buffer.rope.char(end_pos - 1), '\n' | '\r');
+                                                let formatted = if needs_leading_nl {
+                                                    format!("\n{}", stdout.strip_suffix('\n').unwrap_or(&stdout))
+                                                } else if !stdout.ends_with('\n') {
+                                                    format!("{}\n", stdout)
+                                                } else {
+                                                    stdout.clone()
+                                                };
+                                                buffer.insert(end_pos, &formatted);
+                                            }
+                                        }
                                         self.vi_message = Some((format!("!{} ({} lines)", shell_cmd, lines), false));
                                         did_insert = true;
                                     }
@@ -3656,11 +3774,16 @@ impl App {
             }
             KeyCode::Tab => {
                 let tab_size = self.config.tab_size.max(1);
+                let expand_tab = self.config.expand_tab;
                 if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
                     if buffer.has_multiline_selection() {
-                        buffer.indent_selection_or_line(true, tab_size);
+                        buffer.indent_selection_or_line(expand_tab, tab_size);
                     } else {
-                        let indent = " ".repeat(tab_size);
+                        let indent = if expand_tab {
+                            " ".repeat(tab_size)
+                        } else {
+                            "\t".to_string()
+                        };
                         if let Some(selection) = buffer.selection.take() {
                             buffer.with_undo_group(|b| {
                                 b.delete(selection);
@@ -3894,11 +4017,12 @@ impl App {
                                     }
                                 }
                             }
-                            PendingOp::SaveAs => {
+                            PendingOp::SaveAs | PendingOp::SaveAsThenClose | PendingOp::SaveAsThenExit => {
+                                let save_op = self.pending_op;
                                 let enc = self.current_dialog.as_ref().and_then(|d| d.selected_encoding());
                                 if path.exists() {
                                     self.focus = Focus::Dialog;
-                                    self.pending_op = PendingOp::SaveAs; // Keep op
+                                    self.pending_op = save_op; // Keep op
                                     self.target_path = Some(path.clone());
                                     if let Some(enc) = enc {
                                         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
@@ -3928,6 +4052,15 @@ impl App {
                                 }
                                 self.refresh_menus();
                                 self.recompute_layout();
+                                if save_op == PendingOp::SaveAsThenClose {
+                                    self.force_close_active_buffer();
+                                } else if save_op == PendingOp::SaveAsThenExit {
+                                    self.current_dialog = None;
+                                    self.pending_op = PendingOp::None;
+                                    self.focus = Focus::Editor;
+                                    self.perform_action(Action::Exit);
+                                    return;
+                                }
                             }
                             PendingOp::OpenFolder => {
                                 self.sidebar.set_root(path);
@@ -4033,7 +4166,13 @@ impl App {
                                 return;
                             }
                             PendingOp::None => {
+                                // Clear the picker dialog BEFORE open_path so any follow-up alert
+                                // (e.g. binary file or permission error) is not wiped out.
+                                self.current_dialog = None;
+                                self.pending_op = PendingOp::None;
+                                self.focus = Focus::Editor;
                                 self.open_path(&path);
+                                return;
                             }
                             _ => {}
                         }
@@ -4136,6 +4275,10 @@ impl App {
                         let op = self.pending_op;
                         let target = self.target_path.take();
                         self.pending_op = PendingOp::None;
+                        // Dismiss the input dialog before running file ops so any follow-up error
+                        // dialog (e.g. from `open_or_switch_to_file`) is preserved.
+                        self.current_dialog = None;
+                        self.focus = Focus::Sidebar;
                         if let Some(target_dir) = target {
                             match op {
                                 PendingOp::NewFile => {
@@ -4143,6 +4286,9 @@ impl App {
                                         self.sidebar.refresh_files();
                                         self.sidebar.file_tree.ensure_expanded(&new_path);
                                         self.open_or_switch_to_file(new_path);
+                                        if self.current_dialog.is_none() {
+                                            self.focus = Focus::Editor;
+                                        }
                                     }
                                 }
                                 PendingOp::NewFolder => {
@@ -4169,8 +4315,6 @@ impl App {
                                 _ => {}
                             }
                         }
-                        self.current_dialog = None;
-                        self.focus = Focus::Sidebar;
                         return;
                     }
                     dialog::Action::Confirm => {
@@ -4211,36 +4355,80 @@ impl App {
                         self.pending_op = PendingOp::None;
                         match op {
                             PendingOp::Close | PendingOp::Exit => {
-                                if let Ok(()) = self.save_buffer(self.active_buffer) {
-                                    if op == PendingOp::Exit {
-                                        self.perform_action(Action::Exit);
+                                let is_untitled = self
+                                    .buffers
+                                    .get(self.active_buffer)
+                                    .map(|b| b.path.is_none())
+                                    .unwrap_or(false);
+                                if is_untitled {
+                                    let next_op = if op == PendingOp::Exit {
+                                        PendingOp::SaveAsThenExit
                                     } else {
-                                        self.buffers.remove(self.active_buffer);
-                                        if self.buffers.is_empty() {
-                                            self.buffers.push(self.new_editor());
+                                        PendingOp::SaveAsThenClose
+                                    };
+                                    self.open_save_as_dialog(next_op);
+                                    return;
+                                }
+                                match self.save_buffer(self.active_buffer) {
+                                    Ok(()) => {
+                                        if op == PendingOp::Exit {
+                                            self.current_dialog = None;
+                                            self.focus = Focus::Editor;
+                                            self.perform_action(Action::Exit);
+                                            return;
+                                        } else {
+                                            self.force_close_active_buffer();
                                         }
-                                        self.active_buffer = self.active_buffer.min(self.buffers.len() - 1);
-                                        self.update_active_outline();
-                                        self.recompute_layout();
+                                    }
+                                    Err(err) => {
+                                        self.show_save_error(&err);
+                                        return;
                                     }
                                 }
                             }
-                            PendingOp::SaveAs => {
+                            PendingOp::SaveAs | PendingOp::SaveAsThenClose | PendingOp::SaveAsThenExit => {
                                 if let Some(path) = self.target_path.take() {
-                                    let _ = self.save_as_buffer(self.active_buffer, &path);
-                                    self.recompute_layout();
+                                    match self.save_as_buffer(self.active_buffer, &path) {
+                                        Ok(()) => {
+                                            self.refresh_menus();
+                                            self.recompute_layout();
+                                            if op == PendingOp::SaveAsThenClose {
+                                                self.force_close_active_buffer();
+                                            } else if op == PendingOp::SaveAsThenExit {
+                                                self.current_dialog = None;
+                                                self.focus = Focus::Editor;
+                                                self.perform_action(Action::Exit);
+                                                return;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.show_save_error(&err);
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                             PendingOp::Reload => {
-                                let _ = self.save_buffer(self.active_buffer);
-                                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
-                                    let _ = buffer.reload_from_disk();
+                                match self.save_buffer(self.active_buffer) {
+                                    Ok(()) => {
+                                        if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                                            let _ = buffer.reload_from_disk();
+                                        }
+                                        self.update_active_outline();
+                                        self.recompute_layout();
+                                    }
+                                    Err(err) => {
+                                        // Never discard unsaved edits by reloading if save failed
+                                        self.show_save_error(&err);
+                                        return;
+                                    }
                                 }
-                                self.update_active_outline();
-                                self.recompute_layout();
                             }
                             _ => {
+                                self.current_dialog = None;
+                                self.focus = Focus::Editor;
                                 self.perform_action(Action::Save);
+                                return;
                             }
                         }
                     }
@@ -4256,37 +4444,22 @@ impl App {
                                 }
                             }
                             PendingOp::Exit => {
-                                self.buffers.remove(self.active_buffer);
-                                if self.buffers.is_empty() {
-                                    self.buffers.push(self.new_editor());
-                                }
-                                self.active_buffer = self.active_buffer.min(self.buffers.len() - 1);
+                                self.current_dialog = None;
+                                self.focus = Focus::Editor;
+                                self.force_close_active_buffer();
                                 self.perform_action(Action::Exit);
+                                return;
                             }
                             PendingOp::Close => {
-                                self.buffers.remove(self.active_buffer);
-                                if self.buffers.is_empty() {
-                                    self.buffers.push(self.new_editor());
-                                }
-                                self.active_buffer = self.active_buffer.min(self.buffers.len() - 1);
-                                self.update_active_outline();
-                                self.recompute_layout();
+                                self.force_close_active_buffer();
                             }
                             PendingOp::None => {
-                                // Probably a Reopen or other immediate operation
+                                // Confirmed ReopenWithEncoding discard
                                 if let Some(enc) = self.target_encoding.take() {
-                                    if let Some(buffer) = self.buffers.get(self.active_buffer) {
-                                        if let Some(path) = buffer.path.clone() {
-                                            if let Ok(new_buffer) = self.editor_from_file(&path) {
-                                                let mut b = new_buffer;
-                                                b.encoding = enc;
-                                                self.buffers[self.active_buffer] = b;
-                                                self.update_active_outline();
-                                                self.refresh_menus();
-                                                self.recompute_layout();
-                                            }
-                                        }
-                                    }
+                                    self.current_dialog = None;
+                                    self.focus = Focus::Editor;
+                                    self.reopen_active_buffer_with_encoding(enc);
+                                    return;
                                 }
                             }
                             _ => {}
@@ -4296,6 +4469,7 @@ impl App {
                         let old_theme = self.config.theme.clone();
                         let old_lang = self.config.language.clone();
                         let old_show_hidden = self.config.show_hidden;
+                        let old_vi_mode = self.config.vi_mode;
 
                         let _ = Config::write_key("theme", &new_cfg.theme);
                         let _ = Config::write_key("language", &new_cfg.language);
@@ -4313,6 +4487,22 @@ impl App {
 
                         self.config = *new_cfg;
                         self.sidebar.visible = self.config.sidebar;
+
+                        if self.config.vi_mode != old_vi_mode {
+                            let mode = if self.config.vi_mode {
+                                zee_core::ViMode::Normal
+                            } else {
+                                zee_core::ViMode::Insert
+                            };
+                            for b in &mut self.buffers {
+                                b.vi_mode = mode;
+                                b.selection = None;
+                                b.selection_anchor = None;
+                            }
+                            self.is_vi_cmd_mode = false;
+                            self.vi_cmd.clear();
+                            self.vi_message = None;
+                        }
 
                         if self.config.show_hidden != old_show_hidden {
                             self.sidebar.file_tree.set_show_hidden(self.config.show_hidden);
@@ -4758,9 +4948,12 @@ impl App {
             let range = {
                 let buffer = &mut self.buffers[self.active_buffer];
                 buffer.current_match_idx = Some(next_idx);
-                let range = buffer.find_results[next_idx].char_range.clone();
-                buffer.cursor = range.start;
-                range
+                let len = buffer.rope.len_chars();
+                let raw = &buffer.find_results[next_idx].char_range;
+                let start = raw.start.min(len);
+                let end = raw.end.min(len).max(start);
+                buffer.cursor = start;
+                start..end
             };
             self.ensure_range_visible(range);
             if wrapped {
@@ -4776,7 +4969,11 @@ impl App {
         let (prev_idx, wrapped) = if let Some(buffer) = self.buffers.get(self.active_buffer) {
             if buffer.find_results.is_empty() { (None, false) }
             else if let Some(idx) = buffer.current_match_idx {
-                let prev_idx = if idx == 0 { buffer.find_results.len() - 1 } else { idx - 1 };
+                let prev_idx = if idx == 0 || idx > buffer.find_results.len() {
+                    buffer.find_results.len() - 1
+                } else {
+                    idx - 1
+                };
                 (Some(prev_idx), prev_idx == buffer.find_results.len() - 1 && idx != buffer.find_results.len() - 1)
             } else {
                 (Some(buffer.find_results.len() - 1), false)
@@ -4789,9 +4986,12 @@ impl App {
             let range = {
                 let buffer = &mut self.buffers[self.active_buffer];
                 buffer.current_match_idx = Some(prev_idx);
-                let range = buffer.find_results[prev_idx].char_range.clone();
-                buffer.cursor = range.start;
-                range
+                let len = buffer.rope.len_chars();
+                let raw = &buffer.find_results[prev_idx].char_range;
+                let start = raw.start.min(len);
+                let end = raw.end.min(len).max(start);
+                buffer.cursor = start;
+                start..end
             };
             self.ensure_range_visible(range);
             if wrapped {
@@ -4804,13 +5004,26 @@ impl App {
     }
 
     fn replace_current(&mut self) {
+        if self.find_panel.find_text.is_empty() {
+            return;
+        }
+        let query = zee_core::search::SearchQuery {
+            pattern: self.find_panel.find_text.clone(),
+            flags: self.find_panel.flags.clone(),
+        };
         let mut replaced = false;
         if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
             if !buffer.read_only {
                 if let Some(idx) = buffer.current_match_idx {
                     if idx < buffer.find_results.len() {
                         let m = buffer.find_results[idx].clone();
-                        if m.char_range.end <= buffer.rope.len_chars() {
+                        // Verify `m.char_range` still matches `query` so prior edits never corrupt unrelated text.
+                        let still_valid = m.char_range.end <= buffer.rope.len_chars()
+                            && buffer
+                                .search(&query)
+                                .iter()
+                                .any(|fm| fm.char_range == m.char_range);
+                        if still_valid {
                             buffer.replace(m.char_range, &self.find_panel.replace_text);
                             replaced = true;
                         }
@@ -4873,6 +5086,95 @@ impl App {
         }
     }
 
+
+    fn force_close_active_buffer(&mut self) {
+        if self.active_buffer < self.buffers.len() {
+            self.buffers.remove(self.active_buffer);
+        }
+        if self.buffers.is_empty() {
+            self.buffers.push(self.new_editor());
+        }
+        self.active_buffer = self.active_buffer.min(self.buffers.len() - 1);
+        self.update_active_outline();
+        self.refresh_menus();
+        self.recompute_layout();
+    }
+
+    fn show_save_error(&mut self, err: &anyhow::Error) {
+        let path_str = self
+            .buffers
+            .get(self.active_buffer)
+            .and_then(|b| b.path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.i18n.get("status.no_name").to_string());
+        let title = self.i18n.get("dialog.save_error_title").to_string();
+        let body = self
+            .i18n
+            .get("dialog.save_error_body")
+            .replace("{path}", &path_str)
+            .replace("{error}", &err.to_string());
+        self.focus = Focus::Dialog;
+        self.pending_op = PendingOp::None;
+        self.current_dialog = Some(Box::new(dialog::MessageDialog::new(
+            title,
+            body,
+            vec![(self.i18n.get("dialog.ok").to_string(), dialog::Action::Confirm)],
+        )));
+    }
+
+    fn open_save_as_dialog(&mut self, pending_op: PendingOp) {
+        self.focus = Focus::Dialog;
+        self.pending_op = pending_op;
+        let buffer = self.buffers.get(self.active_buffer);
+        let current_path = buffer.and_then(|b| b.path.as_ref());
+        let current_enc = buffer.map(|b| b.encoding).unwrap_or(Encoding::Utf8);
+        let default_ext = buffer
+            .and_then(|b| {
+                if let Some(h) = &b.syntax_highlighter {
+                    if h.def.meta.name.to_lowercase() == "markdown" {
+                        return Some(".md");
+                    }
+                }
+                None
+            })
+            .unwrap_or(".txt");
+        self.current_dialog = Some(Box::new(dialog::SaveAsDialog::new(
+            current_path,
+            Some(default_ext),
+            current_enc,
+            &self.i18n,
+        )));
+    }
+
+    fn reopen_active_buffer_with_encoding(&mut self, enc: Encoding) {
+        let Some(path) = self
+            .buffers
+            .get(self.active_buffer)
+            .and_then(|b| b.path.clone())
+        else {
+            return;
+        };
+        match Editor::read_reload_payload_with_encoding(&path, enc) {
+            Ok(payload) => {
+                if let Some(buffer) = self.buffers.get_mut(self.active_buffer) {
+                    buffer.apply_reload_payload(payload);
+                }
+                self.update_active_outline();
+                self.refresh_menus();
+                self.recompute_layout();
+            }
+            Err(err) => {
+                let (title, body) = zee_core::buffer::format_open_file_error(&err, &path, &self.i18n);
+                self.focus = Focus::Dialog;
+                self.pending_op = PendingOp::None;
+                self.current_dialog = Some(Box::new(dialog::MessageDialog::new(
+                    title,
+                    body,
+                    vec![(self.i18n.get("dialog.ok").to_string(), dialog::Action::Confirm)],
+                )));
+            }
+        }
+    }
 
     fn open_menu(&mut self, idx: usize) {
         self.focus = Focus::Menu;
@@ -4960,7 +5262,7 @@ impl App {
                 match item {
                     MenuItem::Action { action, .. } | MenuItem::Toggle { action, .. } => {
                         self.perform_action(action);
-                        if self.current_dialog.is_none() && self.focus != Focus::Panel {
+                        if self.current_dialog.is_none() && self.focus == Focus::Menu {
                             self.focus = Focus::Editor;
                         }
                         self.active_menu = None;
@@ -5162,25 +5464,12 @@ impl App {
                 };
                 if needs_save_as {
                     self.perform_action(Action::SaveAs);
-                } else {
-                    let _ = self.save_buffer(self.active_buffer);
+                } else if let Err(err) = self.save_buffer(self.active_buffer) {
+                    self.show_save_error(&err);
                 }
             }
             Action::SaveAs => {
-                self.focus = Focus::Dialog;
-                self.pending_op = PendingOp::SaveAs;
-                let buffer = self.buffers.get(self.active_buffer);
-                let current_path = buffer.and_then(|b| b.path.as_ref());
-                let current_enc = buffer.map(|b| b.encoding).unwrap_or(Encoding::Utf8);
-                let default_ext = buffer.and_then(|b| {
-                    if let Some(h) = &b.syntax_highlighter {
-                        if h.def.meta.name.to_lowercase() == "markdown" {
-                            return Some(".md");
-                        }
-                    }
-                    None
-                }).unwrap_or(".txt");
-                self.current_dialog = Some(Box::new(dialog::SaveAsDialog::new(current_path, Some(default_ext), current_enc, &self.i18n)));
+                self.open_save_as_dialog(PendingOp::SaveAs);
             }
             Action::Close => {
                 if let Some(buffer) = self.buffers.get(self.active_buffer) {
@@ -5200,13 +5489,7 @@ impl App {
                         return;
                     }
                 }
-                self.buffers.remove(self.active_buffer);
-                if self.buffers.is_empty() {
-                    self.buffers.push(self.new_editor());
-                }
-                self.active_buffer = self.active_buffer.min(self.buffers.len() - 1);
-                self.update_active_outline();
-                self.recompute_layout();
+                self.force_close_active_buffer();
             }
             Action::Find => {
                 self.find_panel.is_replace_mode = false;
@@ -5438,23 +5721,17 @@ impl App {
             }
             Action::ReopenWithEncoding(enc) => {
                 if let Some(buffer) = self.buffers.get(self.active_buffer) {
-                    self.target_encoding = Some(enc);
+                    if buffer.path.is_none() {
+                        return;
+                    }
                     if buffer.is_modified() {
+                        self.target_encoding = Some(enc);
                         self.focus = Focus::Dialog;
                         self.pending_op = PendingOp::None;
                         self.current_dialog = Some(Box::new(dialog::ReopenConfirmationDialog::new(&self.i18n)));
                     } else {
-                        // Reload immediately
-                        if let Some(path) = buffer.path.clone() {
-                            if let Ok(new_buffer) = self.editor_from_file(&path) {
-                                let mut b = new_buffer;
-                                b.encoding = enc;
-                                self.buffers[self.active_buffer] = b;
-                                self.update_active_outline();
-                                self.refresh_menus();
-                                self.recompute_layout();
-                            }
-                        }
+                        self.target_encoding = None;
+                        self.reopen_active_buffer_with_encoding(enc);
                     }
                 }
             }
@@ -5686,7 +5963,7 @@ impl App {
                                 match item {
                                     MenuItem::Action { action, .. } | MenuItem::Toggle { action, .. } => {
                                         self.perform_action(action);
-                                        if self.current_dialog.is_none() && self.focus != Focus::Panel {
+                                        if self.current_dialog.is_none() && self.focus == Focus::Menu {
                                             self.focus = Focus::Editor;
                                         }
                                         self.active_menu = None;
@@ -5778,7 +6055,9 @@ impl App {
                         match action {
                             crate::widgets::sidebar::SidebarAction::OpenFile(path) => {
                                 self.open_or_switch_to_file(path);
-                                self.focus = Focus::Editor;
+                                if self.current_dialog.is_none() {
+                                    self.focus = Focus::Editor;
+                                }
                             }
                             crate::widgets::sidebar::SidebarAction::JumpToLine(line) => {
                                 if let Some(buf) = self.buffers.get_mut(self.active_buffer) {
@@ -5817,9 +6096,29 @@ impl App {
                     } else {
                         let (gx, gy, gw, gh) = self.layout.gutter_bounds();
                         if x >= gx && x < gx + gw && y >= gy && y < gy + gh {
-                            // Gutter click
+                            // Gutter click (account for wrapped visual rows when word_wrap is enabled)
+                            let line_idx = if self.config.word_wrap {
+                                let (_ex, ey, ew, _eh) = self.layout.editor_bounds();
+                                let click_row = y.saturating_sub(ey) as usize;
+                                let tab_size = self.config.tab_size.max(1);
+                                let buffer = &self.buffers[self.active_buffer];
+                                let mut vrow_acc = 0usize;
+                                let mut found = buffer.line_count().saturating_sub(1);
+                                for l in buffer.scroll_row..buffer.line_count() {
+                                    let wraps = buffer.wrap_line(l, (ew as usize).max(1), tab_size);
+                                    let skip = if l == buffer.scroll_row { buffer.scroll_vrow } else { 0 };
+                                    let count = wraps.len().saturating_sub(skip);
+                                    if click_row < vrow_acc + count {
+                                        found = l;
+                                        break;
+                                    }
+                                    vrow_acc += count;
+                                }
+                                found
+                            } else {
+                                self.buffers[self.active_buffer].scroll_row + (y - gy) as usize
+                            };
                             let buffer = &mut self.buffers[self.active_buffer];
-                            let line_idx = buffer.scroll_row + (y - gy) as usize;
                             buffer.select_line(line_idx);
                             self.focus = Focus::Editor;
                             return;
@@ -5904,15 +6203,24 @@ impl App {
                     return;
                 }
                 let is_shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                let (_ex, _ey, ew, _eh) = self.layout.editor_bounds();
+                let tab_size = self.config.tab_size.max(1);
                 let buffer = &mut self.buffers[self.active_buffer];
                 if is_shift {
                     if !self.config.word_wrap && buffer.scroll_col > 0 {
                         buffer.scroll_col = buffer.scroll_col.saturating_sub(4);
                     }
-                } else {
-                    if buffer.scroll_row > 0 {
+                } else if self.config.word_wrap {
+                    if buffer.scroll_vrow > 0 {
+                        buffer.scroll_vrow -= 1;
+                    } else if buffer.scroll_row > 0 {
                         buffer.scroll_row -= 1;
+                        let wraps = buffer.wrap_line(buffer.scroll_row, (ew as usize).max(1), tab_size);
+                        buffer.scroll_vrow = wraps.len().saturating_sub(1);
                     }
+                } else if buffer.scroll_row > 0 {
+                    buffer.scroll_row -= 1;
+                    buffer.scroll_vrow = 0;
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -5922,16 +6230,35 @@ impl App {
                     return;
                 }
                 let is_shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
-                let (_ex, _ey, _ew, eh) = self.layout.editor_bounds();
+                let (_ex, _ey, ew, eh) = self.layout.editor_bounds();
+                let tab_size = self.config.tab_size.max(1);
                 let buffer = &mut self.buffers[self.active_buffer];
                 if is_shift {
                     if !self.config.word_wrap {
                         buffer.scroll_col += 4;
                     }
-                } else {
-                    if buffer.scroll_row + (eh as usize) < buffer.line_count() {
-                        buffer.scroll_row += 1;
+                } else if self.config.word_wrap {
+                    let mut remaining_vrows = 0usize;
+                    for l in buffer.scroll_row..buffer.line_count() {
+                        let wraps = buffer.wrap_line(l, (ew as usize).max(1), tab_size);
+                        let skip = if l == buffer.scroll_row { buffer.scroll_vrow } else { 0 };
+                        remaining_vrows += wraps.len().saturating_sub(skip);
+                        if remaining_vrows > eh as usize {
+                            break;
+                        }
                     }
+                    if remaining_vrows > eh as usize {
+                        let cur_wraps = buffer.wrap_line(buffer.scroll_row, (ew as usize).max(1), tab_size);
+                        if buffer.scroll_vrow + 1 < cur_wraps.len() {
+                            buffer.scroll_vrow += 1;
+                        } else if buffer.scroll_row + 1 < buffer.line_count() {
+                            buffer.scroll_row += 1;
+                            buffer.scroll_vrow = 0;
+                        }
+                    }
+                } else if buffer.scroll_row + (eh as usize) < buffer.line_count() {
+                    buffer.scroll_row += 1;
+                    buffer.scroll_vrow = 0;
                 }
             }
             _ => {}
@@ -5939,6 +6266,17 @@ impl App {
     }
 
     pub fn render_to_writer<W: std::io::Write>(&mut self, writer: &mut W) -> Result<()> {
+        // Keep gutter_width in sync if editing grew/shrank the buffer's line count digit width
+        if let Some(buf) = self.buffers.get(self.active_buffer) {
+            let expected_gw = if self.config.line_numbers {
+                (buf.line_count().to_string().len() as u16).max(2) + 2
+            } else {
+                0
+            };
+            if self.layout.gutter_width != expected_gw {
+                self.recompute_layout();
+            }
+        }
         if self.needs_clear {
             let _ = execute!(
                 writer,
@@ -6064,8 +6402,14 @@ impl App {
             } else if self.focus == Focus::Dialog || self.current_dialog.is_some() {
                 if let Some(ref dialog) = self.current_dialog {
                     if let Some((dx, dy)) = dialog.cursor_pos() {
-                        let (x, y, _dw, _dh) = self.layout.dialog_bounds(dialog.dimensions());
-                        execute!(writer, cursor::Show, cursor::MoveTo(x + dx, y + dy))?;
+                        let (x, y, dw, dh) = self.layout.dialog_bounds(dialog.dimensions());
+                        let cx = x.saturating_add(dx)
+                            .min(x.saturating_add(dw.saturating_sub(2)))
+                            .min(self.width.saturating_sub(1));
+                        let cy = y.saturating_add(dy)
+                            .min(y.saturating_add(dh.saturating_sub(1)))
+                            .min(self.height.saturating_sub(1));
+                        execute!(writer, cursor::Show, cursor::MoveTo(cx, cy))?;
                     } else {
                         execute!(writer, cursor::Hide, cursor::MoveTo(0, 0))?;
                     }
@@ -6380,7 +6724,34 @@ impl App {
             }
         }
 
-        let total_tabs_width: u16 = self.layout.tab_rects.iter().map(|(_, s, e)| e - s).sum();
+        let no_name = self.i18n.get("status.no_name").to_string();
+        let tab_entries: Vec<(String, String, String, u16)> = self
+            .buffers
+            .iter()
+            .map(|buffer| {
+                let name = buffer
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| no_name.clone());
+                let modified = if buffer.is_modified() { "[+] " } else { "" }.to_string();
+                let ro = if buffer.read_only { "[RO] " } else { "" }.to_string();
+                let label = format!(" {}{}{} × ", ro, modified, name);
+                let tab_width: u16 = label
+                    .chars()
+                    .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16)
+                    .sum();
+                (name, modified, ro, tab_width)
+            })
+            .collect();
+
+        let total_tabs_width: u16 = tab_entries
+            .iter()
+            .enumerate()
+            .fold(0u16, |acc, (i, (_, _, _, tw))| {
+                acc.saturating_add(*tw).saturating_add(if i > 0 { 1 } else { 0 })
+            });
         let needs_scroll = total_tabs_width > w;
 
         let display_w = if needs_scroll { w.saturating_sub(4) } else { w };
@@ -6388,7 +6759,7 @@ impl App {
 
         let tab_y = y;
 
-        if needs_scroll {
+        if needs_scroll && w >= 4 {
             // Render arrows
             self.renderer.set_cell(x, tab_y, Cell { ch: '<', bg: inactive_bg, fg: inactive_fg, ..Default::default() });
             self.renderer.set_cell(x + 1, tab_y, Cell { ch: ' ', bg: inactive_bg, ..Default::default() });
@@ -6396,25 +6767,23 @@ impl App {
             self.renderer.set_cell(x + w - 1, tab_y, Cell { ch: '>', bg: inactive_bg, fg: inactive_fg, ..Default::default() });
         }
 
+        // Sync tab hit-test rects directly with rendered positions (accounting for offset_x,
+        // live `[+] `/`[RO] ` badges, and display_w clipping).
+        self.layout.tab_rects.clear();
         let mut current_tab_x = x + offset_x;
         for (i, buffer) in self.buffers.iter().enumerate() {
             let is_active = i == self.active_buffer;
             let tab_bg = if is_active { active_bg } else { inactive_bg };
             let tab_fg = if is_active { active_fg } else { inactive_fg };
-            
-            let name = buffer.path.as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| self.i18n.get("status.no_name").to_string());
-            let modified = if buffer.is_modified() { "[+] " } else { "" };
-            let ro = if buffer.read_only { "[RO] " } else { "" };
-            let label = format!(" {}{}{} × ", ro, modified, name);
-            let tab_width: u16 = label.chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16).sum();
+            let (ref name, _, _, tab_width) = tab_entries[i];
 
             // Basic scrolling: just hide tabs that don't fit for now
             if current_tab_x + tab_width > x + offset_x + display_w {
                 break;
             }
+            self.layout
+                .tab_rects
+                .push((i, current_tab_x, current_tab_x + tab_width));
 
             let mut cur_tx = current_tab_x;
 
@@ -6819,9 +7188,11 @@ impl App {
                         }
                         if v_idx == 0 {
                             let line_num = (logical_line_idx + 1).to_string();
-                            let num_x = _gx + gw - line_num.len() as u16 - 1;
+                            let num_x = (_gx + gw).saturating_sub(line_num.len() as u16 + 1).max(_gx);
                             for (i, c) in line_num.chars().enumerate() {
-                                renderer.set_cell(num_x + i as u16, ry, Cell { ch: c, bg: gutter_bg, fg: gutter_fg, ..Default::default() });
+                                if num_x + (i as u16) < _gx + gw {
+                                    renderer.set_cell(num_x + i as u16, ry, Cell { ch: c, bg: gutter_bg, fg: gutter_fg, ..Default::default() });
+                                }
                             }
                         }
                     }
@@ -7033,9 +7404,11 @@ impl App {
                     }
                     if line_idx < buffer.line_count() {
                         let line_num = (line_idx + 1).to_string();
-                        let num_x = _gx + gw - line_num.len() as u16 - 1;
+                        let num_x = (_gx + gw).saturating_sub(line_num.len() as u16 + 1).max(_gx);
                         for (i, c) in line_num.chars().enumerate() {
-                            renderer.set_cell(num_x + i as u16, _gy + dy, Cell { ch: c, bg: gutter_bg, fg: gutter_fg, ..Default::default() });
+                            if num_x + (i as u16) < _gx + gw {
+                                renderer.set_cell(num_x + i as u16, _gy + dy, Cell { ch: c, bg: gutter_bg, fg: gutter_fg, ..Default::default() });
+                            }
                         }
                     }
                 }
@@ -7057,27 +7430,28 @@ impl App {
 
                 let tokens = buffer.highlight_line(line_idx);
                 let line = buffer.line(line_idx);
-                let mut visual_x = 0;
+                let scroll_col = buffer.scroll_col;
+                let ew_usize = ew as usize;
+                let mut visual_x: usize = 0;
                 let mut current_token_idx = 0;
                 let mut byte_offset = 0;
                 
                 for (char_idx, c) in (buffer.rope.line_to_char(line_idx)..).zip(line.chars()) {
                     let char_len = c.len_utf8();
-                    let char_w = if c == '\t' {
-                        let tab_size = tab_size as u16;
+                    let char_w: usize = if c == '\t' {
                         tab_size - (visual_x % tab_size)
                     } else {
-                        c.width().unwrap_or(0) as u16
+                        c.width().unwrap_or(0)
                     };
 
-                    if visual_x + char_w > buffer.scroll_col as u16 + ew {
+                    if visual_x + char_w > scroll_col + ew_usize {
                         break;
                     }
 
-                    if visual_x + char_w > buffer.scroll_col as u16
-                        || ((c == '\n' || c == '\r') && visual_x >= buffer.scroll_col as u16)
+                    if visual_x + char_w > scroll_col
+                        || ((c == '\n' || c == '\r') && visual_x >= scroll_col)
                     {
-                        let rx = ex + (visual_x.saturating_sub(buffer.scroll_col as u16));
+                        let rx = ex + visual_x.saturating_sub(scroll_col) as u16;
                         let ry = ey + dy;
                         let mut bg = line_bg;
                         let mut fg = editor_fg;
@@ -7152,13 +7526,13 @@ impl App {
                         if c == '\t' {
                             for dx in 0..char_w {
                                 let vx = visual_x + dx;
-                                if vx >= buffer.scroll_col as u16 && vx < buffer.scroll_col as u16 + ew {
+                                if vx >= scroll_col && vx < scroll_col + ew_usize {
                                     let cell_bg = if is_cursor_cell && !is_insert_mode && dx > 0 { line_bg } else { bg };
-                                    renderer.set_cell(ex + (vx - buffer.scroll_col as u16), ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_underline, bold: cell_bold, ..Default::default() });
+                                    renderer.set_cell(ex + (vx - scroll_col) as u16, ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_underline, bold: cell_bold, ..Default::default() });
                                 }
                             }
                         } else if c != '\n' && c != '\r' {
-                            let rx = ex + (visual_x.saturating_sub(buffer.scroll_col as u16));
+                            let rx = ex + visual_x.saturating_sub(scroll_col) as u16;
                             let ry = ey + dy;
                             renderer.set_cell(rx, ry, Cell { ch: c, bg, fg, width: char_w as u8, underline: cell_underline, bold: cell_bold, ..Default::default() });
                         } else {
@@ -7196,8 +7570,8 @@ impl App {
                      let last_char_idx = buffer.rope.line_to_char(line_idx) + line.len_chars();
                      let ends_with_newline = line.len_chars() > 0 && (line.char(line.len_chars()-1) == '\n' || line.char(line.len_chars()-1) == '\r');
                      if !ends_with_newline && buffer.cursor == last_char_idx && focus == Focus::Editor
-                         && visual_x >= buffer.scroll_col as u16 && visual_x < buffer.scroll_col as u16 + ew {
-                             let rx = ex + (visual_x - buffer.scroll_col as u16);
+                         && visual_x >= scroll_col && visual_x < scroll_col + ew_usize {
+                             let rx = ex + (visual_x - scroll_col) as u16;
                              let ry = ey + dy;
                              *cursor_screen_pos = Some((rx, ry));
                              let is_insert_mode = if self.config.vi_mode {
@@ -7220,7 +7594,8 @@ impl App {
                              }
                          }
                 }
-                for dx in (visual_x.saturating_sub(buffer.scroll_col as u16))..ew {
+                let fill_start = visual_x.saturating_sub(scroll_col).min(ew_usize) as u16;
+                for dx in fill_start..ew {
                     renderer.set_cell(ex + dx, ey + dy, Cell { ch: ' ', bg: line_bg, fg: editor_fg, ..Default::default() });
                 }
 
@@ -8289,7 +8664,8 @@ mod tests {
         let (_, col_end) = app.buffers[0].char_to_line_col(app.buffers[0].cursor);
         assert_eq!(col_end, 4);
 
-        // Tab key inserts 4 spaces
+        // Tab key inserts 4 spaces when expand_tab is enabled
+        app.config.expand_tab = true;
         app.handle_key(make_key(KeyCode::Tab));
         assert_eq!(app.buffers[0].rope.to_string(), "Hello\norld    ");
 
@@ -8859,6 +9235,7 @@ mod tests {
     fn test_tui_tab_key_inserts_spaces_matching_tab_size() {
         let mut app = App::new(vec![]).expect("Failed to init App");
         app.focus = Focus::Editor;
+        app.config.expand_tab = true;
         app.config.tab_size = 2;
 
         // Press Tab in standard editor
@@ -11120,6 +11497,140 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert_eq!(app.buffers[0].vi_mode, zee_core::ViMode::Normal, "cc on read_only must not enter Insert mode");
         assert_eq!(app.buffers[0].rope.to_string(), "foo 1\nfoo 2\nfoo 3\n");
+    }
+
+    #[test]
+    fn test_tui_pass3_gutter_overflow_vi_redo_gg_qbang_tab_replace_and_exit_dialogs() {
+        // 1. Growing a buffer to >=1000 lines and rendering must NOT underflow u16 gutter
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        app.sidebar.visible = false;
+        app.recompute_layout();
+        let many_lines: String = (0..1050).map(|i| format!("line {}\n", i)).collect();
+        app.buffers[0].insert(0, &many_lines);
+        app.buffers[0].scroll_row = 1000;
+        let mut out = Vec::new();
+        app.render_to_writer(&mut out).expect("render >=1000 lines must not panic");
+        assert!(app.layout.gutter_width >= 6);
+
+        // 2. Rendering a >65,535-col line scrolled past 65,536 must NOT overflow u16
+        let mut long_app = App::new(vec![]).expect("Failed to init App");
+        long_app.config.word_wrap = false;
+        long_app.buffers[0].insert(0, &"a".repeat(66_000));
+        long_app.buffers[0].scroll_col = 65_900;
+        long_app.buffers[0].cursor = 65_950;
+        let mut out2 = Vec::new();
+        long_app.render_to_writer(&mut out2).expect("render >65K line must not overflow");
+
+        // 3. Tab key respects config.expand_tab = false
+        let mut tab_app = App::new(vec![]).expect("Failed to init App");
+        tab_app.config.expand_tab = false;
+        tab_app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(tab_app.buffers[0].rope.to_string(), "\t");
+
+        // 4. Vi Ctrl+R redoes, gg scrolls to top, :q! force-closes modified multi-tab
+        let mut vi_app = App::new(vec![]).expect("Failed to init App");
+        vi_app.config.vi_mode = true;
+        vi_app.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        vi_app.buffers[0].insert(0, &(0..80).map(|i| format!("l{}\n", i)).collect::<String>());
+        vi_app.buffers[0].cursor = 0;
+        vi_app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert!(vi_app.buffers[0].scroll_row > 0);
+        vi_app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        vi_app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(vi_app.buffers[0].cursor, 0);
+        assert_eq!(vi_app.buffers[0].scroll_row, 0, "gg must scroll viewport back to top");
+
+        // Undo + Ctrl+R Redo in Vi Normal mode
+        let before_undo = vi_app.buffers[0].rope.to_string();
+        vi_app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_ne!(vi_app.buffers[0].rope.to_string(), before_undo);
+        vi_app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(
+            vi_app.buffers[0].rope.to_string(),
+            before_undo,
+            "Ctrl+R in Vi Normal mode must redo instead of opening Replace panel"
+        );
+
+        // :q! with 2 tabs must force-close active modified tab without prompting
+        vi_app.perform_action(Action::New);
+        vi_app.buffers[1].insert(0, "unsaved tab 2");
+        assert_eq!(vi_app.buffers.len(), 2);
+        vi_app.is_vi_cmd_mode = true;
+        vi_app.vi_cmd = ":q!".to_string();
+        vi_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(vi_app.buffers.len(), 1, ":q! must force-close modified tab");
+        assert!(vi_app.current_dialog.is_none());
+
+        // 5. replace_current refuses to overwrite stale shifted ranges
+        let mut rep_app = App::new(vec![]).expect("Failed to init App");
+        rep_app.buffers[0].insert(0, "hello world");
+        rep_app.find_panel.find_text = "hello".to_string();
+        rep_app.find_panel.replace_text = "XYZ".to_string();
+        rep_app.run_search();
+        rep_app.buffers[0].insert(0, "12345");
+        rep_app.replace_current();
+        assert_eq!(
+            rep_app.buffers[0].rope.to_string(),
+            "12345hello world",
+            "Stale replace_current must not overwrite shifted '12345' prefix"
+        );
+
+        // 6. Multi-buffer Exit: dismissing buffer 1 with DontSave must keep buffer 2's dialog alive
+        let mut exit_app = App::new(vec![]).expect("Failed to init App");
+        exit_app.buffers[0].insert(0, "dirty 1");
+        exit_app.perform_action(Action::New);
+        exit_app.buffers[1].insert(0, "dirty 2");
+        exit_app.perform_action(Action::Exit);
+        assert!(exit_app.current_dialog.is_some());
+        exit_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::DontSave));
+        assert!(
+            exit_app.current_dialog.is_some(),
+            "DontSave on buffer 1 during Exit must keep buffer 2's confirmation dialog open"
+        );
+
+        // 7. ReopenWithEncoding decodes with requested encoding (Shift-JIS vs Latin-1)
+        let dir = std::env::temp_dir().join(format!("zee_tui_reopen_enc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sjis_path = dir.join("sjis.txt");
+        // Shift-JIS bytes for "日本語"
+        let sjis_bytes: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        std::fs::write(&sjis_path, sjis_bytes).unwrap();
+        let mut enc_app = App::new(vec![sjis_path.clone()]).expect("open sjis");
+        enc_app.perform_action(Action::ReopenWithEncoding(Encoding::Latin1));
+        assert_eq!(enc_app.buffers[0].encoding, Encoding::Latin1);
+        assert_ne!(enc_app.buffers[0].rope.to_string(), "日本語");
+        enc_app.perform_action(Action::ReopenWithEncoding(Encoding::ShiftJis));
+        assert_eq!(enc_app.buffers[0].encoding, Encoding::ShiftJis);
+        assert_eq!(enc_app.buffers[0].rope.to_string(), "日本語");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 8. Pass 4: Ctrl+A (SelectAll), Ctrl+G (GoToLine), huge Vi count no-overflow, stale find_next/find_prev clamp
+        let mut s_app = App::new(vec![]).expect("Failed to init App");
+        s_app.buffers[0].insert(0, "alpha beta");
+        s_app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(s_app.buffers[0].selection, Some(0..10), "Ctrl+A must select all");
+        s_app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(s_app.current_dialog.is_some(), "Ctrl+G must open GoToLine dialog");
+        s_app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(s_app.current_dialog.is_none());
+
+        // Huge Vi count (e.g. 99999999999999999999d2d) must not overflow
+        s_app.config.vi_mode = true;
+        s_app.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        for c in "99999999999999999999d2d".chars() {
+            s_app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(s_app.buffers[0].rope.to_string(), "");
+
+        // Stale find_results & OOB current_match_idx in find_next / find_prev must clamp safely
+        s_app.buffers[0].insert(0, "short");
+        s_app.buffers[0].find_results = vec![zee_core::search::Match { char_range: 500..510 }];
+        s_app.buffers[0].current_match_idx = Some(99);
+        s_app.find_prev();
+        assert!(s_app.buffers[0].cursor <= s_app.buffers[0].rope.len_chars());
+        s_app.find_next();
+        assert!(s_app.buffers[0].cursor <= s_app.buffers[0].rope.len_chars());
     }
 }
 

@@ -356,7 +356,7 @@ impl SyntaxHighlighter {
         for rule in &def.rules {
             if let Some(ref pattern) = rule.pattern {
                 let pattern = if rule.word_boundary {
-                    format!(r"\b{}\b", pattern)
+                    format!(r"\b(?:{})\b", pattern)
                 } else {
                     pattern.clone()
                 };
@@ -439,11 +439,10 @@ impl SyntaxHighlighter {
                                     if c == esc { esc_count += 1; } else { break; }
                                 }
                                 if esc_count % 2 != 0 {
-                                    // Escaped
-                                    search_offset = if m.end() > search_offset {
-                                        m.end()
-                                    } else if let Some(ch) = line[search_offset..].chars().next() {
-                                        search_offset + ch.len_utf8()
+                                    // Escaped: advance past only the single escaped character at end_pos
+                                    // so multi-char delimiters like `"""` after `\"` still match at end_pos + 1.
+                                    search_offset = if let Some(ch) = line[end_pos..].chars().next() {
+                                        end_pos + ch.len_utf8()
                                     } else {
                                         break;
                                     };
@@ -528,10 +527,8 @@ impl SyntaxHighlighter {
                                     if c == esc { esc_count += 1; } else { break; }
                                 }
                                 if esc_count % 2 != 0 {
-                                    search_offset = if m.end() > search_offset {
-                                        m.end()
-                                    } else if let Some(ch) = line[search_offset..].chars().next() {
-                                        search_offset + ch.len_utf8()
+                                    search_offset = if let Some(ch) = line[end_pos..].chars().next() {
+                                        end_pos + ch.len_utf8()
                                     } else {
                                         break;
                                     };
@@ -1159,6 +1156,53 @@ mod tests {
                 def.meta.name
             );
         }
+    }
+
+    #[test]
+    fn test_word_boundary_alternation_and_escaped_triple_quote_end() {
+        // Every built-in syntax definition must compile cleanly with grouped word boundaries.
+        for def in SyntaxDefinition::builtins_cached() {
+            SyntaxHighlighter::new(def.clone())
+                .unwrap_or_else(|e| panic!("Built-in syntax '{}' failed to compile: {}", def.meta.name, e));
+        }
+
+        // Rust: `in` inside `main` and `for`/`str` inside `format_str` must NOT match keywords/types.
+        let rust_def = SyntaxDefinition::find_by_name("Rust").expect("Rust syntax");
+        let rust_hl = SyntaxHighlighter::new(rust_def).unwrap();
+        let line1 = "let main = 1;";
+        let spans1 = rust_hl.highlight_line(line1, LineState::Normal);
+        assert!(
+            !spans1.iter().any(|s| &line1[s.byte_range.clone()] == "in"),
+            "`in` inside `main` should not be highlighted as a keyword: {:?}",
+            spans1
+        );
+        let line2 = "let format_str = 1;";
+        let spans2 = rust_hl.highlight_line(line2, LineState::Normal);
+        assert!(
+            !spans2.iter().any(|s| {
+                let text = &line2[s.byte_range.clone()];
+                text == "for" || text == "str"
+            }),
+            "substrings of `format_str` should not match keywords/types: {:?}",
+            spans2
+        );
+
+        // Python: triple-quoted string ending with an escaped quote `\"` before closing `"""`
+        // must close on the same line and leave the next line in LineState::Normal.
+        let py_def = SyntaxDefinition::find_by_name("Python").expect("Python syntax");
+        let py_hl = SyntaxHighlighter::new(py_def).unwrap();
+        let lines = vec![
+            "s = \"\"\"hello \\\"\"\"\"".to_string(),
+            "x = 1".to_string(),
+        ];
+        let states = py_hl.compute_line_states(&lines, LineState::Normal);
+        assert_eq!(states, vec![LineState::Normal, LineState::Normal]);
+        let spans_py = py_hl.highlight_line(&lines[0], LineState::Normal);
+        assert!(
+            spans_py.iter().any(|s| s.byte_range.end == lines[0].len()),
+            "triple-quoted string with trailing escaped quote should close at EOL: {:?}",
+            spans_py
+        );
     }
 }
 

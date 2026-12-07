@@ -93,7 +93,9 @@ pub struct Dialog {
     plugin_registry_scroll_handle: ScrollHandle,
     registry_plugins: Option<Vec<zee_core::plugin::RegistryPlugin>>,
     registry_loading: bool,
+    registry_pending_refresh: bool,
     registry_error: Option<String>,
+    plugin_action_error: Option<String>,
     plugin_show_add_repo: bool,
     plugin_new_repo_url: SingleLineInput,
     plugin_installing_id: Option<String>,
@@ -113,6 +115,7 @@ pub struct Dialog {
     gdrive_setup_active_input: usize, // 0 for client_id, 1 for client_secret
     gdrive_info_message: Option<String>,
     gdrive_pending_reload: bool,
+    gdrive_generation: u64,
     // FuzzyFinder state
     fuzzy_workspace_files: Vec<std::path::PathBuf>,
     fuzzy_filtered_files: Vec<std::path::PathBuf>,
@@ -195,7 +198,9 @@ impl Dialog {
             plugin_registry_scroll_handle: ScrollHandle::new(),
             registry_plugins: None,
             registry_loading: false,
+            registry_pending_refresh: false,
             registry_error: None,
+            plugin_action_error: None,
             plugin_show_add_repo: false,
             plugin_new_repo_url: SingleLineInput::new(),
             plugin_installing_id: None,
@@ -218,6 +223,7 @@ impl Dialog {
             gdrive_setup_active_input: 0,
             gdrive_info_message: None,
             gdrive_pending_reload: false,
+            gdrive_generation: 0,
             fuzzy_workspace_files,
             fuzzy_filtered_files,
             fuzzy_selected_idx: 0,
@@ -349,34 +355,37 @@ impl Dialog {
                     })
                     .await;
 
-                let _ = this.update(&mut cx.clone(), |this, cx| {
-                    match res {
-                        Ok(()) => {
-                            this.update_status = Some(UpdateStatus::Success);
+                match res {
+                    Ok(()) => {
+                        // Execute app-level post-update restart side effects unconditionally
+                        // even if the Update dialog was closed while downloading.
+                        let _ = cx.update(|cx| {
                             crate::app::set_pending_restart(crate::app::PendingRestartKind::AfterUpdate, cx);
+                        });
+                        let _ = this.update(&mut cx.clone(), |this, cx| {
+                            this.update_status = Some(UpdateStatus::Success);
                             cx.notify();
-                            cx.spawn(|_, cx: &mut AsyncApp| {
-                                let cx = cx.clone();
-                                async move {
-                                    smol::Timer::after(std::time::Duration::from_millis(500)).await;
-                                    // Dispatch graceful Quit ONLY — never call std::process::exit(0)
-                                    // so Unsaved Changes / Save As dialogs can finish before exit.
-                                    cx.update(|cx| {
-                                        cx.dispatch_action(&Quit {});
-                                    });
-                                }
-                            }).detach();
-                        }
-                        Err(err) => {
-                            zee_core::session::UpdateSession::clear();
+                        });
+                        smol::Timer::after(std::time::Duration::from_millis(500)).await;
+                        // Dispatch graceful Quit ONLY — never call std::process::exit(0)
+                        // so Unsaved Changes / Save As dialogs can finish before exit.
+                        let _ = cx.update(|cx| {
+                            cx.dispatch_action(&Quit {});
+                        });
+                    }
+                    Err(err) => {
+                        // Always clear UpdateSession on failure so a stale session never hijacks next launch.
+                        zee_core::session::UpdateSession::clear();
+                        let err_msg = err.to_string();
+                        let _ = this.update(&mut cx.clone(), |this, cx| {
                             this.update_status = Some(UpdateStatus::Failed {
-                                error: err.to_string(),
+                                error: err_msg,
                                 html_url: Some(format!("https://github.com/{}/releases", zee_core::selfupdate::GITHUB_REPO)),
                             });
                             cx.notify();
-                        }
+                        });
                     }
-                });
+                }
             }
         }).detach();
     }
@@ -385,9 +394,11 @@ impl Dialog {
 
     fn fetch_online_plugins(&mut self, cx: &mut Context<Self>) {
         if self.registry_loading {
+            self.registry_pending_refresh = true;
             return;
         }
         self.registry_loading = true;
+        self.registry_pending_refresh = false;
         self.registry_error = None;
         cx.notify();
 
@@ -404,6 +415,8 @@ impl Dialog {
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
                     this.registry_loading = false;
+                    let should_refresh = this.registry_pending_refresh;
+                    this.registry_pending_refresh = false;
                     match res {
                         Ok(plugins) => {
                             this.registry_plugins = Some(plugins);
@@ -412,7 +425,11 @@ impl Dialog {
                             this.registry_error = Some(e.to_string());
                         }
                     }
-                    cx.notify();
+                    if should_refresh {
+                        this.fetch_online_plugins(cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
             }
         }).detach();
@@ -439,8 +456,7 @@ impl Dialog {
         if self.plugin_installing_id.is_some() {
             return;
         }
-        self.registry_loading = true;
-        self.registry_error = None;
+        self.plugin_action_error = None;
         self.plugin_status_notice = None;
         self.plugin_installing_id = Some(plugin_id.clone());
         self.plugin_installing_name = Some(plugin_name.clone());
@@ -490,24 +506,34 @@ impl Dialog {
                     })
                     .await;
 
-                let _ = this.update(&mut cx.clone(), |this, cx| {
-                    this.registry_loading = false;
-                    this.plugin_installing_id = None;
-                    this.plugin_installing_name = None;
-                    if let Ok(()) = res {
-                        let notice = this
-                            .i18n
-                            .get("dialog.plugin.installed_notice")
-                            .replace("{name}", &name_clone);
-                        this.plugin_status_notice = Some(notice);
+                // Always reload plugins across all windows on success, even if the user closed
+                // the Plugin Manager dialog while the install was in flight.
+                if res.is_ok() {
+                    let _ = cx.update(|cx| {
                         workspace.update(cx, |w, cx| {
                             w.reload_plugins();
                             w.update_outline();
                             cx.notify();
                         });
                         crate::app::reload_plugins_all_windows(cx);
-                    } else if let Err(e) = res {
-                        this.registry_error = Some(e.to_string());
+                    });
+                }
+
+                let _ = this.update(&mut cx.clone(), |this, cx| {
+                    this.plugin_installing_id = None;
+                    this.plugin_installing_name = None;
+                    match res {
+                        Ok(()) => {
+                            let notice = this
+                                .i18n
+                                .get("dialog.plugin.installed_notice")
+                                .replace("{name}", &name_clone);
+                            this.plugin_action_error = None;
+                            this.plugin_status_notice = Some(notice);
+                        }
+                        Err(e) => {
+                            this.plugin_action_error = Some(e.to_string());
+                        }
                     }
                     cx.notify();
                 });
@@ -592,6 +618,7 @@ impl Dialog {
         self.gdrive_loading = true;
         self.gdrive_pending_reload = false;
         self.gdrive_error = None;
+        let gen = self.gdrive_generation;
         cx.notify();
 
         let parent_id = self.gdrive_current_folder_id.clone();
@@ -602,7 +629,7 @@ impl Dialog {
         };
 
         let bg_executor = cx.background_executor().clone();
-        cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
                 let p_id = parent_id.clone();
@@ -614,6 +641,10 @@ impl Dialog {
                     .await;
 
                 let _ = this.update(&mut cx.clone(), |this, cx| {
+                    // Discard stale results if the user signed out or navigated away while in flight
+                    if this.gdrive_generation != gen {
+                        return;
+                    }
                     this.gdrive_loading = false;
                     let should_reload = this.gdrive_pending_reload;
                     this.gdrive_pending_reload = false;
@@ -744,7 +775,7 @@ impl Dialog {
 
     fn active_input(&self) -> Option<&SingleLineInput> {
         match &self.dialog_type {
-            DialogType::PluginManager => Some(if self.plugin_show_add_repo {
+            DialogType::PluginManager => Some(if self.plugin_tab == 1 && self.plugin_show_add_repo {
                 &self.plugin_new_repo_url
             } else {
                 &self.plugin_search_query
@@ -774,7 +805,7 @@ impl Dialog {
 
     fn active_input_mut(&mut self) -> Option<&mut SingleLineInput> {
         match &self.dialog_type {
-            DialogType::PluginManager => Some(if self.plugin_show_add_repo {
+            DialogType::PluginManager => Some(if self.plugin_tab == 1 && self.plugin_show_add_repo {
                 &mut self.plugin_new_repo_url
             } else {
                 &mut self.plugin_search_query
@@ -941,6 +972,12 @@ impl Dialog {
 
     fn gdrive_sign_out(&mut self, cx: &mut Context<Self>) {
         let _ = zee_core::gdrive::GDriveManager::sign_out();
+        self.gdrive_generation = self.gdrive_generation.wrapping_add(1);
+        self.gdrive_loading = false;
+        self.gdrive_pending_reload = false;
+        self.gdrive_current_folder_id = None;
+        self.gdrive_folder_stack = vec![(None, "My Drive".to_string())];
+        self.gdrive_search_query.clear();
         self.gdrive_items.clear();
         self.gdrive_selected_idx = 0;
         self.gdrive_error = None;
@@ -948,7 +985,7 @@ impl Dialog {
     }
 
     fn open_selected_gdrive_item(&mut self, cx: &mut Context<Self>) {
-        if self.gdrive_items.is_empty() {
+        if self.gdrive_loading || self.gdrive_items.is_empty() {
             return;
         }
         let item = match self.gdrive_items.get(self.gdrive_selected_idx) {
@@ -957,6 +994,7 @@ impl Dialog {
         };
 
         if item.is_folder {
+            self.gdrive_generation = self.gdrive_generation.wrapping_add(1);
             self.gdrive_current_folder_id = Some(item.id.clone());
             self.gdrive_folder_stack.push((Some(item.id.clone()), item.name));
             self.gdrive_search_query.clear();
@@ -964,11 +1002,12 @@ impl Dialog {
         } else if item.is_openable() {
             self.gdrive_loading = true;
             self.gdrive_error = None;
+            let gen = self.gdrive_generation;
             cx.notify();
 
             let workspace = self.workspace.clone();
             let bg_executor = cx.background_executor().clone();
-            cx.spawn(|this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let cx = cx.clone();
                 async move {
                     let it = item.clone();
@@ -979,7 +1018,12 @@ impl Dialog {
                         .await;
 
                     let _ = this.update(&mut cx.clone(), |this, cx| {
+                        if this.gdrive_generation != gen {
+                            return;
+                        }
                         this.gdrive_loading = false;
+                        let should_reload = this.gdrive_pending_reload;
+                        this.gdrive_pending_reload = false;
                         match res {
                             Ok(path) => {
                                 let i18n = this.i18n.clone();
@@ -991,7 +1035,11 @@ impl Dialog {
                             }
                             Err(e) => {
                                 this.gdrive_error = Some(e.to_string());
-                                cx.notify();
+                                if should_reload {
+                                    this.load_gdrive_files(cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }
                         }
                     });
@@ -1208,8 +1256,18 @@ impl Dialog {
                 }
             }
             "enter" => {
+                if matches!(self.dialog_type, DialogType::Update) {
+                    if matches!(
+                        self.update_status,
+                        Some(UpdateStatus::Checking | UpdateStatus::Available { .. } | UpdateStatus::Downloading)
+                    ) {
+                        return;
+                    }
+                    self.close(cx);
+                    return;
+                }
                 if matches!(self.dialog_type, DialogType::PluginManager) {
-                    if self.plugin_show_add_repo {
+                    if self.plugin_tab == 1 && self.plugin_show_add_repo {
                         let url = self.plugin_new_repo_url.text().to_string();
                         self.plugin_new_repo_url.clear();
                         self.plugin_show_add_repo = false;
@@ -1222,6 +1280,7 @@ impl Dialog {
                     }
                     // For PluginManager, hitting Enter in search query or during Japanese IME conversion
                     // must never close the dialog!
+                    cx.notify();
                     return;
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
@@ -1270,8 +1329,14 @@ impl Dialog {
                 }
             }
             "escape" => {
+                if matches!(self.dialog_type, DialogType::Update)
+                    && matches!(self.update_status, Some(UpdateStatus::Downloading))
+                {
+                    // Prevent dismissing the Update modal mid-download.
+                    return;
+                }
                 if matches!(self.dialog_type, DialogType::PluginManager) {
-                    if self.plugin_show_add_repo {
+                    if self.plugin_tab == 1 && self.plugin_show_add_repo {
                         self.plugin_show_add_repo = false;
                         self.plugin_new_repo_url.clear();
                     } else if !self.plugin_search_query.is_empty() {
@@ -1281,7 +1346,11 @@ impl Dialog {
                     }
                 } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
-                        self.gdrive_show_setup = false;
+                        if zee_core::gdrive::GDriveManager::has_configured_credentials() {
+                            self.gdrive_show_setup = false;
+                        } else {
+                            self.close(cx);
+                        }
                     } else if !self.gdrive_search_query.is_empty() {
                         self.gdrive_search_query.clear();
                         self.load_gdrive_files(cx);
@@ -4160,6 +4229,8 @@ impl Dialog {
                                     .hover(|s| s.opacity(0.8))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                         this.plugin_tab = 0;
+                                        this.plugin_show_add_repo = false;
+                                        this.plugin_new_repo_url.clear();
                                         cx.notify();
                                     }))
                                     .child(self.i18n.get("dialog.plugin.tab_installed").to_string())
@@ -4290,6 +4361,55 @@ impl Dialog {
                                     .child("×")
                             )
                     }))
+                    .children(self.plugin_action_error.as_ref().map(|err_msg| {
+                        let err_color = gpui::rgb(0xe53935);
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .bg(with_alpha(err_color, 0.12))
+                            .border_1()
+                            .border_color(with_alpha(err_color, 0.35))
+                            .rounded_md()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(err_color)
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("!")
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(err_msg.clone())
+                                    )
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_color(with_alpha(fg, 0.65))
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(with_alpha(fg, 0.12)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.plugin_action_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×")
+                            )
+                    }))
                     .child(
                         // Search bar
                         div()
@@ -4315,7 +4435,7 @@ impl Dialog {
                                     .flex_grow()
                                     .child(self.plugin_search_query.render_content(
                                         self.i18n.get("dialog.plugin.search_placeholder"),
-                                        !self.plugin_show_add_repo,
+                                        !(self.plugin_tab == 1 && self.plugin_show_add_repo),
                                         self.cursor_blink_visible,
                                         12.5,
                                         fg,
@@ -4406,22 +4526,26 @@ impl Dialog {
                                                                     zee_core::plugin::PluginManager::install_plugin_from_path(&path)
                                                                 })
                                                                 .await;
+                                                            if res.is_ok() {
+                                                                let _ = cx.update(|cx| {
+                                                                    workspace.update(cx, |w, cx| {
+                                                                        w.reload_plugins();
+                                                                        w.update_outline();
+                                                                        cx.notify();
+                                                                    });
+                                                                    crate::app::reload_plugins_all_windows(cx);
+                                                                });
+                                                            }
                                                             let _ = this.update(&mut cx.clone(), |this, cx| {
                                                                 match res {
                                                                     Ok(_) => {
-                                                                        this.registry_error = None;
+                                                                        this.plugin_action_error = None;
                                                                         this.plugin_status_notice = Some(
                                                                             this.i18n.get("dialog.plugin.installed_local_notice").to_string()
                                                                         );
-                                                                        workspace.update(cx, |w, cx| {
-                                                                            w.reload_plugins();
-                                                                            w.update_outline();
-                                                                            cx.notify();
-                                                                        });
-                                                                        crate::app::reload_plugins_all_windows(cx);
                                                                     }
                                                                     Err(e) => {
-                                                                        this.registry_error = Some(e.to_string());
+                                                                        this.plugin_action_error = Some(e.to_string());
                                                                     }
                                                                 }
                                                                 cx.notify();
@@ -4625,18 +4749,28 @@ impl Dialog {
                                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                                         cx.stop_propagation();
                                                                         let id = plugin_id.clone();
-                                                                        let _ = zee_core::plugin::PluginManager::uninstall_plugin_by_id(&id);
-                                                                        this.plugin_status_notice = Some(
-                                                                            this.i18n
-                                                                                .get("dialog.plugin.uninstalled_notice")
-                                                                                .replace("{name}", &plugin_display_name)
-                                                                        );
-                                                                        this.workspace.update(cx, |w, cx| {
-                                                                            w.reload_plugins();
-                                                                            w.update_outline();
-                                                                            cx.notify();
-                                                                        });
-                                                                        crate::app::reload_plugins_all_windows(cx);
+                                                                        match zee_core::plugin::PluginManager::uninstall_plugin_by_id(&id) {
+                                                                            Ok(true) => {
+                                                                                this.plugin_action_error = None;
+                                                                                this.plugin_status_notice = Some(
+                                                                                    this.i18n
+                                                                                        .get("dialog.plugin.uninstalled_notice")
+                                                                                        .replace("{name}", &plugin_display_name)
+                                                                                );
+                                                                                this.workspace.update(cx, |w, cx| {
+                                                                                    w.reload_plugins();
+                                                                                    w.update_outline();
+                                                                                    cx.notify();
+                                                                                });
+                                                                                crate::app::reload_plugins_all_windows(cx);
+                                                                            }
+                                                                            Ok(false) => {
+                                                                                this.plugin_action_error = Some(format!("Plugin '{}' not found", id));
+                                                                            }
+                                                                            Err(e) => {
+                                                                                this.plugin_action_error = Some(e.to_string());
+                                                                            }
+                                                                        }
                                                                         cx.notify();
                                                                     }))
                                                                     .child(u_label)
@@ -4880,6 +5014,8 @@ impl Dialog {
                                                                     let _ = w.config.add_plugin_registry(&url);
                                                                 });
                                                                 this.fetch_online_plugins(cx);
+                                                            } else {
+                                                                cx.notify();
                                                             }
                                                         }))
                                                         .child(add_btn_text)

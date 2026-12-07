@@ -81,6 +81,9 @@ pub struct Workspace {
     /// Resolved repository root path for the currently displayed VCS history/branch
     /// (may be a subfolder of `file_tree.root_path` in multi-repo workspaces like `Documents/`).
     pub vcs_repo_root: Option<PathBuf>,
+    /// Cached result of comparing `vcs_repo_root` with `file_tree.root_path` so
+    /// `SidebarView::render` never calls blocking `std::fs::canonicalize()` per frame.
+    pub vcs_root_is_workspace_root: bool,
     /// True when the probed directory is not itself a repository yet contains child repositories,
     /// so outer initialization is withheld to prevent embedded repositories.
     pub vcs_has_nested_repos: bool,
@@ -142,6 +145,7 @@ impl Workspace {
             sidebar_tab: SidebarTab::Files,
             vcs_is_repo: false,
             vcs_repo_root: None,
+            vcs_root_is_workspace_root: false,
             vcs_has_nested_repos: false,
             vcs_selected_dir: None,
             vcs_branch: String::new(),
@@ -367,12 +371,19 @@ impl Workspace {
             if editor.find_results.is_empty() {
                 return None;
             }
+            let total_chars = editor.rope.len_chars();
             let idx = match editor.current_match_idx {
                 Some(i) => (i + 1) % editor.find_results.len(),
                 None => 0,
             };
-            editor.current_match_idx = Some(idx);
             let range = editor.find_results[idx].char_range.clone();
+            if range.end > total_chars {
+                // Stale search results after buffer shrink: clear them safely instead of setting OOB selection.
+                editor.find_results.clear();
+                editor.current_match_idx = None;
+                return None;
+            }
+            editor.current_match_idx = Some(idx);
             editor.cursor = range.start;
             editor.selection = Some(range.clone());
             editor.selection_anchor = None;
@@ -389,6 +400,7 @@ impl Workspace {
             if editor.find_results.is_empty() {
                 return None;
             }
+            let total_chars = editor.rope.len_chars();
             let idx = match editor.current_match_idx {
                 Some(i) => {
                     if i == 0 {
@@ -399,8 +411,13 @@ impl Workspace {
                 }
                 None => editor.find_results.len() - 1,
             };
-            editor.current_match_idx = Some(idx);
             let range = editor.find_results[idx].char_range.clone();
+            if range.end > total_chars {
+                editor.find_results.clear();
+                editor.current_match_idx = None;
+                return None;
+            }
+            editor.current_match_idx = Some(idx);
             editor.cursor = range.start;
             editor.selection = Some(range.clone());
             editor.selection_anchor = None;
@@ -418,6 +435,9 @@ impl Workspace {
         replace_text: &str,
         mut scope: Option<&mut std::ops::Range<usize>>,
     ) -> bool {
+        if query.pattern.is_empty() {
+            return false;
+        }
         let replace_chars = replace_text.chars().count();
         let replaced = {
             let editor = match self.active_editor_mut() {
@@ -431,7 +451,15 @@ impl Workspace {
                         .as_ref()
                         .map(|s| m.char_range.start >= s.start && m.char_range.end <= s.end)
                         .unwrap_or(true);
-                    if within_scope && m.char_range.end <= editor.rope.len_chars() {
+                    // Validate that `m.char_range` still matches `query` so edits or tab switches
+                    // since the last search can never silently overwrite unrelated characters.
+                    let still_matches = within_scope
+                        && m.char_range.end <= editor.rope.len_chars()
+                        && editor
+                            .search_in_range_checked(query, scope.as_deref().cloned())
+                            .map(|fresh| fresh.iter().any(|fm| fm.char_range == m.char_range))
+                            .unwrap_or(false);
+                    if still_matches {
                         let old_len = m.char_range.end.saturating_sub(m.char_range.start);
                         editor.replace(m.char_range, replace_text);
                         if let Some(s) = scope.as_deref_mut() {
@@ -634,25 +662,31 @@ impl Workspace {
         self.vcs_is_repo = status.is_repo;
         self.vcs_has_nested_repos = status.has_nested_repos;
         if status.is_repo {
-            self.vcs_repo_root = if !status.repo_root.is_empty() {
-                Some(PathBuf::from(&status.repo_root))
+            let resolved_root = if !status.repo_root.is_empty() {
+                PathBuf::from(&status.repo_root)
             } else {
-                Some(self.file_tree.root_path.clone())
+                self.file_tree.root_path.clone()
             };
+            self.vcs_root_is_workspace_root =
+                zee_core::vcs::paths_refer_to_same_dir(&resolved_root, &self.file_tree.root_path);
+            self.vcs_repo_root = Some(resolved_root);
             self.vcs_branch = status.branch;
             self.vcs_commits = status.commits;
         } else {
             self.vcs_repo_root = None;
+            self.vcs_root_is_workspace_root = false;
             self.vcs_branch.clear();
             self.vcs_commits.clear();
         }
     }
 
     pub fn reload_config(&mut self) {
+        self.reload_config_with_appearance(gpui::WindowAppearance::Dark);
+    }
+
+    pub fn reload_config_with_appearance(&mut self, appearance: gpui::WindowAppearance) {
         let config = Config::load();
-        if let Some(t) = Theme::find_by_name(&config.theme) {
-            self.theme = t;
-        }
+        self.theme = crate::app::resolve_theme(&config, appearance);
         self.config = config;
     }
 
@@ -850,11 +884,21 @@ impl Workspace {
         &mut self,
         target_path: Option<PathBuf>,
     ) -> Option<(u64, zee_core::buffer::SavePayload)> {
+        let editor_id = self.active_editor()?.id;
+        self.prepare_editor_save_payload_by_id(editor_id, target_path)
+    }
+
+    /// Phase 1 of GUI async save for a specific editor ID so switching tabs while a Save As sheet
+    /// is open can never snapshot or overwrite the wrong buffer.
+    pub fn prepare_editor_save_payload_by_id(
+        &mut self,
+        editor_id: u64,
+        target_path: Option<PathBuf>,
+    ) -> Option<(u64, zee_core::buffer::SavePayload)> {
         let trim = self.config.trim_trailing_whitespace;
         let ensure_nl = self.config.ensure_final_newline;
-        let editor = self.active_editor_mut()?;
+        let editor = self.editor_by_id_mut(editor_id)?;
         let resolved_path = target_path.or_else(|| editor.path.clone())?;
-        let editor_id = editor.id;
         let payload = editor.prepare_save_payload(resolved_path, trim, ensure_nl);
         Some((editor_id, payload))
     }
@@ -1002,6 +1046,7 @@ impl Workspace {
         };
         self.editors.push(editor);
         self.active_editor_index = self.editors.len() - 1;
+        self.update_outline();
     }
 
     /// Switches the active editor's syntax highlighter by display name (case-insensitive,
@@ -1070,10 +1115,10 @@ impl Workspace {
             }
         }
 
-        // If there is only 1 tab and it is an untitled, unmodified empty buffer, replace it with the new/opened file
+        // If there is only 1 tab and it is an unpinned, untitled, unmodified empty buffer, replace it
         if self.editors.len() == 1 {
             let first = &self.editors[0];
-            if !first.is_modified() && first.path.is_none() && first.rope.len_chars() == 0 {
+            if !first.pinned && !first.is_modified() && first.path.is_none() && first.rope.len_chars() == 0 {
                 self.editors[0] = editor;
                 self.active_editor_index = 0;
                 return;
@@ -1082,14 +1127,28 @@ impl Workspace {
 
         if self.active_editor_index < self.editors.len() {
             let active = &self.editors[self.active_editor_index];
-            if !active.is_modified() && active.path.is_none() && active.rope.len_chars() == 0 {
-                self.editors[self.active_editor_index] = editor;
+            if !active.pinned && !active.is_modified() && active.path.is_none() && active.rope.len_chars() == 0 {
+                if editor.pinned {
+                    self.editors.remove(self.active_editor_index);
+                    let pos = self.pinned_count();
+                    self.editors.insert(pos, editor);
+                    self.active_editor_index = pos;
+                } else {
+                    self.editors[self.active_editor_index] = editor;
+                }
                 return;
             }
         }
 
-        self.editors.push(editor);
-        self.active_editor_index = self.editors.len() - 1;
+        // Preserve pinned-left tab invariant when adding a pinned editor
+        if editor.pinned {
+            let pos = self.pinned_count();
+            self.editors.insert(pos, editor);
+            self.active_editor_index = pos;
+        } else {
+            self.editors.push(editor);
+            self.active_editor_index = self.editors.len() - 1;
+        }
     }
 
     pub fn close_editor(&mut self, index: usize) {
@@ -1104,6 +1163,16 @@ impl Workspace {
                 self.active_editor_index -= 1;
             }
             self.update_outline();
+        }
+    }
+
+    /// Closes the editor matching `editor_id` if it is still open. Returns `true` if closed.
+    pub fn close_editor_by_id(&mut self, editor_id: u64) -> bool {
+        if let Some(index) = self.editors.iter().position(|e| e.id == editor_id) {
+            self.close_editor(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -1133,6 +1202,16 @@ impl Workspace {
     /// Reopen the most recently closed tab in this workspace (Cmd+Shift+T / Ctrl+Shift+T).
     pub fn reopen_closed_tab(&mut self) -> bool {
         while let Some(entry) = self.closed_tabs.pop() {
+            // Avoid opening a duplicate tab when the closed file is already open in this workspace
+            if entry.unsaved_content.is_none() {
+                if let Some(ref path) = entry.path {
+                    if let Some(existing_idx) = self.editors.iter().position(|e| e.path.as_ref() == Some(path)) {
+                        self.active_editor_index = existing_idx;
+                        self.update_outline();
+                        return true;
+                    }
+                }
+            }
             let editor = if let Some(ref path) = entry.path {
                 if let Ok(mut ed) = Editor::from_file(path) {
                     if let Some(ref unsaved) = entry.unsaved_content {
@@ -1451,24 +1530,45 @@ impl Workspace {
             let editor = if let Some(path) = &file_state.path {
                 if let Ok(mut ed) = Editor::from_file(path) {
                     if let Some(unsaved) = &file_state.unsaved_content {
-                        ed.delete(0..ed.rope.len_chars());
-                        ed.insert(0, unsaved);
+                        let was_ro = ed.read_only;
+                        ed.read_only = false;
+                        ed.with_undo_group(|e| {
+                            let len = e.rope.len_chars();
+                            e.delete(0..len);
+                            if !unsaved.is_empty() {
+                                e.insert(0, unsaved);
+                            }
+                        });
+                        ed.read_only = was_ro;
                         ed.modified_since_save = file_state.is_modified;
+                        if !file_state.is_modified {
+                            ed.saved_undo_len = ed.undo_stack.len();
+                        }
                     }
                     Some(ed)
                 } else if let Some(unsaved) = &file_state.unsaved_content {
                     let mut ed = Editor::new();
                     ed.path = Some(path.clone());
-                    ed.insert(0, unsaved);
+                    if !unsaved.is_empty() {
+                        ed.insert(0, unsaved);
+                    }
                     ed.modified_since_save = file_state.is_modified;
+                    if !file_state.is_modified {
+                        ed.saved_undo_len = ed.undo_stack.len();
+                    }
                     Some(ed)
                 } else {
                     None
                 }
             } else if let Some(unsaved) = &file_state.unsaved_content {
                 let mut ed = Editor::new();
-                ed.insert(0, unsaved);
+                if !unsaved.is_empty() {
+                    ed.insert(0, unsaved);
+                }
                 ed.modified_since_save = file_state.is_modified;
+                if !file_state.is_modified {
+                    ed.saved_undo_len = ed.undo_stack.len();
+                }
                 Some(ed)
             } else {
                 None
@@ -1476,7 +1576,7 @@ impl Workspace {
 
             if let Some(mut ed) = editor {
                 ed.cursor = file_state.cursor.min(ed.rope.len_chars());
-                ed.scroll_row = file_state.scroll_row;
+                ed.scroll_row = file_state.scroll_row.min(ed.line_count().saturating_sub(1));
                 ed.pinned = file_state.pinned;
                 self.add_editor(ed);
                 opened_any = true;
@@ -1607,12 +1707,14 @@ impl Workspace {
     pub fn next_tab(&mut self) {
         if !self.editors.is_empty() {
             self.active_editor_index = (self.active_editor_index + 1) % self.editors.len();
+            self.update_outline();
         }
     }
 
     pub fn prev_tab(&mut self) {
         if !self.editors.is_empty() {
             self.active_editor_index = (self.active_editor_index + self.editors.len() - 1) % self.editors.len();
+            self.update_outline();
         }
     }
 
@@ -4138,7 +4240,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(cache.apply_result(key1.clone(), gen1, repo_status.clone()));
+        assert_eq!(
+            cache.apply_result(key1.clone(), gen1, repo_status.clone()),
+            Some(true)
+        );
         assert_eq!(cache.status_for(&key1), repo_status);
         assert!(!cache.needs_refresh(&key1));
 
@@ -4148,13 +4253,15 @@ mod tests {
         // 5. Out-of-order stale response is ignored if a newer key started refreshing
         let gen_old = cache.begin_refresh(key1_reloaded.clone());
         let gen_new = cache.begin_refresh(key2.clone());
-        assert!(
-            !cache.apply_result(key1_reloaded.clone(), gen_old, repo_status.clone()),
+        assert_eq!(
+            cache.apply_result(key1_reloaded.clone(), gen_old, repo_status.clone()),
+            None,
             "Stale result for superseded key must be discarded"
         );
-        assert!(
-            !cache.apply_result(key2.clone(), gen_new, VcsStatus::default()),
-            "Unchanged default status must not report spurious change"
+        assert_eq!(
+            cache.apply_result(key2.clone(), gen_new, VcsStatus::default()),
+            Some(false),
+            "Unchanged default status must be accepted without reporting spurious change"
         );
         assert!(!cache.needs_refresh(&key2));
 
@@ -4162,8 +4269,9 @@ mod tests {
         let gen_stale = cache.begin_refresh(key1.clone());
         cache.invalidate();
         assert!(cache.needs_refresh(&key1));
-        assert!(
-            !cache.apply_result(key1.clone(), gen_stale, repo_status),
+        assert_eq!(
+            cache.apply_result(key1.clone(), gen_stale, repo_status),
+            None,
             "Pre-invalidation result must be rejected after invalidate()"
         );
     }
@@ -4247,7 +4355,8 @@ mod tests {
             .expect("DialogEvent::DontSave must exist");
         let dialog_save_section = &src[dialog_save_start..dialog_dont_save_start];
         assert!(
-            dialog_save_section.contains("prepare_active_editor_save_payload")
+            (dialog_save_section.contains("prepare_active_editor_save_payload")
+                || dialog_save_section.contains("prepare_editor_save_payload_by_id"))
                 && dialog_save_section.contains("write_save_payload_to_disk"),
             "DialogEvent::Save must use two-phase async save on background_executor"
         );
@@ -5586,8 +5695,9 @@ mod tests {
         cache.set_cached(key.clone(), status.clone());
         assert!(!cache.needs_refresh(&key));
         assert_eq!(cache.status_for(&key), status);
-        assert!(
-            !cache.apply_result(key.clone(), old_gen, VcsStatus::default()),
+        assert_eq!(
+            cache.apply_result(key.clone(), old_gen, VcsStatus::default()),
+            None,
             "Older in-flight probe must not overwrite freshly cached folder VCS status"
         );
         assert_eq!(cache.status_for(&key), status);
@@ -6256,6 +6366,158 @@ mod tests {
             !dlg_src.contains("std::thread::spawn("),
             "Dialog network/update/plugin/GDrive tasks must run on cx.background_executor() instead of blocking the UI thread via thread::spawn().join()"
         );
+    }
+
+    #[test]
+    fn test_pass2_save_by_id_close_by_id_and_window_view_guards() {
+        let mut ws = Workspace::new(Config::default());
+        ws.active_editor_mut().unwrap().insert(0, "tab one");
+        let id1 = ws.active_editor().unwrap().id;
+        ws.new_tab();
+        ws.active_editor_mut().unwrap().insert(0, "tab two");
+        let id2 = ws.active_editor().unwrap().id;
+        assert_eq!(ws.active_editor().unwrap().id, id2);
+
+        // Saving tab 1 by ID while tab 2 is active must snapshot tab 1, never tab 2
+        let target = PathBuf::from("/tmp/pass2_tab1.txt");
+        let (saved_id, payload) = ws
+            .prepare_editor_save_payload_by_id(id1, Some(target.clone()))
+            .expect("tab 1 payload");
+        assert_eq!(saved_id, id1);
+        assert_eq!(payload.target_path, target);
+        assert!(String::from_utf8_lossy(&payload.bytes).starts_with("tab one"));
+
+        // Closing tab 1 by ID must leave tab 2 active
+        assert!(ws.close_editor_by_id(id1));
+        assert!(!ws.close_editor_by_id(id1), "Second close_editor_by_id must return false");
+        assert_eq!(ws.editors.len(), 1);
+        assert_eq!(ws.active_editor().unwrap().id, id2);
+
+        // Structural regression guards for Pass 2 WindowView & EditorView fixes
+        let wv_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        assert!(
+            wv_src.contains("let Some(cache_changed) = view")
+                && wv_src.contains(".vcs_status_cache")
+                && wv_src.contains(".apply_result("),
+            "schedule_vcs_refresh must bail out on stale None from VcsStatusCache::apply_result"
+        );
+        assert!(
+            wv_src.contains("Editor::read_reload_payload_with_encoding("),
+            "handle_reopen_with_encoding must decode using the requested encoding off-thread"
+        );
+        assert!(
+            !wv_src.contains("let view_handle = cx.entity().clone();"),
+            "trigger_export / trigger_import must use WeakEntity instead of cloning a strong Entity handle"
+        );
+        assert!(
+            ev_src.contains("enum DragSelectionMode"),
+            "EditorView must preserve double/triple/gutter selection mode during drag"
+        );
+        assert!(
+            !ev_src.contains("std::process::Command::new(\"/bin/sh\")\n")
+                || ev_src.contains("bg_executor"),
+            "EditorView shell/plugin Ex commands must run off the UI thread"
+        );
+    }
+
+    #[test]
+    fn test_pass3_workspace_replace_session_pinned_outline_reopen_and_dialog_guards() {
+        // 1. replace_current_in_range refuses to overwrite stale shifted ranges
+        let mut ws = Workspace::new(Config::default());
+        ws.active_editor_mut().unwrap().insert(0, "hello world");
+        let query = zee_core::search::SearchQuery {
+            pattern: "hello".to_string(),
+            flags: zee_core::search::SearchFlags::default(),
+        };
+        assert_eq!(ws.run_search(&query), 1);
+        // Edit buffer before the old match without re-running search
+        ws.active_editor_mut().unwrap().insert(0, "ABCDE");
+        assert!(
+            !ws.replace_current(&query, "XYZ"),
+            "replace_current must refuse to overwrite stale shifted range 'ABCDE'"
+        );
+        assert_eq!(
+            ws.active_editor().unwrap().rope.to_string(),
+            "ABCDEhello world",
+            "Stale replace must leave unrelated prefix intact and refresh search results"
+        );
+        // Now that search results refreshed, Replace must replace 'hello' cleanly
+        assert!(ws.replace_current(&query, "XYZ"));
+        assert_eq!(ws.active_editor().unwrap().rope.to_string(), "ABCDEXYZ world");
+
+        // 2. restore_from_window_session keeps clean empty untitled tabs clean and clamps scroll_row
+        let ws2 = Workspace::new(Config::default());
+        let snap = ws2.to_window_session(None);
+        let mut ws3 = Workspace::new(Config::default());
+        let mut snap_scroll = snap;
+        snap_scroll.files[0].scroll_row = 9999;
+        ws3.restore_from_window_session(&snap_scroll);
+        assert!(
+            !ws3.active_editor().unwrap().is_modified(),
+            "Restored clean empty untitled tab must NOT be falsely marked dirty"
+        );
+        assert_eq!(ws3.active_editor().unwrap().scroll_row, 0);
+
+        // 3. add_editor preserves pinned-left invariant and never overwrites a pinned empty tab
+        let mut ws4 = Workspace::new(Config::default());
+        ws4.toggle_pin_tab(0);
+        assert!(ws4.editors[0].pinned);
+        let mut ed_a = Editor::new();
+        ed_a.path = Some(PathBuf::from("/tmp/pass3_a.rs"));
+        ed_a.insert(0, "fn a() {}");
+        ws4.add_editor(ed_a);
+        assert_eq!(ws4.editors.len(), 2, "Pinned empty tab must NOT be silently overwritten");
+        assert!(ws4.editors[0].pinned && !ws4.editors[1].pinned);
+
+        // 4. new_tab / next_tab / prev_tab refresh outline_nodes
+        let mut ws5 = Workspace::new(Config::default());
+        ws5.active_editor_mut().unwrap().insert(0, "# Heading One\nbody\n");
+        ws5.update_outline();
+        assert!(!ws5.outline_nodes.is_empty());
+        ws5.new_tab();
+        assert!(ws5.outline_nodes.is_empty(), "new_tab must clear/refresh outline_nodes");
+        ws5.prev_tab();
+        assert!(!ws5.outline_nodes.is_empty(), "prev_tab must refresh outline_nodes");
+        ws5.next_tab();
+        assert!(ws5.outline_nodes.is_empty(), "next_tab must refresh outline_nodes");
+
+        // 5. reopen_closed_tab focuses existing open tab instead of creating duplicate buffers
+        let temp_dir = std::env::temp_dir().join(format!("zee_pass3_reopen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fpath = temp_dir.join("dup.txt");
+        std::fs::write(&fpath, "hello").unwrap();
+        let mut ws6 = Workspace::new(Config::default());
+        ws6.add_editor(Editor::from_file(&fpath).unwrap());
+        ws6.close_active_editor();
+        // Reopen file manually, then press Cmd+Shift+T
+        ws6.add_editor(Editor::from_file(&fpath).unwrap());
+        assert_eq!(ws6.editors.len(), 1);
+        assert!(ws6.reopen_closed_tab());
+        assert_eq!(
+            ws6.editors.len(),
+            1,
+            "reopen_closed_tab must focus existing tab rather than creating a duplicate buffer"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // 6. Structural guards for Pass 3 Dialog fixes
+        let dlg_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(dlg_src.contains("registry_pending_refresh"));
+        assert!(dlg_src.contains("plugin_action_error"));
+        assert!(dlg_src.contains("gdrive_generation"));
+        assert!(dlg_src.contains("self.plugin_tab == 1 && self.plugin_show_add_repo"));
+
+        // 7. Pass 4 guards: Windows/Linux clipboard & redo keybindings exist in app.rs
+        let app_src = include_str!("app.rs").replace("\r\n", "\n");
+        for chord in ["\"ctrl-shift-z\"", "\"ctrl-x\"", "\"ctrl-c\"", "\"ctrl-v\""] {
+            assert!(
+                app_src.contains(chord),
+                "Windows/Linux keybindings in app.rs must bind {}",
+                chord
+            );
+        }
     }
 }
 

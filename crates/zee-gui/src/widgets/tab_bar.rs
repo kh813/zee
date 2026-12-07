@@ -588,6 +588,7 @@ pub struct TabBar {
     scroll_offset: Pixels,
     last_active_index: usize,
     last_tab_count: usize,
+    pending_auto_scroll: bool,
     pub(crate) tab_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pub(crate) bar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -606,6 +607,7 @@ impl TabBar {
             scroll_offset: px(0.0),
             last_active_index: 0,
             last_tab_count: 0,
+            pending_auto_scroll: false,
             tab_bounds: Rc::new(RefCell::new(Vec::new())),
             bar_bounds: Rc::new(RefCell::new(None)),
             viewport_bounds: Rc::new(RefCell::new(None)),
@@ -654,20 +656,41 @@ impl Render for TabBar {
         let pinned_count = workspace.pinned_count();
         let current_window = window.window_handle();
 
-        // Auto-scroll to keep the active tab visible whenever active tab or tab count changes
+        // Auto-scroll to keep the active tab visible whenever active tab or tab count changes,
+        // and continuously clamp stale scroll offsets when the viewport widens.
         if active_index != self.last_active_index || tab_count != self.last_tab_count {
             self.last_active_index = active_index;
             self.last_tab_count = tab_count;
-            if let Some(vp) = *self.viewport_bounds.borrow() {
-                let painted = self.tab_bounds.borrow();
-                if painted.len() == tab_count {
+            self.pending_auto_scroll = true;
+        }
+        let mut need_prepaint_reflow = false;
+        if let Some(vp) = *self.viewport_bounds.borrow() {
+            let painted = self.tab_bounds.borrow();
+            if tab_count == 0 {
+                self.scroll_offset = px(0.0);
+                self.pending_auto_scroll = false;
+            } else if painted.len() == tab_count {
+                if self.pending_auto_scroll {
                     self.scroll_offset =
                         compute_auto_scroll_offset(self.scroll_offset, vp, &painted, active_index);
+                    self.pending_auto_scroll = false;
                 } else {
                     let min_off = compute_tab_min_scroll_offset(vp, &painted);
                     self.scroll_offset = self.scroll_offset.clamp(min_off, px(0.0));
                 }
+            } else {
+                // `tab_bounds` still reflects the previous frame's tab count.
+                // Reset scroll offset if tabs shrank so remaining tabs aren't pushed off-screen,
+                // and schedule a follow-up render once prepaint captures the updated bounds.
+                if tab_count < painted.len() {
+                    self.scroll_offset = px(0.0);
+                }
+                self.pending_auto_scroll = true;
+                need_prepaint_reflow = true;
             }
+        } else if tab_count > 0 {
+            self.pending_auto_scroll = true;
+            need_prepaint_reflow = true;
         }
 
         let display_labels = Workspace::compute_tab_display_labels(&workspace.editors);
@@ -737,6 +760,9 @@ impl Render for TabBar {
         let bar_bounds_cell = self.bar_bounds.clone();
         let tab_bounds_cell = self.tab_bounds.clone();
         let viewport_bounds_cell = self.viewport_bounds.clone();
+        let weak_for_viewport = cx.entity().downgrade();
+        let weak_for_tabs = cx.entity().downgrade();
+        let current_scroll_offset = self.scroll_offset;
 
         let is_overflowing = is_tab_strip_overflowing(
             *self.viewport_bounds.borrow(),
@@ -810,8 +836,17 @@ impl Render for TabBar {
                     )
                     .child(
                         canvas(
-                            move |bounds, _, _| {
+                            move |bounds, _, cx| {
+                                let prev_width = viewport_bounds_cell.borrow().map(|b| b.size.width);
                                 *viewport_bounds_cell.borrow_mut() = Some(bounds);
+                                if prev_width != Some(bounds.size.width)
+                                    && current_scroll_offset < px(0.0)
+                                {
+                                    let weak = weak_for_viewport.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
                             },
                             |_, _, _, _| {},
                         )
@@ -825,8 +860,14 @@ impl Render for TabBar {
                             .items_end()
                             .gap_1()
                             .ml(self.scroll_offset)
-                            .on_children_prepainted(move |bounds, _, _| {
+                            .on_children_prepainted(move |bounds, _, cx| {
                                 *tab_bounds_cell.borrow_mut() = bounds;
+                                if need_prepaint_reflow {
+                                    let weak = weak_for_tabs.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
                             })
                             .children(
                                 workspace.editors.iter().enumerate().map(|(idx, editor)| {

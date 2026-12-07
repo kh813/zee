@@ -14,17 +14,28 @@ impl StatusBar {
             cx.notify();
         }).detach();
 
-        let initial_ime = zee_core::is_cjk_ime_active();
         let status_bar_weak = cx.entity().downgrade();
+        let workspace_weak = workspace.downgrade();
         let bg_executor = cx.background_executor().clone();
         cx.spawn(move |_, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let mut prev = initial_ime;
+                let mut prev = false;
+                let mut first = true;
                 loop {
-                    smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                    if !first {
+                        smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                    }
+                    first = false;
                     if status_bar_weak.upgrade().is_none() {
                         break;
+                    }
+                    // Skip OS IME polling when Vi mode is off (StatusBar only renders the IME badge in Vi mode).
+                    let vi_enabled = workspace_weak
+                        .read_with(&cx, |w, _| w.config.vi_mode)
+                        .unwrap_or(false);
+                    if !vi_enabled {
+                        continue;
                     }
                     let current = bg_executor.spawn(async { zee_core::is_cjk_ime_active() }).await;
                     if current != prev {
@@ -45,7 +56,7 @@ impl StatusBar {
 
         Self {
             workspace,
-            last_ime_active: initial_ime,
+            last_ime_active: false,
         }
     }
 }

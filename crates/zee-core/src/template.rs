@@ -81,15 +81,7 @@ impl Template {
     }
 
     pub fn templates_dir() -> Option<PathBuf> {
-        #[cfg(target_os = "macos")]
-        let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/zee/templates"));
-        #[cfg(target_os = "windows")]
-        let base = std::env::var_os("APPDATA").map(|h| PathBuf::from(h).join("zee/templates"));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(|h| PathBuf::from(h).join("zee/templates"))
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/zee/templates")));
-        base
+        crate::config::Config::config_dir().map(|d| d.join("templates"))
     }
 
     pub fn builtins() -> Vec<Template> {
@@ -206,5 +198,9 @@ mod tests {
         assert!(builtins.iter().any(|t| t.id == "rust_bin"));
         assert!(builtins.iter().any(|t| t.id == "python"));
         assert!(builtins.iter().any(|t| t.id == "html5"));
+        assert_eq!(
+            Template::templates_dir(),
+            crate::config::Config::config_dir().map(|d| d.join("templates"))
+        );
     }
 }

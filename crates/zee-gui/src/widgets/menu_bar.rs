@@ -160,7 +160,10 @@ impl Render for MenuBar {
             .flex()
             .items_center()
             .px_2()
-            .gap_1();
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.close_menu(cx);
+            }));
 
         for (idx, title) in menu_titles {
             let is_open = self.open_menu == Some(idx);
@@ -177,6 +180,7 @@ impl Render for MenuBar {
                     .bg(btn_bg)
                     .hover(move |s| if !is_open { s.bg(hover_bg) } else { s })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.toggle_menu(idx, window, cx);
                     }))
                     .on_mouse_move(cx.listener(move |this, _, window, cx| {
@@ -206,7 +210,9 @@ impl Render for MenuBar {
                     .text_color(gpui::rgb(0x60a5fa))
                     .text_size(px(11.0))
                     .hover(|s| s.bg(with_alpha(gpui::rgb(0x2563eb), 0.35)).border_color(with_alpha(gpui::rgb(0x3b82f6), 0.7)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.close_menu(cx);
+                        cx.stop_propagation();
                         window.dispatch_action(Box::new(crate::app::CheckForUpdates {}), cx);
                     }))
                     .child(label)

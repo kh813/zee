@@ -33,18 +33,7 @@ pub const AVAILABLE_LANGUAGES: &[LanguageInfo] = &[
 #[cfg(target_os = "macos")]
 fn get_macos_locale() -> Option<String> {
     for cmd in &["/usr/bin/defaults", "defaults"] {
-        if let Ok(output) = std::process::Command::new(cmd)
-            .args(["read", "-g", "AppleLocale"])
-            .output()
-        {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-
+        // Query AppleLanguages first (user's preferred UI language order) before AppleLocale (region/format).
         if let Ok(output) = std::process::Command::new(cmd)
             .args(["read", "-g", "AppleLanguages"])
             .output()
@@ -56,6 +45,18 @@ fn get_macos_locale() -> Option<String> {
                     if !trimmed.is_empty() && trimmed != "(" && trimmed != ")" {
                         return Some(trimmed.to_string());
                     }
+                }
+            }
+        }
+
+        if let Ok(output) = std::process::Command::new(cmd)
+            .args(["read", "-g", "AppleLocale"])
+            .output()
+        {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
                 }
             }
         }
@@ -87,7 +88,11 @@ pub fn detect_system_locale() -> &'static str {
         for var in &["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var) {
                 let val = val.trim();
-                if !val.is_empty() && val != "C" && val != "POSIX" {
+                let base = val.split(['.', '@']).next().unwrap_or("");
+                if !base.is_empty()
+                    && !base.eq_ignore_ascii_case("c")
+                    && !base.eq_ignore_ascii_case("posix")
+                {
                     return val.to_string();
                 }
             }
@@ -114,30 +119,34 @@ pub struct I18n {
 
 impl I18n {
     pub fn normalize_lang(lang: &str) -> String {
-        let cleaned = lang.split('.').next().unwrap_or(lang).replace('_', "-");
-        let lower = cleaned.to_lowercase();
-        if lower.starts_with("ja") || lower.ends_with("-ja") || lower.ends_with("_ja") || lower.contains("-ja-") {
+        let cleaned = lang
+            .split(['.', '@'])
+            .next()
+            .unwrap_or(lang)
+            .trim()
+            .replace('_', "-")
+            .to_lowercase();
+        let subtags: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
+        let primary = subtags.first().copied().unwrap_or("");
+        if primary == "ja" || subtags.iter().any(|&s| s == "ja") {
             "ja".to_string()
-        } else if lower.starts_with("zh-tw") || lower.starts_with("zh-hk") || lower.starts_with("zh-hant") {
-            "zh-TW".to_string()
-        } else if lower.starts_with("zh") {
-            "zh-CN".to_string()
-        } else if lower.starts_with("ko") {
-            "ko".to_string()
-        } else if lower.starts_with("es") {
-            "es".to_string()
-        } else if lower.starts_with("fr") {
-            "fr".to_string()
-        } else if lower.starts_with("de") {
-            "de".to_string()
-        } else if lower.starts_with("it") {
-            "it".to_string()
-        } else if lower.starts_with("pt") {
-            "pt".to_string()
-        } else if lower.starts_with("ru") {
-            "ru".to_string()
+        } else if primary == "zh" {
+            if subtags.iter().skip(1).any(|&s| matches!(s, "tw" | "hk" | "mo" | "hant")) {
+                "zh-TW".to_string()
+            } else {
+                "zh-CN".to_string()
+            }
         } else {
-            "en".to_string()
+            match primary {
+                "ko" => "ko".to_string(),
+                "es" => "es".to_string(),
+                "fr" => "fr".to_string(),
+                "de" => "de".to_string(),
+                "it" => "it".to_string(),
+                "pt" => "pt".to_string(),
+                "ru" => "ru".to_string(),
+                _ => "en".to_string(),
+            }
         }
     }
 
@@ -1407,6 +1416,17 @@ impl I18n {
     }
 
     pub fn locale_file_path(lang: &str) -> Option<PathBuf> {
+        let lang = lang.trim();
+        if lang.is_empty()
+            || lang == "."
+            || lang == ".."
+            || lang.contains('/')
+            || lang.contains('\\')
+            || lang.contains(':')
+            || lang.contains('\0')
+        {
+            return None;
+        }
         Config::locales_dir().map(|dir| dir.join(format!("{}.toml", lang)))
     }
 
@@ -1588,5 +1608,27 @@ title = "Preferences"
         assert_eq!(map.get("menu.file").map(String::as_str), Some("File"));
         assert_eq!(map.get("menu.view.syntax").map(String::as_str), Some("Syntax"));
         assert_eq!(map.get("dialog.settings.title").map(String::as_str), Some("Preferences"));
+    }
+
+    #[test]
+    fn test_i18n_normalize_lang_exact_subtags_and_path_traversal_guard() {
+        assert_eq!(I18n::normalize_lang("ja_JP.UTF-8"), "ja");
+        assert_eq!(I18n::normalize_lang("en-JP"), "en");
+        assert_eq!(I18n::normalize_lang("zh_TW.UTF-8"), "zh-TW");
+        assert_eq!(I18n::normalize_lang("zh-Hant-TW"), "zh-TW");
+        assert_eq!(I18n::normalize_lang("zh_CN.UTF-8"), "zh-CN");
+        // Prefix collisions must NOT misclassify Konkani/North Frisian/Esperanto/Javanese
+        assert_eq!(I18n::normalize_lang("kok_IN.UTF-8"), "en");
+        assert_eq!(I18n::normalize_lang("frr_DE.UTF-8"), "en");
+        assert_eq!(I18n::normalize_lang("esperanto"), "en");
+        assert_eq!(I18n::normalize_lang("javanese"), "en");
+
+        // Path traversal must be rejected in locale_file_path
+        assert!(I18n::locale_file_path("../config").is_none());
+        assert!(I18n::locale_file_path("/etc/passwd").is_none());
+        assert!(I18n::locale_file_path("sub\\evil").is_none());
+        assert!(I18n::locale_file_path("C:evil").is_none());
+        assert!(I18n::locale_file_path("").is_none());
+        assert!(I18n::locale_file_path("..").is_none());
     }
 }

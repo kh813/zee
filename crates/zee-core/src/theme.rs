@@ -11,6 +11,9 @@ pub enum Color {
 impl Color {
     pub fn from_hex(hex: &str) -> Option<Self> {
         let hex = hex.trim_start_matches('#');
+        if !hex.is_ascii() {
+            return None;
+        }
         if hex.len() == 3 {
             let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
             let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
@@ -789,5 +792,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_from_hex_non_ascii_returns_none_without_panicking() {
+        assert_eq!(Color::from_hex("#あ"), None);
+        assert_eq!(Color::from_hex("#日本語"), None);
+        assert_eq!(Color::from_css_string("#あいう"), None);
     }
 }

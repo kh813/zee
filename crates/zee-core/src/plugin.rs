@@ -420,17 +420,19 @@ impl LuaPlugin {
             let mut out = None;
             if let Ok(tbl) = globals.get::<_, mlua::Table>("__plugin_table") {
                 if let Ok(func) = tbl.get::<_, mlua::Function>("transform_text") {
-                    if let Ok(res) = func.call::<_, mlua::Value>((command, text)) {
-                        out = Some(Self::value_to_string(res));
-                    }
+                    let res = func
+                        .call::<_, mlua::Value>((command, text))
+                        .map_err(|e| anyhow::anyhow!("Lua plugin '{}' error in transform_text: {}", self.manifest.id, e))?;
+                    out = Some(Self::value_to_string(res));
                 }
             }
 
             if out.is_none() {
                 if let Ok(func) = globals.get::<_, mlua::Function>("transform_text") {
-                    if let Ok(res) = func.call::<_, mlua::Value>((command, text)) {
-                        out = Some(Self::value_to_string(res));
-                    }
+                    let res = func
+                        .call::<_, mlua::Value>((command, text))
+                        .map_err(|e| anyhow::anyhow!("Lua plugin '{}' error in transform_text: {}", self.manifest.id, e))?;
+                    out = Some(Self::value_to_string(res));
                 }
             }
             out
@@ -801,6 +803,7 @@ impl PluginManager {
         }
 
         let entry_file = manifest.entry.as_deref().unwrap_or("init.lua");
+        Self::validate_safe_plugin_name(entry_file, "plugin entry")?;
         let target_lua = dir.join(entry_file);
         if !target_lua.exists() {
             return Ok(());
@@ -976,20 +979,27 @@ impl PluginManager {
             Ok(filename_str)
         } else if src.is_dir() {
             let dest_dir = plugins_dir.join(filename);
-            fs::create_dir_all(&dest_dir)?;
-            for entry in fs::read_dir(src)? {
-                let entry = entry?;
-                let file_path = entry.path();
-                if file_path.is_file() {
-                    if let Some(name) = file_path.file_name() {
-                        fs::copy(&file_path, dest_dir.join(name))?;
-                    }
-                }
-            }
+            Self::copy_dir_recursive(src, &dest_dir)?;
             Ok(filename_str)
         } else {
             Err(anyhow::anyhow!("Source path is neither a file nor a directory"))
         }
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                Self::copy_dir_recursive(&src_path, &dst_path)?;
+            } else if file_type.is_file() {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Normalize a repository URL (e.g. GitHub URL or raw JSON URL) to an index.json URL
@@ -1061,14 +1071,32 @@ impl PluginManager {
         trimmed.to_string()
     }
 
-    /// Derive plugin download base URL from index URL and plugin ID
+    /// Derive plugin download base URL from index URL and plugin ID (defaults to Lua plugin path).
     pub fn derive_plugin_base_url(index_url: &str, plugin_id: &str) -> String {
-        if let Some(base) = index_url.strip_suffix("/index.json") {
-            format!("{}/plugins/{}", base, plugin_id)
+        Self::derive_plugin_base_url_for_type(index_url, plugin_id, &PluginType::Lua)
+    }
+
+    /// Derive plugin download base URL from index URL, plugin ID, and plugin type so
+    /// Theme/Syntax/Locale entries resolve to `themes/`, `syntax/`, `locales/` rather than `plugins/{id}`.
+    pub fn derive_plugin_base_url_for_type(
+        index_url: &str,
+        plugin_id: &str,
+        plugin_type: &PluginType,
+    ) -> String {
+        let repo_base = if let Some(base) = index_url.strip_suffix("/index.json") {
+            base
         } else if let Some(idx) = index_url.rfind('/') {
-            format!("{}/plugins/{}", &index_url[..idx], plugin_id)
+            &index_url[..idx]
         } else {
-            format!("https://raw.githubusercontent.com/kh813/zee-plugins/main/plugins/{}", plugin_id)
+            "https://raw.githubusercontent.com/kh813/zee-plugins/main"
+        };
+        match plugin_type {
+            PluginType::Theme => format!("{}/themes", repo_base),
+            PluginType::Syntax => format!("{}/syntax", repo_base),
+            PluginType::Locale => format!("{}/locales", repo_base),
+            PluginType::Lua | PluginType::Unsupported => {
+                format!("{}/plugins/{}", repo_base, plugin_id)
+            }
         }
     }
 
@@ -1117,7 +1145,11 @@ impl PluginManager {
                     for mut plugin in index.plugins {
                         plugin.repository = Some(display_repo.clone());
                         if plugin.download_url.is_none() {
-                            plugin.download_url = Some(Self::derive_plugin_base_url(&index_url, &plugin.id));
+                            plugin.download_url = Some(Self::derive_plugin_base_url_for_type(
+                                &index_url,
+                                &plugin.id,
+                                &plugin.plugin_type,
+                            ));
                         }
                         if seen_ids.insert(plugin.id.clone()) {
                             all_plugins.push(plugin);
@@ -1138,21 +1170,44 @@ impl PluginManager {
     }
 
     /// Compare two version strings. Returns true if `candidate` is strictly newer than `installed`.
-    /// Supports SemVer (e.g. 0.1.0 vs 0.2.0) and CalVer / Date-based (e.g. 20261025.1 vs 20261025.2).
+    /// Supports SemVer (including `-prerelease` precedence & `+build` metadata) and CalVer / Date-based versions.
     pub fn is_newer_version(installed: &str, candidate: &str) -> bool {
         fn clean(s: &str) -> &str {
-            s.trim().trim_start_matches(|c| c == 'v' || c == 'V')
+            let trimmed = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+            trimmed.split('+').next().unwrap_or(trimmed)
         }
-        let parse_parts = |s: &str| -> Vec<u64> {
-            clean(s)
-                .split(|c: char| c == '.' || c == '-' || c == '_')
+        fn split_core_and_pre(s: &str) -> (Vec<u64>, Option<&str>) {
+            let s = clean(s);
+            let (core_str, pre) = match s.split_once('-') {
+                Some((c, p)) if !p.is_empty() => (c, Some(p)),
+                _ => (s, None),
+            };
+            let nums: Vec<u64> = core_str
+                .split(|c: char| c == '.' || c == '_')
                 .filter(|p| !p.is_empty())
                 .filter_map(|p| p.parse::<u64>().ok())
-                .collect()
-        };
+                .collect();
+            (nums, pre)
+        }
+        fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+            let a_parts: Vec<&str> = a.split('.').collect();
+            let b_parts: Vec<&str> = b.split('.').collect();
+            for (ap, bp) in a_parts.iter().zip(b_parts.iter()) {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            a_parts.len().cmp(&b_parts.len())
+        }
 
-        let inst_parts = parse_parts(installed);
-        let cand_parts = parse_parts(candidate);
+        let (inst_parts, inst_pre) = split_core_and_pre(installed);
+        let (cand_parts, cand_pre) = split_core_and_pre(candidate);
 
         if !inst_parts.is_empty() && !cand_parts.is_empty() {
             let max_len = inst_parts.len().max(cand_parts.len());
@@ -1165,7 +1220,12 @@ impl PluginManager {
                     return false;
                 }
             }
-            false
+            match (inst_pre, cand_pre) {
+                (None, None) => false,
+                (None, Some(_)) => false, // pre-release is older than stable
+                (Some(_), None) => true,  // stable is newer than pre-release
+                (Some(ip), Some(cp)) => cmp_prerelease(cp, ip) == std::cmp::Ordering::Greater,
+            }
         } else {
             // Fallback to lexicographical comparison
             clean(candidate) > clean(installed)
@@ -1185,7 +1245,11 @@ impl PluginManager {
             let mut found = registry.plugins.into_iter().find(|p| p.id == plugin_id)
                 .ok_or_else(|| anyhow::anyhow!("Plugin '{}' not found in registry", plugin_id))?;
             if found.download_url.is_none() {
-                found.download_url = Some(Self::derive_plugin_base_url(&index_url, &found.id));
+                found.download_url = Some(Self::derive_plugin_base_url_for_type(
+                    &index_url,
+                    &found.id,
+                    &found.plugin_type,
+                ));
             }
             found
         } else {
@@ -2554,6 +2618,82 @@ return M
         }
         assert!(PluginManager::validate_safe_plugin_name("git-easy", "plugin id").is_ok());
         assert!(PluginManager::validate_safe_plugin_name("init.lua", "entry").is_ok());
+    }
+
+    #[test]
+    fn test_pass3_plugin_urls_semver_entry_traversal_transform_errors_and_subdir_copy() {
+        // 1. derive_plugin_base_url_for_type maps Theme/Syntax/Locale to type-specific folders
+        let idx = "https://raw.githubusercontent.com/user/repo/main/index.json";
+        assert_eq!(
+            PluginManager::derive_plugin_base_url_for_type(idx, "nord", &PluginType::Theme),
+            "https://raw.githubusercontent.com/user/repo/main/themes"
+        );
+        assert_eq!(
+            PluginManager::derive_plugin_base_url_for_type(idx, "zig", &PluginType::Syntax),
+            "https://raw.githubusercontent.com/user/repo/main/syntax"
+        );
+        assert_eq!(
+            PluginManager::derive_plugin_base_url_for_type(idx, "fr", &PluginType::Locale),
+            "https://raw.githubusercontent.com/user/repo/main/locales"
+        );
+        assert_eq!(
+            PluginManager::derive_plugin_base_url_for_type(idx, "git-easy", &PluginType::Lua),
+            "https://raw.githubusercontent.com/user/repo/main/plugins/git-easy"
+        );
+
+        // 2. is_newer_version SemVer pre-release ordering
+        assert!(!PluginManager::is_newer_version("1.0.0", "1.0.0-beta.1"));
+        assert!(PluginManager::is_newer_version("1.0.0-beta.1", "1.0.0"));
+        assert!(PluginManager::is_newer_version("1.0.0-beta.2", "1.0.0-beta.10"));
+        assert!(!PluginManager::is_newer_version("1.0.0", "1.0.0+20261207"));
+
+        // 3. load_plugin_dir rejects path traversal in manifest.entry
+        let temp = std::env::temp_dir().join(format!("zee_plugin_pass3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let pdir = temp.join("evil");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("plugin.toml"),
+            "id = \"evil\"\nname = \"Evil\"\nversion = \"0.1.0\"\nplugin_type = \"lua\"\nentry = \"../escape.lua\"\n",
+        ).unwrap();
+        let mut pm = PluginManager::empty();
+        assert!(pm.load_plugin_dir(&pdir).is_err(), "load_plugin_dir must reject ../ entry");
+
+        // 4. transform_text propagates Lua runtime errors instead of falling through
+        let manifest = PluginManifest {
+            id: "err-test".to_string(),
+            name: "Err Test".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            plugin_type: PluginType::Lua,
+            entry: None,
+            author: None,
+            homepage: None,
+            languages: vec![],
+            capabilities: PluginCapabilities::default(),
+            experimental: false,
+        };
+        let mut lua_plugin = LuaPlugin::load_from_str(
+            manifest,
+            "function transform_text(cmd, text) error('boom_runtime_err') end",
+        ).unwrap();
+        let err = lua_plugin.transform_text("anything", "abc").unwrap_err();
+        assert!(
+            err.to_string().contains("boom_runtime_err"),
+            "transform_text must propagate Lua runtime errors, got: {}",
+            err
+        );
+
+        // 5. copy_dir_recursive preserves nested subdirectories
+        let src_dir = temp.join("src_plugin");
+        let dst_dir = temp.join("dst_plugin");
+        fs::create_dir_all(src_dir.join("lib")).unwrap();
+        fs::write(src_dir.join("init.lua"), "return {}").unwrap();
+        fs::write(src_dir.join("lib").join("helper.lua"), "return 42").unwrap();
+        PluginManager::copy_dir_recursive(&src_dir, &dst_dir).unwrap();
+        assert!(dst_dir.join("lib").join("helper.lua").is_file());
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }
 

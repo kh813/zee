@@ -507,10 +507,11 @@ impl Editor {
             LineEnding::Lf
         };
 
-        let line_count = content.lines().count().max(1);
+        let rope = Rope::from_str(&content);
+        let line_count = rope.len_lines().max(1);
         let mut editor = Self {
             id: next_editor_id(),
-            rope: Rope::from_str(&content),
+            rope,
             path: Some(path.clone()),
             encoding,
             line_ending,
@@ -586,6 +587,44 @@ impl Editor {
         })
     }
 
+    /// Reads and decodes a file from disk using an explicitly requested [`Encoding`] without
+    /// touching any UI state. Safe to execute on a background thread (`cx.background_executor()`).
+    pub fn read_reload_payload_with_encoding(
+        path: &Path,
+        encoding: Encoding,
+    ) -> Result<ReloadPayload> {
+        let mut file = File::open(path)?;
+        let disk_snapshot = file
+            .metadata()
+            .ok()
+            .map(|m| DiskMetadataSnapshot::from_metadata(&m));
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
+        // Explicitly requested UTF-16 LE/BE may lack a BOM and legitimately contain NUL bytes.
+        if !matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be)
+            && Self::is_binary_content(&bytes)
+        {
+            return Err(BinaryFileError::new(path).into());
+        }
+
+        let content = Self::decode_bytes_with_encoding(&bytes, encoding);
+        let line_ending = if content.contains("\r\n") {
+            LineEnding::Crlf
+        } else if content.contains('\r') {
+            LineEnding::Cr
+        } else {
+            LineEnding::Lf
+        };
+
+        Ok(ReloadPayload {
+            content,
+            encoding,
+            line_ending,
+            disk_snapshot,
+        })
+    }
+
     /// Applies a pre-decoded [`ReloadPayload`] to this editor on the UI/caller thread,
     /// refreshing syntax caches, disk metadata snapshot, and `read_only` status while clamping
     /// the cursor into bounds.
@@ -606,6 +645,8 @@ impl Editor {
         self.cursor = self.cursor.min(self.rope.len_chars());
         self.selection_anchor = None;
         self.selection = None;
+        self.find_results.clear();
+        self.current_match_idx = None;
 
         let line_count = self.line_count();
         self.line_states = vec![crate::syntax::LineState::Normal; line_count];
@@ -776,7 +817,11 @@ impl Editor {
         }
 
         if let Some(ref highlighter) = self.syntax_highlighter {
-            let state = self.line_states[line_idx];
+            let state = self
+                .line_states
+                .get(line_idx)
+                .copied()
+                .unwrap_or(crate::syntax::LineState::Normal);
             let text = self.rope.line(line_idx).to_string();
             let tokens = highlighter.highlight_line(&text, state);
             if line_idx < self.line_tokens.len() {
@@ -914,6 +959,7 @@ impl Editor {
 
     #[allow(clippy::single_range_in_vec_init)]
     pub fn wrap_line(&self, line_idx: usize, width: usize, tab_size: usize) -> Vec<Range<usize>> {
+        let tab_size = tab_size.max(1);
         if width == 0 { return vec![0..self.line(line_idx).len_chars()]; }
         let line = self.line(line_idx);
 
@@ -1021,6 +1067,7 @@ impl Editor {
     }
 
     pub fn get_visual_col(&self, line_idx: usize, char_offset: usize, range: &Range<usize>, tab_size: usize) -> usize {
+        let tab_size = tab_size.max(1);
         let line = self.rope.line(line_idx);
         let mut visual_x = 0;
         use unicode_width::UnicodeWidthChar;
@@ -1038,6 +1085,7 @@ impl Editor {
     }
 
     pub fn get_char_at_vcol(&self, line_idx: usize, range: Range<usize>, target_vcol: usize, tab_size: usize) -> usize {
+        let tab_size = tab_size.max(1);
         let line = self.rope.line(line_idx);
         let mut visual_x = 0;
         let mut char_idx = self.rope.line_to_char(line_idx) + range.start;
@@ -1101,7 +1149,7 @@ impl Editor {
 
         use unicode_width::UnicodeWidthChar;
 
-        let tab_width_px = tab_size as f32 * ascii_width_px;
+        let tab_width_px = (tab_size.max(1) as f32 * ascii_width_px).max(1.0);
         let char_px_fn = |c: char, cur_px: f32| -> f32 {
             if c == '\t' {
                 let col_px = cur_px % tab_width_px;
@@ -1191,7 +1239,7 @@ impl Editor {
     ) -> f32 {
         let line = self.rope.line(line_idx);
         let mut visual_x = 0.0;
-        let tab_width_px = tab_size as f32 * ascii_width_px;
+        let tab_width_px = (tab_size.max(1) as f32 * ascii_width_px).max(1.0);
         use unicode_width::UnicodeWidthChar;
 
         for (i, c) in line.chars().enumerate() {
@@ -1228,7 +1276,7 @@ impl Editor {
         let line = self.rope.line(line_idx);
         let mut visual_x = 0.0;
         let mut char_idx = self.rope.line_to_char(line_idx) + range.start;
-        let tab_width_px = tab_size as f32 * ascii_width_px;
+        let tab_width_px = (tab_size.max(1) as f32 * ascii_width_px).max(1.0);
         use unicode_width::UnicodeWidthChar;
 
         for (i, c) in line.chars().enumerate() {
@@ -1400,11 +1448,18 @@ impl Editor {
 
             let is_offscreen = if cursor_line < self.scroll_row {
                 true
+            } else if cursor_line == self.scroll_row {
+                cursor_v_idx < self.scroll_vrow || (cursor_v_idx - self.scroll_vrow) >= visible_lines
             } else {
                 let mut v_offset = 0usize;
                 for l in self.scroll_row..cursor_line {
                     let n = self.wrap_line_px(l, wrap_width_px, ascii_w, cjk_w, tab_size).len().max(1);
-                    v_offset += n;
+                    let visible_from_line = if l == self.scroll_row {
+                        n.saturating_sub(self.scroll_vrow)
+                    } else {
+                        n
+                    };
+                    v_offset += visible_from_line;
                     if v_offset >= visible_lines {
                         break;
                     }
@@ -1415,7 +1470,9 @@ impl Editor {
             if is_offscreen {
                 let target_v_from_top = if center_if_offscreen {
                     visible_lines / 2
-                } else if cursor_line < self.scroll_row {
+                } else if cursor_line < self.scroll_row
+                    || (cursor_line == self.scroll_row && cursor_v_idx < self.scroll_vrow)
+                {
                     0
                 } else {
                     visible_lines.saturating_sub(1)
@@ -1423,6 +1480,7 @@ impl Editor {
 
                 if cursor_v_idx >= target_v_from_top {
                     self.scroll_row = cursor_line;
+                    self.scroll_vrow = cursor_v_idx - target_v_from_top;
                 } else {
                     let mut used = cursor_v_idx;
                     let mut new_scroll_row = cursor_line;
@@ -1438,11 +1496,11 @@ impl Editor {
                         }
                     }
                     self.scroll_row = new_scroll_row;
+                    self.scroll_vrow = 0;
                 }
             }
 
             self.scroll_col = 0;
-            self.scroll_vrow = 0;
         }
     }
 
@@ -1486,6 +1544,28 @@ impl Editor {
         // Fallback to Latin-1 (which never fails for any byte sequence)
         let (res, _, _) = WINDOWS_1252.decode(bytes);
         (Encoding::Latin1, res.into_owned())
+    }
+
+    pub fn decode_bytes_with_encoding(bytes: &[u8], encoding: Encoding) -> String {
+        match encoding {
+            Encoding::Utf8 => UTF_8.decode_without_bom_handling(bytes).0.into_owned(),
+            Encoding::Utf8Bom => {
+                let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                UTF_8.decode_without_bom_handling(slice).0.into_owned()
+            }
+            Encoding::Utf16Le => {
+                let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+                UTF_16LE.decode_without_bom_handling(slice).0.into_owned()
+            }
+            Encoding::Utf16Be => {
+                let slice = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
+                UTF_16BE.decode_without_bom_handling(slice).0.into_owned()
+            }
+            Encoding::ShiftJis => SHIFT_JIS.decode_without_bom_handling(bytes).0.into_owned(),
+            Encoding::EucJp => EUC_JP.decode_without_bom_handling(bytes).0.into_owned(),
+            Encoding::Iso2022Jp => ISO_2022_JP.decode_without_bom_handling(bytes).0.into_owned(),
+            Encoding::Latin1 => WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned(),
+        }
     }
 
     pub fn line(&self, idx: usize) -> ropey::RopeSlice<'_> {
@@ -1563,6 +1643,14 @@ impl Editor {
 
         if self.cursor > 0 {
             self.cursor -= 1;
+            // Never stop between `\r` and `\n` of a CRLF sequence
+            if self.cursor > 0
+                && self.cursor < self.rope.len_chars()
+                && self.rope.char(self.cursor) == '\n'
+                && self.rope.char(self.cursor - 1) == '\r'
+            {
+                self.cursor -= 1;
+            }
         }
 
         if extend_selection {
@@ -1581,8 +1669,16 @@ impl Editor {
             self.selection_anchor = None;
         }
 
-        if self.cursor < self.rope.len_chars() {
+        let len = self.rope.len_chars();
+        if self.cursor < len {
             self.cursor += 1;
+            // Never stop between `\r` and `\n` of a CRLF sequence
+            if self.cursor < len
+                && self.rope.char(self.cursor) == '\n'
+                && self.rope.char(self.cursor - 1) == '\r'
+            {
+                self.cursor += 1;
+            }
         }
 
         if extend_selection {
@@ -1731,6 +1827,7 @@ impl Editor {
             self.ensure_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
 
         let (line, col) = self.char_to_line_col(self.cursor);
@@ -1760,6 +1857,7 @@ impl Editor {
             self.update_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
     }
 
@@ -1775,6 +1873,7 @@ impl Editor {
             self.ensure_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
 
         let (line, col) = self.char_to_line_col(self.cursor);
@@ -1807,6 +1906,7 @@ impl Editor {
             self.update_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
     }
 
@@ -1815,6 +1915,7 @@ impl Editor {
             self.ensure_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
 
         let line = self.rope.char_to_line(self.cursor);
@@ -1830,6 +1931,7 @@ impl Editor {
             self.ensure_selection();
         } else {
             self.selection = None;
+            self.selection_anchor = None;
         }
 
         let line = self.rope.char_to_line(self.cursor);
@@ -1841,7 +1943,7 @@ impl Editor {
     }
 
     pub fn move_word_forward(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         let len = self.rope.len_chars();
         if pos >= len { return; }
@@ -1861,7 +1963,7 @@ impl Editor {
     }
 
     pub fn move_word_backward(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         if pos == 0 { return; }
 
@@ -1887,7 +1989,7 @@ impl Editor {
     }
 
     pub fn move_word_end(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         let len = self.rope.len_chars();
         if pos >= len.saturating_sub(1) { return; }
@@ -1915,7 +2017,7 @@ impl Editor {
     }
 
     pub fn move_bigword_forward(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         let len = self.rope.len_chars();
         if pos >= len { return; }
@@ -1928,7 +2030,7 @@ impl Editor {
     }
 
     pub fn move_bigword_backward(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         if pos == 0 { return; }
 
@@ -1940,7 +2042,7 @@ impl Editor {
     }
 
     pub fn move_bigword_end(&mut self, extend_selection: bool) {
-        if extend_selection { self.ensure_selection(); } else { self.selection = None; }
+        if extend_selection { self.ensure_selection(); } else { self.selection = None; self.selection_anchor = None; }
         let mut pos = self.cursor;
         let len = self.rope.len_chars();
         if pos >= len.saturating_sub(1) { return; }
@@ -2100,6 +2202,14 @@ impl Editor {
         let ranges = self.get_visual_block_ranges();
         if ranges.is_empty() { return None; }
 
+        // Compute the top-left landing position BEFORE deleting because `this.delete()` clears
+        // `self.selection_anchor` and mutates `self.cursor`.
+        let landing_target = self.selection_anchor.map(|anchor| {
+            let (anchor_line, anchor_col) = self.char_to_line_col(anchor);
+            let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor);
+            (anchor_line.min(cursor_line), anchor_col.min(cursor_col))
+        });
+
         let mut deleted_text = String::new();
         // Delete from bottom to top to preserve character offsets of earlier lines
         self.with_undo_group(|this| {
@@ -2115,11 +2225,7 @@ impl Editor {
             }
         });
 
-        if let Some(anchor) = self.selection_anchor {
-            let (anchor_line, anchor_col) = self.char_to_line_col(anchor);
-            let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor);
-            let target_line = anchor_line.min(cursor_line);
-            let target_col = anchor_col.min(cursor_col);
+        if let Some((target_line, target_col)) = landing_target {
             self.cursor = self.line_col_to_char(target_line, target_col);
         }
 
@@ -2359,7 +2465,7 @@ impl Editor {
                         return;
                     }
 
-                    let next_marker = format!("{}. ", num + 1);
+                    let next_marker = format!("{}. ", num.saturating_add(1));
                     let to_insert = format!("\n{}{}", base_indent, next_marker);
                     self.insert(self.cursor, &to_insert);
                     return;
@@ -2469,8 +2575,8 @@ impl Editor {
                     lines.into_iter().map(|line| {
                         if line.trim().is_empty() {
                             if start_line == end_line {
-                                let line_ending = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
-                                format!("{} {}", prefix, line_ending)
+                                let (_, nl) = Self::strip_trailing_nl(&line);
+                                format!("{} {}", prefix, nl.unwrap_or(""))
                             } else {
                                 line
                             }
@@ -2499,8 +2605,8 @@ impl Editor {
                 if all_commented {
                     // Uncomment
                     lines.into_iter().map(|line| {
-                        let line_ending = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
-                        let content = line.trim_end_matches(['\r', '\n']);
+                        let (content, nl) = Self::strip_trailing_nl(&line);
+                        let line_ending = nl.unwrap_or("");
                         let indent_len = content.chars().take_while(|c| c.is_whitespace()).map(|c| c.len_utf8()).sum::<usize>();
                         let (indent, rest) = content.split_at(indent_len);
                         let rest_trimmed = rest.trim_end();
@@ -2519,8 +2625,8 @@ impl Editor {
                 } else {
                     // Comment
                     lines.into_iter().map(|line| {
-                        let line_ending = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
-                        let content = line.trim_end_matches(['\r', '\n']);
+                        let (content, nl) = Self::strip_trailing_nl(&line);
+                        let line_ending = nl.unwrap_or("");
                         if content.trim().is_empty() {
                             line
                         } else {
@@ -2869,7 +2975,15 @@ impl Editor {
             self.typing_group = None;
             self.delete(range);
         } else if self.cursor > 0 {
-            let range = self.cursor - 1..self.cursor;
+            let start = if self.cursor >= 2
+                && self.rope.char(self.cursor - 1) == '\n'
+                && self.rope.char(self.cursor - 2) == '\r'
+            {
+                self.cursor - 2
+            } else {
+                self.cursor - 1
+            };
+            let range = start..self.cursor;
             self.delete_typed_at(range, true, std::time::Instant::now());
         }
     }
@@ -2882,7 +2996,15 @@ impl Editor {
             self.typing_group = None;
             self.delete(range);
         } else if self.cursor < self.rope.len_chars() {
-            let range = self.cursor..self.cursor + 1;
+            let end = if self.cursor + 1 < self.rope.len_chars()
+                && self.rope.char(self.cursor) == '\r'
+                && self.rope.char(self.cursor + 1) == '\n'
+            {
+                self.cursor + 2
+            } else {
+                self.cursor + 1
+            };
+            let range = self.cursor..end;
             self.delete_typed_at(range, false, std::time::Instant::now());
         }
     }
@@ -2994,17 +3116,48 @@ impl Editor {
         delta
     }
 
+    fn count_undo_groups(&self) -> usize {
+        let mut count = 0usize;
+        let mut prev_group = 0u64;
+        for d in &self.undo_stack {
+            if d.group_id == 0 || d.group_id != prev_group {
+                count += 1;
+                prev_group = d.group_id;
+            }
+        }
+        count
+    }
+
     fn push_undo(&mut self, delta: EditDelta) {
+        // If we previously undid past the saved point and are now branching with a new edit,
+        // the saved state is no longer reachable on the undo stack.
+        if self.saved_undo_len != usize::MAX && self.undo_stack.len() < self.saved_undo_len {
+            self.saved_undo_len = usize::MAX;
+        }
         self.undo_stack.push(delta);
-        if self.undo_stack.len() > 1000 {
-            self.undo_stack.remove(0);
-            if self.saved_undo_len > 0 {
-                self.saved_undo_len -= 1;
+
+        // Enforce the 1000-entry history limit by logical undo groups so large atomic
+        // transactions (>1000 line edits in one `with_undo_group`) are never partially truncated.
+        while self.count_undo_groups() > 1000 {
+            let oldest_group = self.undo_stack[0].group_id;
+            if oldest_group != 0 && self.active_undo_group == Some(oldest_group) {
+                break;
+            }
+            let drop_count = if oldest_group == 0 {
+                1
             } else {
-                // If saved_undo_len was 0 and we dropped the oldest,
-                // we can't get back to saved state.
-                // For now just set it to a value that will never match.
-                self.saved_undo_len = usize::MAX;
+                self.undo_stack
+                    .iter()
+                    .take_while(|d| d.group_id == oldest_group)
+                    .count()
+            };
+            self.undo_stack.drain(0..drop_count);
+            if self.saved_undo_len != usize::MAX {
+                if self.saved_undo_len >= drop_count {
+                    self.saved_undo_len -= drop_count;
+                } else {
+                    self.saved_undo_len = usize::MAX;
+                }
             }
         }
     }
@@ -3912,18 +4065,32 @@ impl Editor {
         if self.read_only {
             return Ok(0);
         }
-        let text = self.rope.to_string();
-        let lines: Vec<&str> = text.lines().collect();
-        let mut kept_lines = Vec::new();
+        let total_lines = self.rope.len_lines();
+        let mut new_text = String::new();
         let mut deleted_count = 0;
+        let mut trailing_nl = false;
+        let mut last_kept_had_nl = false;
 
-        for l in lines {
-            let is_match = re.is_match(l);
+        for (idx, line_slice) in self.rope.lines().enumerate() {
+            let line_str = line_slice.to_string();
+            // Skip ropey's phantom empty trailing slice after a final line ending
+            if idx + 1 == total_lines && line_str.is_empty() && trailing_nl {
+                break;
+            }
+            let (content, ending) = Self::strip_trailing_nl(&line_str);
+            trailing_nl = ending.is_some();
+            let is_match = re.is_match(content);
             let should_delete = if invert { !is_match } else { is_match };
             if should_delete {
                 deleted_count += 1;
             } else {
-                kept_lines.push(l);
+                new_text.push_str(content);
+                if let Some(nl) = ending {
+                    new_text.push_str(nl);
+                    last_kept_had_nl = true;
+                } else {
+                    last_kept_had_nl = false;
+                }
             }
         }
 
@@ -3931,9 +4098,9 @@ impl Editor {
             return Ok(0);
         }
 
-        let mut new_text = kept_lines.join("\n");
-        if text.ends_with('\n') && !new_text.is_empty() {
-            new_text.push('\n');
+        if !trailing_nl && last_kept_had_nl {
+            let trimmed_len = Self::strip_trailing_nl(&new_text).0.len();
+            new_text.truncate(trimmed_len);
         }
 
         self.with_undo_group(|this| {
@@ -3991,9 +4158,13 @@ impl Editor {
             None => 0,
         };
         self.current_match_idx = Some(idx);
+        let len = self.rope.len_chars();
         let m = &self.find_results[idx];
-        self.cursor = m.char_range.start;
-        self.selection = Some(m.char_range.clone());
+        let start = m.char_range.start.min(len);
+        let end = m.char_range.end.min(len).max(start);
+        self.cursor = start;
+        self.selection_anchor = Some(start);
+        self.selection = Some(start..end);
     }
 
     pub fn find_prev_match(&mut self) {
@@ -4001,13 +4172,18 @@ impl Editor {
             return;
         }
         let idx = match self.current_match_idx {
-            Some(i) => if i == 0 { self.find_results.len() - 1 } else { i - 1 },
+            Some(i) if i == 0 || i > self.find_results.len() => self.find_results.len() - 1,
+            Some(i) => i - 1,
             None => 0,
         };
         self.current_match_idx = Some(idx);
+        let len = self.rope.len_chars();
         let m = &self.find_results[idx];
-        self.cursor = m.char_range.start;
-        self.selection = Some(m.char_range.clone());
+        let start = m.char_range.start.min(len);
+        let end = m.char_range.end.min(len).max(start);
+        self.cursor = start;
+        self.selection_anchor = Some(start);
+        self.selection = Some(start..end);
     }
 
     pub fn indent_line(&mut self, line: usize, expand_tab: bool, tab_size: usize) {
@@ -4183,12 +4359,19 @@ impl Editor {
         let mut total_removed = 0usize;
         let mut removed_first_line = 0usize;
         let mut removed_before_cursor = 0usize;
+        let mut removed_before_sel_end = 0usize;
         let orig_cursor_line = self.rope.char_to_line(orig_cursor.min(self.rope.len_chars()));
         let orig_cursor_col = orig_cursor.saturating_sub(self.rope.line_to_char(orig_cursor_line));
         let orig_sel_start_col = orig_selection
             .as_ref()
             .map(|s| s.start.saturating_sub(self.rope.line_to_char(start_line)))
             .unwrap_or(0);
+        let orig_sel_end_info = orig_selection.as_ref().map(|s| {
+            let end_clamped = s.end.min(self.rope.len_chars());
+            let end_line = self.rope.char_to_line(end_clamped);
+            let end_col = end_clamped.saturating_sub(self.rope.line_to_char(end_line));
+            (end_line, end_col)
+        });
 
         self.with_undo_group(|this| {
             for l in start_line..=last {
@@ -4210,6 +4393,13 @@ impl Editor {
                     } else if l == orig_cursor_line {
                         removed_before_cursor += remove_count.min(orig_cursor_col);
                     }
+                    if let Some((sel_end_line, sel_end_col)) = orig_sel_end_info {
+                        if l < sel_end_line {
+                            removed_before_sel_end += remove_count;
+                        } else if l == sel_end_line {
+                            removed_before_sel_end += remove_count.min(sel_end_col);
+                        }
+                    }
                 }
             }
         });
@@ -4224,7 +4414,7 @@ impl Editor {
         if let Some(sel) = orig_selection {
             let start_shift = removed_first_line.min(orig_sel_start_col);
             let new_start = sel.start.saturating_sub(start_shift);
-            let new_end = sel.end.saturating_sub(total_removed).max(new_start);
+            let new_end = sel.end.saturating_sub(removed_before_sel_end).max(new_start);
             self.selection = Some(new_start..new_end);
             self.selection_anchor = orig_anchor.map(|a| {
                 if a <= sel.start { new_start } else { new_end }
@@ -4834,7 +5024,7 @@ impl Editor {
         let re = builder.build().map_err(|e| format!("Invalid regex: {}", e))?;
 
         let mut total_subs = 0;
-        let mut last_match_char = None;
+        let mut last_match_line: Option<usize> = None;
 
         // Process from max_line down to min_line in a single atomic Undo transaction
         self.with_undo_group(|this| {
@@ -4854,12 +5044,25 @@ impl Editor {
                     (line_str.as_str(), "")
                 };
 
+                // Expand captures directly against the full `content` so boundary assertions
+                // like `\B` and capture groups work accurately without re-matching isolated slices.
                 let matches: Vec<(usize, usize, String)> = if global {
-                    re.find_iter(content)
-                        .map(|m| (m.start(), m.end(), re.replace(&content[m.start()..m.end()], replacement).to_string()))
+                    re.captures_iter(content)
+                        .filter_map(|caps| {
+                            let m = caps.get(0)?;
+                            let mut expanded = String::new();
+                            caps.expand(replacement, &mut expanded);
+                            Some((m.start(), m.end(), expanded))
+                        })
                         .collect()
-                } else if let Some(m) = re.find(content) {
-                    vec![(m.start(), m.end(), re.replace(&content[m.start()..m.end()], replacement).to_string())]
+                } else if let Some(caps) = re.captures(content) {
+                    if let Some(m) = caps.get(0) {
+                        let mut expanded = String::new();
+                        caps.expand(replacement, &mut expanded);
+                        vec![(m.start(), m.end(), expanded)]
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -4885,14 +5088,15 @@ impl Editor {
                 let line_range = line_start_char..(line_start_char + old_line_len_chars);
                 this.replace(line_range, &new_content);
 
-                if last_match_char.is_none() {
-                    last_match_char = Some(line_start_char);
+                if last_match_line.is_none() {
+                    last_match_line = Some(line_idx);
                 }
             }
         });
 
-        if let Some(pos) = last_match_char {
-            self.cursor = pos.min(self.rope.len_chars());
+        if let Some(line_idx) = last_match_line {
+            let clamped_line = line_idx.min(self.rope.len_lines().saturating_sub(1));
+            self.cursor = self.rope.line_to_char(clamped_line).min(self.rope.len_chars());
         }
 
         Ok(total_subs)
@@ -7602,6 +7806,170 @@ mod tests {
         assert!(rs.toggle_comment());
         assert_eq!(rs.rope.to_string(), "abc");
         assert_eq!(rs.cursor, 3, "Uncommenting at EOL must land at new EOL (col 3), not col 0");
+    }
+
+    #[test]
+    fn test_read_reload_payload_with_encoding_decodes_explicit_encodings() {
+        let dir = std::env::temp_dir().join(format!(
+            "zee_test_reload_explicit_enc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Shift-JIS bytes that might be ambiguous or need explicit re-decoding
+        let sjis_path = dir.join("sjis.txt");
+        let (sjis_bytes, _, _) = SHIFT_JIS.encode("こんにちは\r\n世界");
+        std::fs::write(&sjis_path, sjis_bytes.as_ref()).unwrap();
+
+        let payload = Editor::read_reload_payload_with_encoding(&sjis_path, Encoding::ShiftJis)
+            .expect("Shift-JIS reload must succeed");
+        assert_eq!(payload.encoding, Encoding::ShiftJis);
+        assert_eq!(payload.line_ending, LineEnding::Crlf);
+        assert_eq!(payload.content, "こんにちは\r\n世界");
+
+        // Re-decoding the exact same file explicitly as Latin-1 must produce different characters
+        let latin1_payload = Editor::read_reload_payload_with_encoding(&sjis_path, Encoding::Latin1)
+            .expect("Latin-1 reload must succeed");
+        assert_eq!(latin1_payload.encoding, Encoding::Latin1);
+        assert_ne!(latin1_payload.content, "こんにちは\r\n世界");
+
+        // 2. BOM-less UTF-16 LE contains NUL bytes for ASCII but must succeed when UTF-16 LE is requested
+        let utf16_path = dir.join("utf16le_nobom.txt");
+        let utf16_bytes: Vec<u8> = "Hello"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        std::fs::write(&utf16_path, &utf16_bytes).unwrap();
+        let utf16_payload = Editor::read_reload_payload_with_encoding(&utf16_path, Encoding::Utf16Le)
+            .expect("BOM-less UTF-16 LE explicit reload must bypass NUL binary rejection");
+        assert_eq!(utf16_payload.content, "Hello");
+        assert_eq!(utf16_payload.encoding, Encoding::Utf16Le);
+
+        // Opening that same BOM-less NUL file as UTF-8 must still reject binary content
+        assert!(Editor::read_reload_payload_with_encoding(&utf16_path, Encoding::Utf8).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pass3_buffer_undo_branch_crlf_large_group_substitute_unindent_and_wrap_scroll() {
+        // 1. Save -> Undo -> New Edit must stay modified (never silently lose dirty flag)
+        let mut ed = Editor::new();
+        ed.insert(0, "saved");
+        ed.saved_undo_len = ed.undo_stack.len();
+        ed.modified_since_save = false;
+        assert!(!ed.is_modified());
+        ed.undo();
+        assert!(ed.is_modified());
+        ed.insert(0, "diverged");
+        assert!(
+            ed.is_modified(),
+            "Branching edit after undoing past saved_undo_len must stay dirty"
+        );
+
+        // 2. Large compound undo group (>1000 deltas) must NOT be truncated mid-group
+        let mut big = Editor::new();
+        let lines: String = (0..1200).map(|_| "a\n").collect();
+        big.insert(0, &lines);
+        big.saved_undo_len = big.undo_stack.len();
+        big.modified_since_save = false;
+        let subs = big.substitute_range(1, 1200, "a", "b", true, false).unwrap();
+        assert_eq!(subs, 1200);
+        big.undo();
+        assert_eq!(
+            big.rope.to_string(),
+            lines,
+            "Undoing a >1000-line substitute_range must revert every single line"
+        );
+
+        // 3. CRLF atomic navigation & Backspace/Delete
+        let mut crlf = Editor::new();
+        crlf.insert(0, "a\r\nb");
+        crlf.cursor = 1; // right before \r\n
+        crlf.move_cursor_right(false);
+        assert_eq!(crlf.cursor, 3, "move_cursor_right must jump atomically over \\r\\n");
+        crlf.move_cursor_left(false);
+        assert_eq!(crlf.cursor, 1, "move_cursor_left must jump atomically over \\r\\n");
+        crlf.cursor = 3; // before 'b'
+        crlf.backspace_typed();
+        assert_eq!(crlf.rope.to_string(), "ab", "Backspace at start of line after CRLF must join lines");
+        crlf.undo();
+        crlf.cursor = 1;
+        crlf.delete_forward_typed();
+        assert_eq!(crlf.rope.to_string(), "ab", "Delete at end of line before CRLF must join lines");
+
+        // 4. tab_size == 0 must never panic or produce NaN in wrap/visual helpers
+        let mut tab_ed = Editor::new();
+        tab_ed.insert(0, "\thello");
+        assert!(!tab_ed.wrap_line(0, 10, 0).is_empty());
+        assert!(tab_ed.get_visual_col(0, 1, &(0..6), 0) >= 1);
+        let _ = tab_ed.get_char_at_vcol(0, 0..6, 2, 0);
+        assert!(!tab_ed.wrap_line_px(0, 100.0, 8.0, 16.0, 0).is_empty());
+        assert!(tab_ed.get_visual_px(0, 1, &(0..6), 8.0, 16.0, 0).is_finite());
+        let _ = tab_ed.get_char_at_v_px(0, 0..6, 12.0, 8.0, 16.0, 0);
+
+        // 5. Bare CR preserved in toggle_comment & global_delete
+        let css_def = crate::syntax::SyntaxDefinition::find_by_name("CSS").unwrap();
+        let mut cr_ed = Editor::new();
+        cr_ed.update_syntax(Some(crate::syntax::SyntaxHighlighter::new(css_def).unwrap()));
+        cr_ed.insert(0, "a\rb\rc");
+        cr_ed.selection = Some(0..5);
+        assert!(cr_ed.toggle_comment());
+        assert_eq!(cr_ed.rope.to_string(), "/* a */\r/* b */\r/* c */");
+        assert_eq!(cr_ed.global_delete("b", false).unwrap(), 1);
+        assert_eq!(cr_ed.rope.to_string(), "/* a */\r/* c */");
+
+        // 6. substitute_range preserves \B context and lands cursor on updated last-match line
+        let mut sub_ed = Editor::new();
+        sub_ed.insert(0, "xfooy\na\na\n");
+        assert_eq!(sub_ed.substitute_range(1, 1, r"\Bfoo\B", "BAR", true, false).unwrap(), 1);
+        assert!(sub_ed.rope.to_string().starts_with("xBARy\n"));
+        assert_eq!(sub_ed.substitute_range(2, 3, "a", "longtext", true, false).unwrap(), 2);
+        assert_eq!(sub_ed.char_to_line_col(sub_ed.cursor).0, 2);
+
+        // 7. unindent_selection_or_line clamps final-line removal to sel_end_col
+        let mut ui = Editor::new();
+        ui.insert(0, "    a\n    b");
+        ui.selection = Some(0..7); // "    a\n "
+        ui.selection_anchor = Some(0);
+        ui.cursor = 7;
+        assert!(ui.unindent_selection_or_line(4));
+        assert_eq!(ui.rope.to_string(), "a\nb");
+        assert_eq!(ui.selection, Some(0..2));
+
+        // 8. ensure_cursor_visible_with_metrics preserves scroll_vrow on tall wrapped single line
+        let mut wrap_ed = Editor::new();
+        wrap_ed.insert(0, &"x".repeat(400));
+        wrap_ed.cursor = 350;
+        wrap_ed.ensure_cursor_visible_with_metrics(10, 10, true, 4, 8.0, 16.0, 80.0, None, false);
+        assert_eq!(wrap_ed.scroll_row, 0);
+        assert!(
+            wrap_ed.scroll_vrow > 0,
+            "Tall wrapped line must advance scroll_vrow instead of resetting to 0"
+        );
+
+        // 9. Stale find_results clamped safely in find_next_match / find_prev_match
+        let mut fe = Editor::new();
+        fe.insert(0, "hello world");
+        fe.find_results = vec![crate::search::Match {
+            char_range: 500..505,
+        }];
+        fe.current_match_idx = Some(99);
+        fe.find_prev_match();
+        assert!(fe.cursor <= fe.rope.len_chars());
+        fe.find_next_match();
+        assert!(fe.cursor <= fe.rope.len_chars());
+
+        // 10. Markdown numbered list at usize::MAX does not overflow
+        let md_def = crate::syntax::SyntaxDefinition::find_by_name("Markdown").unwrap();
+        let mut md = Editor::new();
+        md.update_syntax(Some(crate::syntax::SyntaxHighlighter::new(md_def).unwrap()));
+        let max_line = format!("{}. item", usize::MAX);
+        md.insert(0, &max_line);
+        md.cursor = md.rope.len_chars();
+        md.insert_newline_with_auto_indent(4, true);
+        assert!(md.rope.to_string().contains(&format!("\n{}. ", usize::MAX)));
     }
 }
 

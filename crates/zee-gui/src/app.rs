@@ -128,7 +128,15 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-z", Undo {}, None),
         #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo {}, None),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-y", Redo {}, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-x", Cut {}, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", Copy {}, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-v", Paste {}, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", Find {}, None),
         #[cfg(not(target_os = "macos"))]
@@ -182,7 +190,13 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
     ]);
 
     // Custom keybindings from config.toml [keybindings]
+    // Validate every chord via `Keystroke::parse` before calling `KeyBinding::new` so a mistyped
+    // user keystroke never panics during startup.
     for (key, action_str) in &config.keybindings {
+        if !is_valid_gpui_keystroke_sequence(key) {
+            eprintln!("Ignoring invalid custom keybinding '{}' in config.toml", key);
+            continue;
+        }
         let action_name = action_str.trim().to_lowercase().replace([' ', '-'], "_");
         let binding = match action_name.as_str() {
             "fuzzy_finder" | "quick_open" => Some(KeyBinding::new(key.as_str(), FuzzyFinder {}, None)),
@@ -230,12 +244,9 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
         }
     }
 
-    // App-level action handlers to handle actions when no window is open or globally
-    let config_new_tab = config.clone();
-    let i18n_new_tab = i18n.clone();
+    // App-level action handlers to handle actions when no window is open or globally.
+    // Reload live Config/I18n whenever opening a new window so runtime preference changes apply.
     app.on_action(move |_: &NewTab, cx| {
-        let cfg = config_new_tab.clone();
-        let i18n = i18n_new_tab.clone();
         // Defer so active window borrow is released before `update_window` (avoids GPUI re-entrancy).
         cx.defer(move |cx| {
             let mut handled = false;
@@ -254,22 +265,18 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
                 }
             }
             if !handled {
+                let (cfg, i18n) = load_live_gui_config_and_i18n();
                 new_window(cfg, i18n, cx);
             }
         });
     });
 
-    let config_new_win = config.clone();
-    let i18n_new_win = i18n.clone();
     app.on_action(move |_: &NewWindow, cx| {
-        new_window(config_new_win.clone(), i18n_new_win.clone(), cx);
+        let (cfg, i18n) = load_live_gui_config_and_i18n();
+        new_window(cfg, i18n, cx);
     });
 
-    let config_new = config.clone();
-    let i18n_new = i18n.clone();
     app.on_action(move |_: &New, cx| {
-        let cfg = config_new.clone();
-        let i18n = i18n_new.clone();
         cx.defer(move |cx| {
             let mut handled = false;
             if let Some(active_window) = cx.active_window() {
@@ -287,6 +294,7 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
                 }
             }
             if !handled {
+                let (cfg, i18n) = load_live_gui_config_and_i18n();
                 new_window(cfg, i18n, cx);
             }
         });
@@ -294,11 +302,7 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
 
     setup_menu(app, &i18n, &config);
 
-    let config_open = config.clone();
-    let i18n_open = i18n.clone();
     app.on_action(move |_: &Open, cx| {
-        let config = config_open.clone();
-        let i18n = i18n_open.clone();
         let path_receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -314,73 +318,124 @@ pub fn setup_app(app: &mut App, rx: futures::channel::mpsc::UnboundedReceiver<Ve
                 };
                 if let Some(paths) = chosen {
                     cx.update(|cx| {
-                        let theme_to_use = resolve_theme(&config, cx.window_appearance());
-                        cx.open_window(default_window_options(cx), move |window, cx| {
-                            let workspace = cx.new(|_| {
-                                let mut w = Workspace::new(config.clone());
-                                w.theme = theme_to_use;
-                                for path in paths {
-                                    w.open_file_or_alert(&path, &i18n);
+                        let (config, i18n) = load_live_gui_config_and_i18n();
+                        let mut handled = false;
+                        if let Some(active_window) = cx.active_window() {
+                            let paths_for_win = paths.clone();
+                            let i18n_for_win = i18n.clone();
+                            if let Ok(res) = cx.update_window(active_window, |any_view, window, cx| {
+                                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                                    view_handle.update(cx, |view, cx| {
+                                        view.workspace.update(cx, |w, cx| {
+                                            for path in &paths_for_win {
+                                                w.open_file_or_alert(path, &i18n_for_win);
+                                            }
+                                            w.update_outline();
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    });
+                                    window.activate_window();
+                                    true
+                                } else {
+                                    false
                                 }
-                                w
-                            });
-                            cx.new(|cx| WindowView::new(config.clone(), i18n.clone(), workspace, window, cx))
-                        }).expect("Failed to open window");
+                            }) {
+                                handled = res;
+                            }
+                        }
+                        if !handled {
+                            let theme_to_use = resolve_theme(&config, cx.window_appearance());
+                            cx.open_window(default_window_options(cx), move |window, cx| {
+                                let workspace = cx.new(|_| {
+                                    let mut w = Workspace::new(config.clone());
+                                    w.theme = theme_to_use;
+                                    for path in paths {
+                                        w.open_file_or_alert(&path, &i18n);
+                                    }
+                                    w.update_outline();
+                                    w
+                                });
+                                cx.new(|cx| WindowView::new(config.clone(), i18n.clone(), workspace, window, cx))
+                            }).expect("Failed to open window");
+                        }
                     });
                 }
             }
         }).detach();
     });
 
-    let i18n_about = i18n.clone();
-    let config_about = config.clone();
     app.on_action(move |_: &About, cx| {
-        let i18n = i18n_about.clone();
-        let config = config_about.clone();
-        let theme_to_use = resolve_theme(&config, cx.window_appearance());
-        cx.open_window(default_window_options(cx), move |window, cx| {
-            let workspace = cx.new(|_| {
-                let mut w = Workspace::new(config.clone());
-                w.theme = theme_to_use;
-                w
-            });
-            cx.new(|cx| {
-                let mut view = WindowView::new(config, i18n.clone(), workspace, window, cx);
-                // Immediately show about dialog
-                view.handle_about(&About {}, window, cx);
-                view
-            })
-        }).expect("Failed to open about window");
+        cx.defer(move |cx| {
+            let mut handled = false;
+            if let Some(active_window) = cx.active_window() {
+                if let Ok(res) = cx.update_window(active_window, |any_view, window, cx| {
+                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                        view_handle.update(cx, |view, cx| {
+                            view.handle_about(&About {}, window, cx);
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    handled = res;
+                }
+            }
+            if !handled {
+                let (config, i18n) = load_live_gui_config_and_i18n();
+                let theme_to_use = resolve_theme(&config, cx.window_appearance());
+                cx.open_window(default_window_options(cx), move |window, cx| {
+                    let workspace = cx.new(|_| {
+                        let mut w = Workspace::new(config.clone());
+                        w.theme = theme_to_use;
+                        w
+                    });
+                    cx.new(|cx| {
+                        let mut view = WindowView::new(config, i18n.clone(), workspace, window, cx);
+                        view.handle_about(&About {}, window, cx);
+                        view
+                    })
+                }).expect("Failed to open about window");
+            }
+        });
     });
 
-    let i18n_update = i18n.clone();
-    let config_update = config.clone();
     app.on_action(move |_: &CheckForUpdates, cx| {
-        let i18n = i18n_update.clone();
-        let config = config_update.clone();
-        if let Some(window_handle) = cx.active_window() {
-            let _ = cx.update_window(window_handle, |any_view, window, cx| {
-                if let Ok(view_handle) = any_view.downcast::<WindowView>() {
-                    view_handle.update(cx, |view, cx| {
-                        view.handle_check_for_updates(&CheckForUpdates {}, window, cx);
-                    });
+        // Defer so the active window borrow from action dispatch is released before `update_window`.
+        cx.defer(move |cx| {
+            let mut handled = false;
+            if let Some(window_handle) = cx.active_window() {
+                if let Ok(res) = cx.update_window(window_handle, |any_view, window, cx| {
+                    if let Ok(view_handle) = any_view.downcast::<WindowView>() {
+                        view_handle.update(cx, |view, cx| {
+                            view.handle_check_for_updates(&CheckForUpdates {}, window, cx);
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    handled = res;
                 }
-            });
-        } else {
-            let theme_to_use = resolve_theme(&config, cx.window_appearance());
-            cx.open_window(default_window_options(cx), move |window, cx| {
-                let workspace = cx.new(|_| {
-                    let mut w = Workspace::new(config.clone());
-                    w.theme = theme_to_use;
-                    w
-                });
-                cx.new(|cx| {
-                    let mut view = WindowView::new(config, i18n.clone(), workspace, window, cx);
-                    view.handle_check_for_updates(&CheckForUpdates {}, window, cx);
-                    view
-                })
-            }).expect("Failed to open window for update");
-        }
+            }
+            if !handled {
+                let (config, i18n) = load_live_gui_config_and_i18n();
+                let theme_to_use = resolve_theme(&config, cx.window_appearance());
+                cx.open_window(default_window_options(cx), move |window, cx| {
+                    let workspace = cx.new(|_| {
+                        let mut w = Workspace::new(config.clone());
+                        w.theme = theme_to_use;
+                        w
+                    });
+                    cx.new(|cx| {
+                        let mut view = WindowView::new(config, i18n.clone(), workspace, window, cx);
+                        view.handle_check_for_updates(&CheckForUpdates {}, window, cx);
+                        view
+                    })
+                }).expect("Failed to open window for update");
+            }
+        });
     });
 
     app.on_action(|_: &Quit, cx| {
@@ -1607,6 +1662,21 @@ pub fn build_native_menus(
     menus
 }
 
+fn load_live_gui_config_and_i18n() -> (Config, I18n) {
+    let mut cfg = Config::load();
+    cfg.vi_mode = false;
+    let i18n = I18n::load(&cfg.language);
+    (cfg, i18n)
+}
+
+pub(crate) fn is_valid_gpui_keystroke_sequence(key: &str) -> bool {
+    let mut chords = key.split_whitespace().peekable();
+    if chords.peek().is_none() {
+        return false;
+    }
+    chords.all(|chord| Keystroke::parse(chord).is_ok())
+}
+
 actions!(zee, [
     // App/File
     About, CheckForUpdates, OpenSettings, Quit, Exit, New, NewTab, NewWindow, Open, OpenFolder, OpenGoogleDrive, FuzzyFinder, Save, SaveAs, CloseTab,
@@ -1634,4 +1704,25 @@ actions!(zee, [
     // Other
     NoOp
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_gpui_keystroke_sequence;
+
+    #[::core::prelude::v1::test]
+    fn test_custom_keystroke_sequence_validation_prevents_startup_panic() {
+        assert!(is_valid_gpui_keystroke_sequence("cmd-s"));
+        assert!(is_valid_gpui_keystroke_sequence("ctrl-shift-p"));
+        assert!(is_valid_gpui_keystroke_sequence("alt-up"));
+        assert!(is_valid_gpui_keystroke_sequence("ctrl-k ctrl-s"));
+
+        // Invalid or non-GPUI modifier spellings must be rejected cleanly instead of panicking
+        assert!(!is_valid_gpui_keystroke_sequence(""));
+        assert!(!is_valid_gpui_keystroke_sequence("   "));
+        assert!(!is_valid_gpui_keystroke_sequence("command-s"));
+        assert!(!is_valid_gpui_keystroke_sequence("control-p"));
+        assert!(!is_valid_gpui_keystroke_sequence("option-f"));
+        assert!(!is_valid_gpui_keystroke_sequence("ctrl-foo-bar"));
+    }
+}
 

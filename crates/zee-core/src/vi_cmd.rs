@@ -78,46 +78,66 @@ pub enum ExCommand {
     Unknown(String),
 }
 
+fn strip_norm_char(s: &str, expected: char) -> Option<&str> {
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if normalize_ex_char(ch) == expected {
+        Some(chars.as_str())
+    } else {
+        None
+    }
+}
+
 fn parse_substitute(body: &str) -> Option<ExCommand> {
-    // Check if the command starts with an optional range followed by 's'
-    let (range, s_rest) = if let Some(rest) = body.strip_prefix('%') {
+    // Check if the command starts with an optional range followed by 's' (allowing full-width syntax tokens
+    // while keeping pattern and replacement payload raw).
+    let (range, s_rest) = if let Some(rest) = strip_norm_char(body, '%') {
         let rest = rest.trim_start();
-        if rest.starts_with('s') {
-            (ExRange::EntireBuffer, &rest[1..])
+        if let Some(after_s) = strip_norm_char(rest, 's') {
+            (ExRange::EntireBuffer, after_s)
         } else {
             return None;
         }
-    } else if body.starts_with('s') {
-        (ExRange::CurrentLine, &body[1..])
+    } else if let Some(after_s) = strip_norm_char(body, 's') {
+        (ExRange::CurrentLine, after_s)
     } else {
-        // Check for "start,end s..." or "start,end s/..."
-        if let Some((range_part, after_comma)) = body.split_once(',') {
-            if let Ok(start_l) = range_part.trim().parse::<usize>() {
-                let after_trimmed = after_comma.trim_start();
-                // Find where the number ends
-                let end_digits_len = after_trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-                if end_digits_len > 0 {
-                    let end_str = &after_trimmed[..end_digits_len];
-                    if let Ok(end_l) = end_str.parse::<usize>() {
-                        let rest = after_trimmed[end_digits_len..].trim_start();
-                        if rest.starts_with('s') {
-                            (ExRange::LineRange(start_l, end_l), &rest[1..])
+        // Check for "start,end s..." or "start,$ s..."
+        let comma_pos = body.char_indices().find(|&(_, c)| normalize_ex_char(c) == ',').map(|(i, c)| (i, c.len_utf8()));
+        if let Some((comma_idx, comma_len)) = comma_pos {
+            let range_part: String = body[..comma_idx].trim().chars().map(normalize_ex_char).collect();
+            let after_comma = body[comma_idx + comma_len..].trim_start();
+            if let Ok(start_l) = range_part.parse::<usize>() {
+                let mut end_bytes = 0usize;
+                let mut end_digits = String::new();
+                for (bi, ch) in after_comma.char_indices() {
+                    let nc = normalize_ex_char(ch);
+                    if nc.is_ascii_digit() {
+                        end_digits.push(nc);
+                        end_bytes = bi + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !end_digits.is_empty() {
+                    if let Ok(end_l) = end_digits.parse::<usize>() {
+                        let rest = after_comma[end_bytes..].trim_start();
+                        if let Some(after_s) = strip_norm_char(rest, 's') {
+                            (ExRange::LineRange(start_l, end_l), after_s)
                         } else {
                             return None;
                         }
                     } else {
                         return None;
                     }
-                } else if after_trimmed.starts_with('$') {
-                    // e.g. 1,$s/foo/bar/ or 5,$s/foo/bar/
-                    let rest = after_trimmed[1..].trim_start();
-                    if rest.starts_with('s') {
+                } else if let Some(after_dollar) = strip_norm_char(after_comma, '$') {
+                    let rest = after_dollar.trim_start();
+                    if let Some(after_s) = strip_norm_char(rest, 's') {
                         let ex_range = if start_l <= 1 {
                             ExRange::EntireBuffer
                         } else {
                             ExRange::LineRange(start_l, usize::MAX)
                         };
-                        (ex_range, &rest[1..])
+                        (ex_range, after_s)
                     } else {
                         return None;
                     }
@@ -138,7 +158,8 @@ fn parse_substitute(body: &str) -> Option<ExCommand> {
 
     let mut chars = s_rest.chars();
     let delimiter = chars.next()?;
-    if delimiter.is_alphanumeric() || delimiter.is_whitespace() {
+    let norm_delim = normalize_ex_char(delimiter);
+    if norm_delim.is_alphanumeric() || norm_delim.is_whitespace() || norm_delim == '\\' {
         return None;
     }
 
@@ -180,7 +201,7 @@ fn parse_substitute(body: &str) -> Option<ExCommand> {
 
     let pattern = parts.get(0).cloned().unwrap_or_default();
     let replacement = parts.get(1).cloned().unwrap_or_default();
-    let flags: String = chars_iter.collect();
+    let flags: String = chars_iter.map(normalize_ex_char).collect();
 
     let global = flags.contains('g');
     let ignore_case = flags.contains('i');
@@ -195,28 +216,54 @@ fn parse_substitute(body: &str) -> Option<ExCommand> {
 }
 
 fn parse_global(body: &str) -> Option<ExCommand> {
-    let s = body.strip_prefix('%').unwrap_or(body).trim();
-    let (invert, rest) = if let Some(r) = s.strip_prefix("g!") {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix('v') {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix('g') {
-        (false, r)
+    let s = strip_norm_char(body, '%').unwrap_or(body).trim_start();
+    let (invert, rest) = if let Some(after_g) = strip_norm_char(s, 'g') {
+        if let Some(after_bang) = strip_norm_char(after_g, '!') {
+            (true, after_bang)
+        } else {
+            (false, after_g)
+        }
+    } else if let Some(after_v) = strip_norm_char(s, 'v') {
+        (true, after_v)
     } else {
         return None;
     };
 
     let delimiter = rest.chars().next()?;
-    if delimiter.is_alphanumeric() || delimiter.is_whitespace() {
+    let norm_delim = normalize_ex_char(delimiter);
+    if norm_delim.is_alphanumeric() || norm_delim.is_whitespace() || norm_delim == '\\' {
         return None;
     }
     let rest_str = &rest[delimiter.len_utf8()..];
-    let (pattern, action_str) = if let Some(idx) = rest_str.find(delimiter) {
-        let pat = &rest_str[..idx];
-        let act = rest_str[idx + delimiter.len_utf8()..].trim();
-        (pat.to_string(), act.to_string())
+    let mut pattern = String::new();
+    let mut chars_iter = rest_str.chars();
+    let mut escaped = false;
+    let mut closed = false;
+    while let Some(c) = chars_iter.next() {
+        if escaped {
+            if c == delimiter {
+                pattern.push(c);
+            } else {
+                pattern.push('\\');
+                pattern.push(c);
+            }
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == delimiter {
+            closed = true;
+            break;
+        } else {
+            pattern.push(c);
+        }
+    }
+    if escaped {
+        pattern.push('\\');
+    }
+    let action_str: String = if closed {
+        chars_iter.map(normalize_ex_char).collect::<String>().trim().to_string()
     } else {
-        (rest_str.to_string(), "d".to_string())
+        "d".to_string()
     };
 
     let action = if action_str.is_empty() { "d".to_string() } else { action_str };
@@ -230,26 +277,31 @@ fn parse_global(body: &str) -> Option<ExCommand> {
 
 /// Parses an Ex command string typed in vi command mode.
 ///
-/// Handles full-width characters (IME input) and leading colons.
+/// Handles full-width IME characters in command syntax (colons, ranges, command names,
+/// delimiters, flags) while preserving raw payload characters in patterns, replacements,
+/// file paths, and shell commands.
 pub fn parse_ex_command(input: &str) -> ExCommand {
-    // Normalize only full-width ASCII / full-width spaces (never Hiragana/Katakana)
-    let normalized: String = input.chars().map(normalize_ex_char).collect();
-    let trimmed = normalized.trim();
+    let trimmed = input.trim();
 
-    // Strip leading colon(s)
-    let body = trimmed.trim_start_matches(':').trim();
+    // Strip leading ASCII/full-width colon(s) and surrounding whitespace
+    let mut body = trimmed;
+    while let Some(rest) = strip_norm_char(body, ':') {
+        body = rest.trim_start();
+    }
+    let body = body.trim();
 
     if body.is_empty() {
         return ExCommand::Empty;
     }
 
-    // Check for shell command (e.g. :!git status, :!ls)
-    if let Some(shell_cmd) = body.strip_prefix('!') {
+    // Check for shell command (e.g. :!git status, :!ls) keeping command payload raw
+    if let Some(shell_cmd) = strip_norm_char(body, '!') {
         return ExCommand::Shell(shell_cmd.trim().to_string());
     }
 
-    // Check if it's purely a line number jump (e.g. ":42", ":100")
-    if let Ok(line_num) = body.parse::<usize>() {
+    // Check if it's purely a line number jump (e.g. ":42", "：１２３")
+    let norm_digits: String = body.chars().map(normalize_ex_char).collect();
+    if let Ok(line_num) = norm_digits.parse::<usize>() {
         return ExCommand::GoToLine(line_num);
     }
 
@@ -263,16 +315,24 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
         return global_cmd;
     }
 
-    // Split into command name and arguments
-    let mut parts = body.split_whitespace();
-    let cmd_name = parts.next().unwrap_or("");
-    let rest_arg = {
-        let r = body[cmd_name.len()..].trim();
-        if r.is_empty() { None } else { Some(r.to_string()) }
+    // Split into command name (normalized for IME) and raw argument payload
+    let cmd_end = body
+        .char_indices()
+        .find(|&(_, c)| c.is_whitespace())
+        .map(|(i, _)| i)
+        .unwrap_or(body.len());
+    let raw_cmd = &body[..cmd_end];
+    let cmd_name: String = raw_cmd.chars().map(normalize_ex_char).collect();
+    let raw_rest = body[cmd_end..].trim();
+    let rest_arg = if raw_rest.is_empty() {
+        None
+    } else {
+        Some(raw_rest.to_string())
     };
-    let arg = parts.next().map(|s| s.to_string());
+    let mut rest_parts = raw_rest.split_whitespace();
+    let arg = rest_parts.next().map(|s| s.to_string());
 
-    match cmd_name {
+    match cmd_name.as_str() {
         // --- Write / Save ---
         "w" => ExCommand::Write { path: rest_arg, force: false },
         "w!" => ExCommand::Write { path: rest_arg, force: true },
@@ -299,11 +359,10 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
 
         // --- Read file or command (:r <file> or :r !<cmd>) ---
         "r" | "read" => {
-            let rest = body[cmd_name.len()..].trim();
-            if let Some(cmd) = rest.strip_prefix('!') {
+            if let Some(cmd) = strip_norm_char(raw_rest, '!') {
                 ExCommand::ReadCommand(cmd.trim().to_string())
-            } else if !rest.is_empty() {
-                ExCommand::ReadFile(rest.to_string())
+            } else if !raw_rest.is_empty() {
+                ExCommand::ReadFile(raw_rest.to_string())
             } else {
                 ExCommand::Unknown("r requires a file path or !command".to_string())
             }
@@ -318,7 +377,8 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
 
         // --- Settings (:set ...) ---
         "set" | "se" => {
-            if let Some(opt_str) = arg {
+            if let Some(opt_raw) = arg {
+                let opt_str: String = opt_raw.chars().map(normalize_ex_char).collect();
                 if let Some((k, v)) = opt_str.split_once('=') {
                     ExCommand::Set {
                         option: k.to_string(),
@@ -340,9 +400,11 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
 
         // --- Plugins (:plugin install <id>, :plugin list, :plugin repo add <url>) ---
         "plugin" => {
-            let subcmd = arg.unwrap_or_else(|| "list".to_string());
-            let plugin_target = parts.next().map(|s| s.to_string());
-            let plugin_extra = parts.next().map(|s| s.to_string());
+            let subcmd = arg
+                .map(|s| s.chars().map(normalize_ex_char).collect())
+                .unwrap_or_else(|| "list".to_string());
+            let plugin_target = rest_parts.next().map(|s| s.to_string());
+            let plugin_extra = rest_parts.next().map(|s| s.to_string());
             ExCommand::Plugin {
                 subcmd,
                 arg: plugin_target,
@@ -633,5 +695,46 @@ mod tests {
     #[test]
     fn test_parse_unknown() {
         assert_eq!(parse_ex_command(":foo bar"), ExCommand::Unknown("foo bar".into()));
+    }
+
+    #[test]
+    fn test_pass2_vi_cmd_fullwidth_payload_escaped_global_and_backslash_delimiter() {
+        // Full-width space and parentheses inside substitute pattern/replacement must stay raw
+        assert_eq!(
+            parse_ex_command(":%s/　//g"),
+            ExCommand::Substitute {
+                range: ExRange::EntireBuffer,
+                pattern: "　".into(),
+                replacement: "".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":%s/（/(/g"),
+            ExCommand::Substitute {
+                range: ExRange::EntireBuffer,
+                pattern: "（".into(),
+                replacement: "(".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        // Full-width chars in file paths must stay raw
+        assert_eq!(
+            parse_ex_command(":e 議事録（１）.md"),
+            ExCommand::Edit { path: Some("議事録（１）.md".into()), force: false }
+        );
+        // Backslash-escaped delimiter in :g and :v
+        assert_eq!(
+            parse_ex_command(r":g/\/usr\/bin/d"),
+            ExCommand::Global {
+                pattern: "/usr/bin".into(),
+                invert: false,
+                action: "d".into(),
+            }
+        );
+        // Backslash as delimiter must be rejected
+        assert!(matches!(parse_ex_command(r":s\foo\bar\g"), ExCommand::Unknown(_)));
     }
 }

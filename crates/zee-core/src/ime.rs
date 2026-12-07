@@ -157,7 +157,7 @@ fn detect_macos_ime() -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
-    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static LAST_RESULT: AtomicBool = AtomicBool::new(false);
     static IS_CHECKING: AtomicBool = AtomicBool::new(false);
     static START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -167,7 +167,7 @@ fn detect_macos_ime() -> bool {
     let last = LAST_CHECK_MS.load(Ordering::Relaxed);
 
     // Throttle queries to once every 150ms to prevent heavy IPC / CPU load
-    if now_ms.saturating_sub(last) < 150 {
+    if last != u64::MAX && now_ms.saturating_sub(last) < 150 {
         return LAST_RESULT.load(Ordering::Relaxed);
     }
 
@@ -186,7 +186,7 @@ fn detect_macos_ime() -> bool {
 #[cfg(target_os = "macos")]
 fn query_macos_ime(now_ms: u64) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST_SYNC_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SYNC_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
     #[link(name = "pthread")]
     extern "C" {
@@ -214,13 +214,14 @@ fn query_macos_ime(now_ms: u64) -> bool {
             c_str: *const std::ffi::c_char,
             encoding: u32,
         ) -> *const std::ffi::c_void;
+        fn CFStringGetTypeID() -> usize;
         fn CFStringGetLength(the_string: *const std::ffi::c_void) -> isize;
         fn CFStringGetCString(
             the_string: *const std::ffi::c_void,
             buffer: *mut u8,
             buffer_size: isize,
             encoding: u32,
-        ) -> bool;
+        ) -> u8;
         fn CFRelease(cf: *const std::ffi::c_void);
     }
 
@@ -237,12 +238,15 @@ fn query_macos_ime(now_ms: u64) -> bool {
 
     unsafe {
         let cfstring_to_string = |cf_str: *const std::ffi::c_void| -> Option<String> {
-            if cf_str.is_null() {
+            if cf_str.is_null() || CFGetTypeID(cf_str) != CFStringGetTypeID() {
                 return None;
             }
             let len = CFStringGetLength(cf_str);
-            let mut buf = vec![0u8; (len * 4 + 1) as usize];
-            if CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, 0x08000100) {
+            if len < 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; (len as usize).saturating_mul(4).saturating_add(1)];
+            if CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, 0x08000100) != 0 {
                 std::ffi::CStr::from_ptr(buf.as_ptr() as *const i8)
                     .to_str()
                     .ok()
@@ -265,7 +269,7 @@ fn query_macos_ime(now_ms: u64) -> bool {
         // Throttle CFPreferencesAppSynchronize to at most once every 2 seconds to avoid
         // hammering cfprefsd IPC and triggering disk/daemon locks.
         let last_sync = LAST_SYNC_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last_sync) >= 2000 {
+        if last_sync == u64::MAX || now_ms.saturating_sub(last_sync) >= 2000 {
             CFPreferencesAppSynchronize(app_id);
             LAST_SYNC_MS.store(now_ms, Ordering::Relaxed);
         }
@@ -273,7 +277,7 @@ fn query_macos_ime(now_ms: u64) -> bool {
         let mut selected_val = CFPreferencesCopyAppValue(key_selected, app_id);
 
         // If not found and at least 500ms since last sync, retry after synchronize
-        if selected_val.is_null() && now_ms.saturating_sub(last_sync) >= 500 {
+        if selected_val.is_null() && (last_sync == u64::MAX || now_ms.saturating_sub(last_sync) >= 500) {
             CFPreferencesAppSynchronize(app_id);
             LAST_SYNC_MS.store(now_ms, Ordering::Relaxed);
             selected_val = CFPreferencesCopyAppValue(key_selected, app_id);
@@ -364,7 +368,7 @@ fn detect_windows_ime() -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
-    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static LAST_RESULT: AtomicBool = AtomicBool::new(false);
     static IS_CHECKING: AtomicBool = AtomicBool::new(false);
     static START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -374,7 +378,7 @@ fn detect_windows_ime() -> bool {
     let last = LAST_CHECK_MS.load(Ordering::Relaxed);
 
     // Throttle queries to once every 150ms to prevent heavy polling
-    if now_ms.saturating_sub(last) < 150 {
+    if last != u64::MAX && now_ms.saturating_sub(last) < 150 {
         return LAST_RESULT.load(Ordering::Relaxed);
     }
 
@@ -458,7 +462,7 @@ fn detect_linux_ime() -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
-    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
     static LAST_RESULT: AtomicBool = AtomicBool::new(false);
     static IS_CHECKING: AtomicBool = AtomicBool::new(false);
     static START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -468,7 +472,7 @@ fn detect_linux_ime() -> bool {
     let last = LAST_CHECK_MS.load(Ordering::Relaxed);
 
     // Throttle queries to once every 150ms to avoid excessive process spawns in event loops
-    if now_ms.saturating_sub(last) < 150 {
+    if last != u64::MAX && now_ms.saturating_sub(last) < 150 {
         return LAST_RESULT.load(Ordering::Relaxed);
     }
 

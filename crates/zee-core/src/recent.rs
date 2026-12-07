@@ -27,10 +27,24 @@ impl RecentFiles {
         Self::default()
     }
 
+    fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", unc));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        path
+    }
+
     pub fn add<P: AsRef<Path>>(&mut self, path: P) {
         let path = path.as_ref();
-        let normalized = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        self.files.retain(|p| p != &normalized && p != path);
+        let raw_norm = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let normalized = Self::strip_windows_verbatim(raw_norm);
+        let stripped_input = Self::strip_windows_verbatim(path.to_path_buf());
+        self.files
+            .retain(|p| p != &normalized && p != path && p != &stripped_input);
         self.files.insert(0, normalized);
         if self.files.len() > MAX_RECENT_FILES {
             self.files.truncate(MAX_RECENT_FILES);
@@ -61,6 +75,12 @@ mod tests {
 
     #[test]
     fn test_recent_files_add_and_dedup() {
+        let _lock = crate::config::TEST_MUTEX.lock().unwrap();
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_recent_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        crate::config::Config::set_custom_config_dir(Some(temp_dir.clone()));
+
         let mut recent = RecentFiles::default();
         let path1 = PathBuf::from("/tmp/test1.rs");
         let path2 = PathBuf::from("/tmp/test2.rs");
@@ -80,7 +100,20 @@ mod tests {
         assert_eq!(recent.files[0], path1);
         assert_eq!(recent.files[1], path2);
 
+        // Windows verbatim prefixes are stripped cleanly
+        assert_eq!(
+            RecentFiles::strip_windows_verbatim(PathBuf::from(r"\\?\C:\Users\alice\main.rs")),
+            PathBuf::from(r"C:\Users\alice\main.rs")
+        );
+        assert_eq!(
+            RecentFiles::strip_windows_verbatim(PathBuf::from(r"\\?\UNC\server\share\doc.txt")),
+            PathBuf::from(r"\\server\share\doc.txt")
+        );
+
         recent.clear();
         assert!(recent.files.is_empty());
+
+        crate::config::Config::set_custom_config_dir(None);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

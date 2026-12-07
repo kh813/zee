@@ -122,21 +122,39 @@ impl Sidebar {
         self.file_scroll_top = 0;
     }
 
+    fn clamp_file_selection(&mut self) {
+        let len = self.flatten_files().len();
+        if len == 0 {
+            self.selected_file_idx = 0;
+            self.file_scroll_top = 0;
+        } else {
+            self.selected_file_idx = self.selected_file_idx.min(len - 1);
+            self.file_scroll_top = self.file_scroll_top.min(self.selected_file_idx);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn refresh_files(&mut self) {
         self.file_tree.refresh();
+        self.clamp_file_selection();
     }
 
     pub fn toggle_show_hidden(&mut self) -> bool {
-        self.file_tree.toggle_show_hidden()
+        let res = self.file_tree.toggle_show_hidden();
+        self.clamp_file_selection();
+        res
     }
 
     pub fn update_outline(&mut self, text: &str, lang_or_ext: &str) {
         let nodes = outline::extract_outline(Some(&mut self.plugin_manager), lang_or_ext, text);
         self.outline_nodes = nodes;
         let flat = self.flatten_outline();
-        if !flat.is_empty() && self.selected_outline_idx >= flat.len() {
-            self.selected_outline_idx = flat.len() - 1;
+        if flat.is_empty() {
+            self.selected_outline_idx = 0;
+            self.outline_scroll_top = 0;
+        } else {
+            self.selected_outline_idx = self.selected_outline_idx.min(flat.len() - 1);
+            self.outline_scroll_top = self.outline_scroll_top.min(self.selected_outline_idx);
         }
     }
 
@@ -222,8 +240,21 @@ impl Sidebar {
             SidebarTab::Outline => {
                 let flat = self.flatten_outline();
                 if let Some(item) = flat.get(self.selected_outline_idx) {
-                    let target_line = item.line;
-                    Self::toggle_outline_node(&mut self.outline_nodes, target_line);
+                    if item.has_children && item.is_expanded {
+                        let target_line = item.line;
+                        Self::toggle_outline_node(&mut self.outline_nodes, target_line);
+                    } else if item.depth > 0 {
+                        let cur_depth = item.depth;
+                        for i in (0..self.selected_outline_idx).rev() {
+                            if flat[i].depth < cur_depth {
+                                self.selected_outline_idx = i;
+                                if self.selected_outline_idx < self.outline_scroll_top {
+                                    self.outline_scroll_top = self.selected_outline_idx;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -243,8 +274,10 @@ impl Sidebar {
             SidebarTab::Outline => {
                 let flat = self.flatten_outline();
                 if let Some(item) = flat.get(self.selected_outline_idx) {
-                    let target_line = item.line;
-                    Self::toggle_outline_node(&mut self.outline_nodes, target_line);
+                    if item.has_children && !item.is_expanded {
+                        let target_line = item.line;
+                        Self::toggle_outline_node(&mut self.outline_nodes, target_line);
+                    }
                 }
             }
         }
@@ -636,21 +669,34 @@ impl Sidebar {
             SidebarTab::Outline => {
                 let items = self.flatten_outline();
                 if items.is_empty() {
-                    let empty_msg = format!(" {}", i18n.get("sidebar.no_headings"));
-                    let y = by + 1;
-                    for (cur_x, ch) in (content_start_x..content_start_x + content_w as u16).zip(empty_msg.chars()) {
-                        renderer.set_cell(
-                            cur_x,
-                            y,
-                            Cell {
-                                ch,
-                                fg: muted_fg,
-                                bg,
-                                bold: false,
-                                underline: false,
-                                width: 1,
-                            },
-                        );
+                    if content_h > 0 {
+                        let empty_msg = format!(" {}", i18n.get("sidebar.no_headings"));
+                        let y = by + 1;
+                        let mut cur_x = content_start_x;
+                        let mut col_used = 0usize;
+                        for ch in empty_msg.chars() {
+                            let w = ch.width().unwrap_or(0);
+                            if w == 0 {
+                                continue;
+                            }
+                            if col_used + w > content_w {
+                                break;
+                            }
+                            renderer.set_cell(
+                                cur_x,
+                                y,
+                                Cell {
+                                    ch,
+                                    fg: muted_fg,
+                                    bg,
+                                    bold: false,
+                                    underline: false,
+                                    width: w as u8,
+                                },
+                            );
+                            cur_x += w as u16;
+                            col_used += w;
+                        }
                     }
                 } else {
                     for row_idx in 0..content_h {
@@ -976,6 +1022,51 @@ mod tests {
         sidebar.toggle_visibility();
         assert!(sidebar.visible);
         assert!(sidebar.file_tree.is_populated, "Toggling sidebar to visible should populate file tree");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sidebar_outline_scroll_clamp_and_directional_left_right() {
+        let temp_dir = std::env::temp_dir().join(format!("zee_test_sb_pass1_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let mut sb = Sidebar::new(temp_dir.clone(), true, false);
+        sb.active_tab = SidebarTab::Outline;
+
+        // Large outline -> scroll deep, then switch to 1-heading doc -> scroll must clamp to 0
+        let mut big_md = String::new();
+        for i in 0..40 {
+            big_md.push_str(&format!("# Heading {}\n", i));
+        }
+        sb.update_outline(&big_md, "md");
+        sb.selected_outline_idx = 35;
+        sb.outline_scroll_top = 30;
+        sb.update_outline("# OnlyOne\n## Child\n", "md");
+        assert_eq!(sb.selected_outline_idx, 1);
+        assert_eq!(sb.outline_scroll_top, 1);
+
+        // Directional Left/Right on outline: Right must not collapse expanded node; Left collapses it
+        sb.selected_outline_idx = 0;
+        sb.outline_scroll_top = 0;
+        assert_eq!(sb.flatten_outline().len(), 2);
+        sb.handle_right(); // already expanded -> no-op
+        assert_eq!(sb.flatten_outline().len(), 2);
+        sb.handle_left(); // collapses parent
+        assert_eq!(sb.flatten_outline().len(), 1);
+        sb.handle_left(); // already collapsed at depth 0 -> stays collapsed
+        assert_eq!(sb.flatten_outline().len(), 1);
+        sb.handle_right(); // expands again
+        assert_eq!(sb.flatten_outline().len(), 2);
+
+        // Empty outline in Japanese locale renders safely even at bh == 1
+        sb.update_outline("plain text no headings", "md");
+        assert_eq!(sb.selected_outline_idx, 0);
+        assert_eq!(sb.outline_scroll_top, 0);
+        let mut renderer = crate::renderer::Renderer::new(24, 5);
+        let theme = zee_core::theme::Theme::default();
+        let i18n_ja = zee_core::I18n::load("ja");
+        sb.render(&mut renderer, (0, 0, 24, 1), false, &theme, None, false, None, &i18n_ja);
+        sb.render(&mut renderer, (0, 0, 24, 5), false, &theme, None, false, None, &i18n_ja);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

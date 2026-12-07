@@ -48,12 +48,46 @@ pub fn open_url(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+        // Use ShellExecuteW directly rather than `cmd /c start` so query-string `&`
+        // characters (e.g. Google OAuth URLs) are never truncated and shell metacharacters
+        // can never trigger cmd.exe command injection.
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(anyhow!("ShellExecuteW failed with code {}", rc));
+        }
     }
     Ok(())
 }
@@ -276,10 +310,12 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 }
 
 fn parse_semver(v: &str) -> (Option<Vec<u64>>, Option<String>) {
-    let cleaned = v.trim().trim_start_matches('v');
-    let mut parts = cleaned.splitn(2, '-');
+    let cleaned = v.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    // Strip SemVer 2.0 `+build` metadata (ignored for version precedence)
+    let without_build = cleaned.split('+').next().unwrap_or(cleaned);
+    let mut parts = without_build.splitn(2, '-');
     let num_part = parts.next().unwrap_or("");
-    let pre_part = parts.next().map(|s| s.to_string());
+    let pre_part = parts.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
 
     let nums: Result<Vec<u64>, _> = num_part.split('.').map(|s| s.parse::<u64>()).collect();
     (nums.ok(), pre_part)
@@ -366,7 +402,12 @@ pub fn apply_update(asset_url: &str, app_type: AppType) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let is_gui = app_type == AppType::Gui;
-        return apply_windows_binary(&archive_bytes, &current_exe, &["zee.exe", "zeeg.exe"], is_gui);
+        let candidates: &[&str] = if is_gui {
+            &["zeeg.exe", "zee.exe"]
+        } else {
+            &["zee.exe", "zeeg.exe"]
+        };
+        return apply_windows_binary(&archive_bytes, &current_exe, candidates, is_gui);
     }
 
     #[allow(unreachable_code)]
@@ -614,11 +655,17 @@ fn extract_zip_app_bundle(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf> 
             continue;
         };
         let raw_name = safe_rel.to_string_lossy().into_owned();
-        
+        let normalized = raw_name.replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').collect();
+
+        // Skip macOS Finder/ditto AppleDouble metadata entries so `__MACOSX/Zee.app/...`
+        // is never mistaken for the real `.app` bundle.
+        if parts.first().copied() == Some("__MACOSX") {
+            continue;
+        }
+
         // Find the relative path to the .app bundle directory (handles both root and nested paths)
         if app_dir_rel_path.is_none() {
-            let normalized = raw_name.replace('\\', "/");
-            let parts: Vec<&str> = normalized.split('/').collect();
             if let Some(pos) = parts.iter().position(|p| p.ends_with(".app")) {
                 let rel = parts[..=pos].join("/");
                 app_dir_rel_path = Some(rel);
@@ -672,8 +719,14 @@ fn apply_unix_binary(archive_bytes: &[u8], current_exe: &Path, target_bin_name: 
         let _ = fs::remove_file(&old_backup);
 
         let temp_target = current_exe.with_extension("tmp_new_update");
-        let _ = fs::copy(&new_bin_path, &temp_target);
-        let _ = fs::set_permissions(&temp_target, fs::Permissions::from_mode(0o755));
+        let temp_ready = if let Err(err) = fs::copy(&new_bin_path, &temp_target) {
+            let _ = fs::remove_file(&temp_target);
+            eprintln!("Warning: could not stage temp binary alongside current_exe: {}", err);
+            false
+        } else {
+            let _ = fs::set_permissions(&temp_target, fs::Permissions::from_mode(0o755));
+            true
+        };
 
         // Create backup of current executable
         let mut backed_up = false;
@@ -682,7 +735,7 @@ fn apply_unix_binary(archive_bytes: &[u8], current_exe: &Path, target_bin_name: 
         }
 
         let mut installed = false;
-        if fs::rename(&temp_target, current_exe).is_ok() {
+        if temp_ready && fs::rename(&temp_target, current_exe).is_ok() {
             installed = true;
         } else if fs::copy(&new_bin_path, current_exe).is_ok() {
             let _ = fs::set_permissions(current_exe, fs::Permissions::from_mode(0o755));
@@ -800,9 +853,14 @@ pub fn generate_windows_update_script(
     pid: u32,
     is_gui: bool,
 ) -> String {
-    let exe_str = strip_verbatim_prefix(current_exe).to_string_lossy().replace("/", "\\");
-    let new_exe_str = strip_verbatim_prefix(new_bin_path).to_string_lossy().replace("/", "\\");
-    let old_exe_str = strip_verbatim_prefix(old_exe).to_string_lossy().replace("/", "\\");
+    let escape_bat_percent = |s: String| s.replace('%', "%%");
+    let exe_str = escape_bat_percent(strip_verbatim_prefix(current_exe).to_string_lossy().replace("/", "\\"));
+    let new_exe_str = escape_bat_percent(strip_verbatim_prefix(new_bin_path).to_string_lossy().replace("/", "\\"));
+    let old_exe_str = escape_bat_percent(strip_verbatim_prefix(old_exe).to_string_lossy().replace("/", "\\"));
+    let staging_dir_str = new_exe_str
+        .rsplit_once('\\')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default();
 
     let relaunch_clause = if is_gui {
         format!("ping -n 2 127.0.0.1 >nul 2>&1\r\nstart \"\" \"{}\"", exe_str)
@@ -810,8 +868,15 @@ pub fn generate_windows_update_script(
         String::new()
     };
 
+    let staging_cleanup = if !staging_dir_str.is_empty() {
+        format!("if exist \"{}\" rmdir /s /q \"{}\" >nul 2>&1\r\n", staging_dir_str, staging_dir_str)
+    } else {
+        String::new()
+    };
+
     format!(
         "@echo off\r\n\
+chcp 65001 >nul\r\n\
 setlocal\r\n\
 \r\n\
 set \"EXE={exe}\"\r\n\
@@ -863,12 +928,14 @@ if \"%SWAPPED%\"==\"1\" (\r\n\
     {relaunch}\r\n\
 )\r\n\
 \r\n\
+{staging_cleanup}\
 del /f /q \"%~f0\" >nul 2>&1\r\n",
         exe = exe_str,
         new_exe = new_exe_str,
         old_exe = old_exe_str,
         pid = pid,
-        relaunch = relaunch_clause
+        relaunch = relaunch_clause,
+        staging_cleanup = staging_cleanup,
     )
 }
 
@@ -989,23 +1056,25 @@ pub fn relaunch_gui(current_exe: &Path) -> Result<()> {
 
         // Wait for the calling process to exit before relaunching so that
         // SingleInstanceLock and macOS LSMultipleInstancesProhibited do not abort the new process.
-        let script = if let Some(app_path) = app_bundle {
-            format!(
-                "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; open \"{app}\"",
-                pid = pid,
-                app = app_path.display()
+        // Pass target path and PID as positional parameters ($1, $2) to prevent shell expansion.
+        let (script, target_arg) = if let Some(app_path) = app_bundle {
+            (
+                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; sleep 0.1; open \"$2\"",
+                app_path.into_os_string(),
             )
         } else {
-            format!(
-                "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"{exe}\" &",
-                pid = pid,
-                exe = current_exe.display()
+            (
+                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"$2\" &",
+                current_exe.as_os_str().to_os_string(),
             )
         };
 
         Command::new("/bin/sh")
             .arg("-c")
             .arg(script)
+            .arg("zee-relaunch")
+            .arg(pid.to_string())
+            .arg(target_arg)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1017,9 +1086,13 @@ pub fn relaunch_gui(current_exe: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let pid = std::process::id();
-        let exe_str = strip_verbatim_prefix(current_exe).to_string_lossy().replace("/", "\\");
+        let exe_str = strip_verbatim_prefix(current_exe)
+            .to_string_lossy()
+            .replace("/", "\\")
+            .replace('%', "%%");
         let script = format!(
             "@echo off\r\n\
+chcp 65001 >nul\r\n\
 setlocal\r\n\
 :wait_exit\r\n\
 tasklist /NH /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
@@ -1049,15 +1122,14 @@ del /f /q \"%~f0\" >nul 2>&1\r\n",
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"{exe}\" &",
-            pid = pid,
-            exe = current_exe.display()
-        );
+        let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; sleep 0.1; \"$2\" &";
 
         Command::new("/bin/sh")
             .arg("-c")
             .arg(script)
+            .arg("zee-relaunch")
+            .arg(pid.to_string())
+            .arg(current_exe.as_os_str())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1126,6 +1198,8 @@ pub fn restart_cli_process() -> Result<()> {
 pub struct UpdateCheckCache {
     pub last_checked_epoch_secs: u64,
     pub latest_version: String,
+    #[serde(default)]
+    pub include_prerelease: bool,
 }
 
 impl UpdateCheckCache {
@@ -1184,8 +1258,10 @@ pub fn check_background_update(app_type: AppType, include_prerelease: bool) -> O
 
     let cached = UpdateCheckCache::load();
     if let Some(ref c) = cached {
-        // If checked within the last 24 hours, don't hit the GitHub API
-        if now.saturating_sub(c.last_checked_epoch_secs) < 86400 {
+        // If checked within the last 24 hours with matching prerelease channel, don't hit GitHub API
+        if c.include_prerelease == include_prerelease
+            && now.saturating_sub(c.last_checked_epoch_secs) < 86400
+        {
             if is_newer(CURRENT_VERSION, &c.latest_version) {
                 return Some(c.latest_version.clone());
             } else {
@@ -1199,6 +1275,7 @@ pub fn check_background_update(app_type: AppType, include_prerelease: bool) -> O
             let cache = UpdateCheckCache {
                 last_checked_epoch_secs: now,
                 latest_version: info.version.clone(),
+                include_prerelease,
             };
             let _ = cache.save();
             if is_newer(CURRENT_VERSION, &info.version) {
@@ -1209,7 +1286,9 @@ pub fn check_background_update(app_type: AppType, include_prerelease: bool) -> O
         }
         Err(_) => {
             if let Some(c) = cached {
-                if is_newer(CURRENT_VERSION, &c.latest_version) {
+                if c.include_prerelease == include_prerelease
+                    && is_newer(CURRENT_VERSION, &c.latest_version)
+                {
                     return Some(c.latest_version);
                 }
             }
@@ -1955,6 +2034,7 @@ mod tests {
         let cache_old = UpdateCheckCache {
             last_checked_epoch_secs: 1000,
             latest_version: "0.0.1".to_string(),
+            include_prerelease: false,
         };
         cache_old.save().unwrap();
         assert_eq!(UpdateCheckCache::load(), Some(cache_old));
@@ -1964,6 +2044,7 @@ mod tests {
         let cache_new = UpdateCheckCache {
             last_checked_epoch_secs: 2000,
             latest_version: "99.0.0".to_string(),
+            include_prerelease: false,
         };
         cache_new.save().unwrap();
         assert_eq!(get_cached_available_update(), Some("99.0.0".to_string()));
@@ -2046,5 +2127,45 @@ mod tests {
         assert!(dest.join("Zee.app/Contents/MacOS/zee-gui").exists());
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn test_pass3_selfupdate_semver_build_macosx_skip_and_utf8_bat() {
+        // 1. SemVer +build metadata and uppercase V prefix
+        assert!(!is_newer("0.4.16", "0.4.16+20261207"));
+        assert!(!is_newer("0.4.16", "V0.4.15"));
+        assert!(is_newer("V0.4.15+abc", "V0.4.16+def"));
+
+        // 2. extract_zip_app_bundle skips leading __MACOSX/Zee.app metadata
+        use std::io::{Cursor, Write};
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("__MACOSX/Zee.app/._Contents", opts).unwrap();
+            zw.write_all(b"appledouble").unwrap();
+            zw.start_file("Zee.app/Contents/MacOS/zee-gui", opts).unwrap();
+            zw.write_all(b"real-binary").unwrap();
+            zw.finish().unwrap();
+        }
+        let parent = std::env::temp_dir().join(format!("zee_test_macosx_{}", std::process::id()));
+        let dest = parent.join("stage");
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&dest).unwrap();
+        let app_path = extract_zip_app_bundle(buf.get_ref(), &dest).unwrap();
+        assert_eq!(app_path, dest.join("Zee.app"), "Must skip __MACOSX/Zee.app metadata");
+        let _ = fs::remove_dir_all(&parent);
+
+        // 3. Windows update script includes UTF-8 chcp 65001, escapes %, and cleans staging dir
+        let script = generate_windows_update_script(
+            Path::new(r"C:\Users\太郎\100%dir\zeeg.exe"),
+            Path::new(r"C:\Users\太郎\Temp\stage1\zeeg.exe"),
+            Path::new(r"C:\Users\太郎\100%dir\zeeg.old"),
+            1234,
+            true,
+        );
+        assert!(script.contains("chcp 65001 >nul"));
+        assert!(script.contains("100%%dir"));
+        assert!(script.contains(r#"rmdir /s /q "C:\Users\太郎\Temp\stage1""#));
     }
 }

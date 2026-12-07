@@ -65,6 +65,11 @@ impl Renderer {
     }
 
     pub fn set_cell(&mut self, x: u16, y: u16, cell: Cell) {
+        // Zero-width characters (combining marks, variation selectors) must not overwrite
+        // cells with orphaned `width == 0` sentinels (which `present()` skips as wide-char trails).
+        if cell.width == 0 {
+            return;
+        }
         if x < self.width && y < self.height {
             let idx = (y as usize) * (self.width as usize) + (x as usize);
 
@@ -161,6 +166,7 @@ impl Renderer {
     pub fn present<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
         let mut last_style = ContentStyle::default();
         let mut term_cursor: Option<(u16, u16)> = None;
+        let mut wrote_any = false;
 
         for y in 0..self.height {
             let mut x = 0;
@@ -210,6 +216,7 @@ impl Renderer {
                     }
 
                     writer.queue(style::Print(curr.ch))?;
+                    wrote_any = true;
                     // Non-ASCII characters (CJK, box-drawing, triangles ▼/►) can have
                     // East Asian Ambiguous width discrepancies across terminal fonts/locales;
                     // force an explicit MoveTo on the next cell to prevent horizontal drift or wrap.
@@ -223,6 +230,10 @@ impl Renderer {
             }
         }
 
+        if wrote_any {
+            // Reset SGR attributes at frame end so bold/underline never bleed into the next frame.
+            writer.queue(style::SetAttribute(style::Attribute::Reset))?;
+        }
         self.prev_buffer.copy_from_slice(&self.curr_buffer);
         writer.flush()?;
         Ok(())
@@ -289,6 +300,24 @@ mod tests {
         // Must contain ESC[0m or ESC[m (reset attributes) to prevent BCE background color ghosting
         assert!(out_str.contains("\x1b[0m") || out_str.contains("\x1b[m"),
             "Frame 2 output must contain attribute reset sequence when transitioning to Color::Reset, got: {:?}", out_str);
+    }
+
+    #[test]
+    fn test_renderer_ignores_zero_width_cells_and_resets_sgr_between_frames() {
+        let mut r = Renderer::new(10, 2);
+        // Zero-width combining character must not create orphaned width==0 cell
+        r.set_cell(0, 0, Cell { ch: 'A', width: 1, ..Default::default() });
+        r.set_cell(0, 0, Cell { ch: '\u{FE0F}', width: 0, ..Default::default() });
+        assert_eq!(r.get_cell(0, 0).ch, 'A');
+        assert_eq!(r.get_cell(0, 0).width, 1);
+
+        // Frame 1 ends with bold cell -> present() must emit trailing Attribute::Reset
+        r.set_cell(1, 0, Cell { ch: 'B', fg: Color::White, bg: Color::Blue, bold: true, width: 1, ..Default::default() });
+        let mut out1 = Vec::new();
+        r.present(&mut out1).unwrap();
+        let s1 = String::from_utf8_lossy(&out1);
+        assert!(s1.ends_with("\x1b[0m") || s1.ends_with("\x1b[m"),
+            "Frame 1 must end with SGR reset so bold never bleeds into Frame 2, got: {:?}", s1);
     }
 }
 

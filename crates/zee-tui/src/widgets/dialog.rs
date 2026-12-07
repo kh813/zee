@@ -22,6 +22,9 @@ pub trait Dialog {
     fn set_error(&mut self, _msg: String) {}
     fn cursor_pos(&self) -> Option<(u16, u16)> { None }
     fn selected_encoding(&self) -> Option<zee_core::Encoding> { None }
+    /// Polls any asynchronous background worker messages owned by this dialog.
+    /// Returns `Some(result)` if a background task completed with a dialog action.
+    fn poll(&mut self) -> Option<DialogResult<Action>> { None }
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +88,17 @@ pub struct FileBrowser {
 
 impl FileBrowser {
     pub fn new(path: PathBuf) -> Self {
+        let resolved_dir = if path.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+        } else if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or(path)
+        } else {
+            path
+        };
         let mut browser = Self {
-            current_dir: path,
+            current_dir: resolved_dir,
             entries: Vec::new(),
             selected_idx: 0,
             show_hidden: false,
@@ -223,7 +235,10 @@ impl FileBrowser {
 
         if self.input_focused {
             match key.code {
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) =>
+                {
                     self.input_text.push(c);
                     return None;
                 }
@@ -239,6 +254,7 @@ impl FileBrowser {
                         }
                         return Some(self.current_dir.join(&text));
                     }
+                    return None;
                 }
                 KeyCode::Tab => {
                     self.input_focused = false;
@@ -277,7 +293,9 @@ impl FileBrowser {
                     if entry.is_dir {
                         if entry.name == ".." {
                             if let Some(parent) = self.current_dir.parent() {
-                                self.current_dir = parent.to_path_buf();
+                                if !parent.as_os_str().is_empty() {
+                                    self.current_dir = parent.to_path_buf();
+                                }
                             }
                         } else {
                             self.current_dir = path;
@@ -298,9 +316,11 @@ impl FileBrowser {
             }
             KeyCode::Backspace => {
                 if let Some(parent) = self.current_dir.parent() {
-                    self.current_dir = parent.to_path_buf();
-                    self.refresh();
-                    self.selected_idx = 0;
+                    if !parent.as_os_str().is_empty() {
+                        self.current_dir = parent.to_path_buf();
+                        self.refresh();
+                        self.selected_idx = 0;
+                    }
                 }
                 None
             }
@@ -377,19 +397,13 @@ impl FileBrowser {
                         }
                         "/" => self.current_dir = PathBuf::from("/"),
                         "~" => {
-                            if let Some(home) = std::env::var_os("HOME") {
-                                self.current_dir = PathBuf::from(home);
-                            }
+                            self.current_dir = zee_core::file_tree::user_root_dir();
                         }
                         "Docs" => {
-                            if let Some(home) = std::env::var_os("HOME") {
-                                self.current_dir = PathBuf::from(home).join("Documents");
-                            }
+                            self.current_dir = zee_core::file_tree::user_root_dir().join("Documents");
                         }
                         "Downloads" => {
-                            if let Some(home) = std::env::var_os("HOME") {
-                                self.current_dir = PathBuf::from(home).join("Downloads");
-                            }
+                            self.current_dir = zee_core::file_tree::user_root_dir().join("Downloads");
                         }
                         _ => {}
                     }
@@ -402,10 +416,13 @@ impl FileBrowser {
         }
 
         // Header click sorting
+        if w < 30 || h < 8 {
+            return None;
+        }
         if my == y + 4 {
             let name_x = x + 2;
-            let size_x = x + w - 25;
-            let mod_x = x + w - 14;
+            let size_x = x + w.saturating_sub(25);
+            let mod_x = x + w.saturating_sub(14);
             
             if mx >= name_x && mx < size_x {
                 if self.sort_by == SortBy::Name {
@@ -465,6 +482,9 @@ impl FileBrowser {
     }
 
     pub fn render(&self, renderer: &mut Renderer, theme: &zee_core::theme::Theme, x: u16, y: u16, w: u16, h: u16) {
+        if w < 30 || h < 10 {
+            return;
+        }
         let dialog_bg = to_ct_color(theme.ui.dialog_bg, theme);
         let dialog_fg = to_ct_color(theme.ui.panel_fg, theme);
         let active_bg = to_ct_color(theme.ui.button_active_bg, theme);
@@ -739,6 +759,9 @@ pub fn render_base_dialog(renderer: &mut Renderer, theme: &zee_core::theme::Them
     }
 
     // Draw borders (Unicode box-drawing)
+    if w < 4 || h < 4 {
+        return;
+    }
     renderer.set_cell(x, y, Cell { ch: '┌', fg: border_fg, bg, ..Default::default() });
     renderer.set_cell(x + w - 1, y, Cell { ch: '┐', fg: border_fg, bg, ..Default::default() });
     renderer.set_cell(x, y + h - 1, Cell { ch: '└', fg: border_fg, bg, ..Default::default() });
@@ -839,7 +862,8 @@ impl Dialog for OpenDialog {
         if self.browser.input_focused {
             let label_len: u16 = self.browser.i18n_filename.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
             let text_len: u16 = self.browser.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-            Some((2 + label_len + text_len, 22 - 2))
+            let max_x = self.dimensions().0.saturating_sub(3);
+            Some(((2 + label_len + text_len).min(max_x), self.dimensions().1.saturating_sub(2)))
         } else {
             None
         }
@@ -881,13 +905,16 @@ impl Dialog for OpenFolderDialog {
 
     fn render(&self, renderer: &mut Renderer, theme: &zee_core::theme::Theme, x: u16, y: u16, w: u16, h: u16) {
         render_base_dialog(renderer, theme, self.title(), x, y, w, h);
+        if w < 30 || h < 10 {
+            return;
+        }
         self.browser.render(renderer, theme, x, y, w, h);
 
         // Draw [ Open This Folder ] button next to bottom input line
         let btn_text = format!("[ {} ]", self.i18n_open_btn);
         let btn_w = btn_text.chars().map(|c| c.width().unwrap_or(1) as u16).sum::<u16>();
-        let bx = x + w - btn_w - 3;
-        let by = y + h - 2;
+        let bx = x + w.saturating_sub(btn_w + 3);
+        let by = y + h.saturating_sub(2);
 
         let active_bg = to_ct_color(theme.ui.button_active_bg, theme);
         let active_fg = to_ct_color(theme.ui.button_active_fg, theme);
@@ -919,6 +946,7 @@ impl Dialog for OpenFolderDialog {
     fn handle_key(&mut self, key: KeyEvent) -> DialogResult<Action> {
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
+                self.browser.input_focused = false;
                 self.selected_open_btn = !self.selected_open_btn;
                 return DialogResult::Pending;
             }
@@ -952,11 +980,14 @@ impl Dialog for OpenFolderDialog {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, x: u16, y: u16, w: u16, h: u16) -> DialogResult<Action> {
+        if w < 10 || h < 6 {
+            return DialogResult::Pending;
+        }
         let (mx, my) = (mouse.column, mouse.row);
         let btn_text = format!("[ {} ]", self.i18n_open_btn);
         let btn_w = btn_text.chars().map(|c| c.width().unwrap_or(1) as u16).sum::<u16>();
-        let bx = x + w - btn_w - 3;
-        let by = y + h - 2;
+        let bx = x + w.saturating_sub(btn_w + 3);
+        let by = y + h.saturating_sub(2);
 
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) && my == by && mx >= bx && mx < bx + btn_w {
             return DialogResult::Ok(Action::ConfirmPath(self.browser.current_dir.clone()));
@@ -978,6 +1009,7 @@ impl Dialog for OpenFolderDialog {
 pub struct PluginManagerDialog {
     pub manifests: Vec<zee_core::plugin::PluginManifest>,
     pub registry_plugins: Vec<zee_core::plugin::RegistryPlugin>,
+    pub registries: Vec<String>,
     pub selected_idx: usize,
     pub active_tab: usize, // 0 = Installed, 1 = Registry
     pub search_query: String,
@@ -995,10 +1027,12 @@ pub struct PluginManagerDialog {
 impl PluginManagerDialog {
     pub fn new(pm: &zee_core::plugin::PluginManager, registries: Option<&[String]>, i18n: &zee_core::I18n) -> Self {
         let manifests = pm.all_manifests();
-        let registry_plugins = zee_core::plugin::PluginManager::fetch_registries(registries.unwrap_or(&[])).unwrap_or_default();
+        let registries_vec: Vec<String> = registries.map(|r| r.to_vec()).unwrap_or_default();
+        let registry_plugins = zee_core::plugin::PluginManager::fetch_registries(&registries_vec).unwrap_or_default();
         Self {
             manifests,
             registry_plugins,
+            registries: registries_vec,
             selected_idx: 0,
             active_tab: 0,
             search_query: String::new(),
@@ -1099,16 +1133,26 @@ impl Dialog for PluginManagerDialog {
         }
 
         // List Area: y + 4 .. y + h - 3
+        if w < 24 || h < 10 {
+            return;
+        }
         let list_top = y + 4;
         let list_h = (h.saturating_sub(7)) as usize;
 
         if self.active_tab == 0 {
             let installed = self.filtered_installed();
             if installed.is_empty() {
-                let msg_x = x + 4;
+                let mut cur_mx = x + 4;
                 let msg_y = y + 6;
-                for (i, c) in self.i18n_empty.chars().enumerate() {
-                    renderer.set_cell(msg_x + i as u16, msg_y, Cell { ch: c, bg: dialog_bg, fg: to_ct_color(theme.editor.line_number, theme), ..Default::default() });
+                for c in self.i18n_empty.chars() {
+                    let cw = c.width().unwrap_or(0) as u16;
+                    if cw == 0 { continue; }
+                    if cur_mx + cw < x + w.saturating_sub(2) {
+                        renderer.set_cell(cur_mx, msg_y, Cell { ch: c, bg: dialog_bg, fg: to_ct_color(theme.editor.line_number, theme), width: cw as u8, ..Default::default() });
+                        cur_mx += cw;
+                    } else {
+                        break;
+                    }
                 }
             } else {
                 let start_idx = if self.selected_idx >= list_h { self.selected_idx - list_h + 1 } else { 0 };
@@ -1157,10 +1201,15 @@ impl Dialog for PluginManagerDialog {
                     // Uninstall action hint
                     if is_sel {
                         let act_str = format!("[ {} ]", self.i18n_uninstall);
-                        let mut ax = x + w - (act_str.len() as u16) - 3;
+                        let act_w: u16 = act_str.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                        let mut ax = x + w.saturating_sub(act_w + 3);
                         for c in act_str.chars() {
-                            renderer.set_cell(ax, iy, Cell { ch: c, bg: active_bg, fg: active_fg, bold: true, width: 1, ..Default::default() });
-                            ax += 1;
+                            let cw = c.width().unwrap_or(0) as u16;
+                            if cw == 0 { continue; }
+                            if ax + cw < x + w.saturating_sub(1) {
+                                renderer.set_cell(ax, iy, Cell { ch: c, bg: active_bg, fg: active_fg, bold: true, width: cw as u8, ..Default::default() });
+                                ax += cw;
+                            }
                         }
                     }
                 }
@@ -1236,7 +1285,8 @@ impl Dialog for PluginManagerDialog {
                         (self.i18n_install.as_str(), true)
                     };
                     let act_str = format!("[ {} ]", badge);
-                    let mut ax = x + w - (act_str.len() as u16) - 3;
+                    let act_w: u16 = act_str.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                    let mut ax = x + w.saturating_sub(act_w + 3);
                     let (b_bg, b_fg) = if is_sel && is_actionable {
                         (active_bg, active_fg)
                     } else if has_update {
@@ -1245,8 +1295,12 @@ impl Dialog for PluginManagerDialog {
                         (to_ct_color(theme.ui.status_bar_bg, theme), to_ct_color(theme.ui.status_bar_fg, theme))
                     };
                     for c in act_str.chars() {
-                        renderer.set_cell(ax, iy, Cell { ch: c, bg: b_bg, fg: b_fg, bold: is_sel || has_update, width: 1, ..Default::default() });
-                        ax += 1;
+                        let cw = c.width().unwrap_or(0) as u16;
+                        if cw == 0 { continue; }
+                        if ax + cw < x + w.saturating_sub(1) {
+                            renderer.set_cell(ax, iy, Cell { ch: c, bg: b_bg, fg: b_fg, bold: is_sel || has_update, width: cw as u8, ..Default::default() });
+                            ax += cw;
+                        }
                     }
                 }
             }
@@ -1293,7 +1347,10 @@ impl Dialog for PluginManagerDialog {
                     self.selected_idx = 0;
                     return DialogResult::Pending;
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) =>
+                {
                     self.search_query.push(c);
                     self.selected_idx = 0;
                     return DialogResult::Pending;
@@ -1369,7 +1426,12 @@ impl Dialog for PluginManagerDialog {
 
                         if !is_installed || has_update {
                             let action_label = if has_update { "updated" } else { "installed" };
-                            match zee_core::plugin::PluginManager::install_from_registry(&id, None, None) {
+                            let configured = if self.registries.is_empty() {
+                                None
+                            } else {
+                                Some(self.registries.as_slice())
+                            };
+                            match zee_core::plugin::PluginManager::install_from_registry(&id, None, configured) {
                                 Ok(()) => {
                                     self.message = Some((format!("Plugin '{}' {} successfully (v{})", id, action_label, item.version), false));
                                     let pm = zee_core::plugin::PluginManager::new();
@@ -1410,13 +1472,19 @@ impl Dialog for PluginManagerDialog {
             // Check list row click
             let list_top = y + 4;
             let list_h = (h.saturating_sub(7)) as usize;
-            if my >= list_top && my < list_top + list_h as u16 {
-                let clicked_idx = (my - list_top) as usize;
+            if list_h > 0 && my >= list_top && my < list_top + list_h as u16 {
+                let start_idx = if self.selected_idx >= list_h {
+                    self.selected_idx - list_h + 1
+                } else {
+                    0
+                };
+                let clicked_idx = start_idx + (my - list_top) as usize;
                 let count = if self.active_tab == 0 { self.filtered_installed().len() } else { self.filtered_registry().len() };
                 if clicked_idx < count {
                     self.selected_idx = clicked_idx;
+                    self.input_focused = false;
                     // Trigger enter on click if near action button
-                    if mx >= x + w - 16 {
+                    if mx >= x + w.saturating_sub(16) {
                         return self.handle_key(KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE));
                     }
                 }
@@ -1427,9 +1495,10 @@ impl Dialog for PluginManagerDialog {
 
     fn cursor_pos(&self) -> Option<(u16, u16)> {
         if self.input_focused {
-            let label_len = 10u16; // "Search: [ "
+            let label_len = 8u16; // "Search: "
             let text_len: u16 = self.search_query.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-            Some((2 + label_len + text_len, 2))
+            let max_x = self.dimensions().0.saturating_sub(3);
+            Some(((2 + label_len + text_len).min(max_x), 2))
         } else {
             None
         }
@@ -1445,8 +1514,12 @@ pub struct SaveAsDialog {
 impl SaveAsDialog {
     pub fn new(current_path: Option<&PathBuf>, default_ext: Option<&str>, encoding: zee_core::Encoding, i18n: &zee_core::I18n) -> Self {
         let mut browser = FileBrowser::new(
-            current_path.and_then(|p| p.parent()).map(|p| p.to_path_buf())
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))));
+            current_path
+                .and_then(|p| p.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
+        );
         
         browser.is_save_mode = true;
         browser.encoding = encoding;
@@ -1525,7 +1598,8 @@ impl Dialog for SaveAsDialog {
         if self.browser.input_focused {
             let label_len: u16 = self.browser.i18n_filename.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
             let text_len: u16 = self.browser.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-            Some((2 + label_len + text_len, 22 - 2))
+            let max_x = self.dimensions().0.saturating_sub(3);
+            Some(((2 + label_len + text_len).min(max_x), self.dimensions().1.saturating_sub(2)))
         } else {
             None
         }
@@ -1638,7 +1712,13 @@ impl Dialog for MessageDialog {
                 }
                 DialogResult::Pending
             }
-            KeyCode::Enter => DialogResult::Ok(self.buttons[self.selected_btn].1.clone()),
+            KeyCode::Enter => {
+                if let Some((_, action)) = self.buttons.get(self.selected_btn) {
+                    DialogResult::Ok(action.clone())
+                } else {
+                    DialogResult::Cancel
+                }
+            }
             KeyCode::Esc => DialogResult::Cancel,
             _ => DialogResult::Pending,
         }
@@ -2020,9 +2100,13 @@ impl Dialog for UpdateDialog {
         let buttons = self.get_buttons(&state);
 
         if !buttons.is_empty() {
-            let total_btn_len: usize = buttons.iter().map(|b| b.len() + 4).sum::<usize>() + (buttons.len().saturating_sub(1) * 2);
+            let total_btn_len: usize = buttons
+                .iter()
+                .map(|b| b.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + 4)
+                .sum::<usize>()
+                + (buttons.len().saturating_sub(1) * 2);
             let mut bx = x + (w.saturating_sub(total_btn_len as u16)) / 2;
-            let by = y + h - 2;
+            let by = y + h.saturating_sub(2);
 
             let selected_idx = *self.selected_btn.lock().unwrap();
 
@@ -2144,11 +2228,15 @@ impl Dialog for UpdateDialog {
             return DialogResult::Pending;
         }
 
-        let total_btn_len: usize = buttons.iter().map(|b| b.len() + 4).sum::<usize>() + (buttons.len().saturating_sub(1) * 2);
+        let total_btn_len: usize = buttons
+            .iter()
+            .map(|b| b.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + 4)
+            .sum::<usize>()
+            + (buttons.len().saturating_sub(1) * 2);
         let mut bx = x + (w.saturating_sub(total_btn_len as u16)) / 2;
 
         for (idx, btn) in buttons.iter().enumerate() {
-            let btn_w = (btn.len() + 4) as u16;
+            let btn_w = (btn.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + 4) as u16;
             if mx >= bx && mx < bx + btn_w {
                 *self.selected_btn.lock().unwrap() = idx;
                 return self.handle_key(KeyEvent::from(KeyCode::Enter));
@@ -2365,7 +2453,8 @@ impl Dialog for GoToLineDialog {
     fn cursor_pos(&self) -> Option<(u16, u16)> {
         let label_len: u16 = format!("{}: ", self.i18n_goto).chars().map(|c| c.width().unwrap_or(0) as u16).sum();
         let text_len: u16 = self.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-        Some((2 + label_len + text_len, 2))
+        let max_x = self.dimensions().0.saturating_sub(3);
+        Some(((2 + label_len + text_len).min(max_x), 2))
     }
 }
 
@@ -2592,7 +2681,8 @@ impl Dialog for FuzzyFinderDialog {
     fn cursor_pos(&self) -> Option<(u16, u16)> {
         let prefix_len = 3u16; // " > "
         let text_len: u16 = self.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-        Some((2 + prefix_len + text_len, 2))
+        let max_x = self.dimensions().0.saturating_sub(3);
+        Some(((2 + prefix_len + text_len).min(max_x), 2))
     }
 }
 
@@ -2812,7 +2902,8 @@ impl Dialog for ProjectSearchDialog {
     fn cursor_pos(&self) -> Option<(u16, u16)> {
         let prefix_len = 3u16; // " > "
         let text_len: u16 = self.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-        Some((2 + prefix_len + text_len, 2))
+        let max_x = self.dimensions().0.saturating_sub(3);
+        Some(((2 + prefix_len + text_len).min(max_x), 2))
     }
 }
 
@@ -3013,7 +3104,10 @@ impl Dialog for InputDialog {
 
     fn handle_key(&mut self, key: KeyEvent) -> DialogResult<Action> {
         match key.code {
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) =>
+            {
                 self.input_text.push(c);
                 DialogResult::Pending
             }
@@ -3041,7 +3135,8 @@ impl Dialog for InputDialog {
     fn cursor_pos(&self) -> Option<(u16, u16)> {
         let label_len: u16 = format!("{}: ", self.prompt).chars().map(|c| c.width().unwrap_or(0) as u16).sum();
         let text_len: u16 = self.input_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-        Some((2 + label_len + text_len, 2))
+        let max_x = self.dimensions().0.saturating_sub(3);
+        Some(((2 + label_len + text_len).min(max_x), 2))
     }
 }
 
@@ -3787,12 +3882,12 @@ impl Dialog for SettingsDialog {
                 if self.selected_row > 0 {
                     self.selected_row -= 1;
                 } else {
-                    self.selected_row = 10;
+                    self.selected_row = Self::BUTTON_ROW;
                 }
                 return DialogResult::Pending;
             }
             MouseEventKind::ScrollDown => {
-                if self.selected_row < 10 {
+                if self.selected_row < Self::BUTTON_ROW {
                     self.selected_row += 1;
                 } else {
                     self.selected_row = 0;
@@ -3815,6 +3910,7 @@ pub struct GoogleDriveDialog {
     pub items: Vec<zee_core::gdrive::GDriveItem>,
     pub selected_idx: usize,
     pub is_loading: bool,
+    pub pending_refetch: bool,
     pub error_message: Option<String>,
     pub current_folder_id: Option<String>,
     pub folder_stack: Vec<(Option<String>, String)>,
@@ -3850,6 +3946,7 @@ impl GoogleDriveDialog {
             items: Vec::new(),
             selected_idx: 0,
             is_loading: false,
+            pending_refetch: false,
             error_message: None,
             info_message: None,
             current_folder_id: None,
@@ -3937,19 +4034,23 @@ impl GoogleDriveDialog {
 
     pub fn poll_messages(&mut self) -> Option<PathBuf> {
         let mut downloaded_path = None;
+        let mut list_finished = false;
         while let Ok(msg) = self.rx.try_recv() {
             self.is_loading = false;
             match msg {
-                GDriveMsg::ListDone(res) => match res {
-                    Ok(items) => {
-                        self.items = items;
-                        self.selected_idx = 0;
-                        self.error_message = None;
+                GDriveMsg::ListDone(res) => {
+                    list_finished = true;
+                    match res {
+                        Ok(items) => {
+                            self.items = items;
+                            self.selected_idx = 0;
+                            self.error_message = None;
+                        }
+                        Err(e) => {
+                            self.error_message = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        self.error_message = Some(e);
-                    }
-                },
+                }
                 GDriveMsg::AuthDone(res) => match res {
                     Ok(()) => {
                         self.current_folder_id = None;
@@ -3971,13 +4072,19 @@ impl GoogleDriveDialog {
                 },
             }
         }
+        if list_finished && self.pending_refetch && !self.is_loading {
+            self.pending_refetch = false;
+            self.fetch_files();
+        }
         downloaded_path
     }
 
     pub fn fetch_files(&mut self) {
         if self.is_loading {
+            self.pending_refetch = true;
             return;
         }
+        self.pending_refetch = false;
         self.is_loading = true;
         self.error_message = None;
 
@@ -4020,7 +4127,7 @@ impl GoogleDriveDialog {
     }
 
     pub fn open_selected(&mut self) {
-        if self.items.is_empty() {
+        if self.is_loading || self.items.is_empty() {
             return;
         }
         let item = match self.items.get(self.selected_idx) {
@@ -4053,6 +4160,11 @@ impl Dialog for GoogleDriveDialog {
         &self.i18n_title
     }
 
+    fn poll(&mut self) -> Option<DialogResult<Action>> {
+        self.poll_messages()
+            .map(|path| DialogResult::Ok(Action::ConfirmPath(path)))
+    }
+
     fn dimensions(&self) -> (u16, u16) {
         if self.show_setup {
             (78, 25)
@@ -4063,6 +4175,28 @@ impl Dialog for GoogleDriveDialog {
 
     fn render(&self, renderer: &mut Renderer, theme: &zee_core::theme::Theme, x: u16, y: u16, w: u16, h: u16) {
         render_base_dialog(renderer, theme, self.title(), x, y, w, h);
+        if w < 24 || h < 12 {
+            return;
+        }
+
+        let draw_str_clipped = |renderer: &mut Renderer, start_x: u16, row_y: u16, max_end_x: u16, text: &str, fg: Color, bg: Color| {
+            let mut cx = start_x;
+            for c in text.chars() {
+                let cw = c.width().unwrap_or(0) as u16;
+                if cw == 0 {
+                    continue;
+                }
+                if cx + cw <= max_end_x {
+                    renderer.set_cell(cx, row_y, Cell { ch: c, bg, fg, width: cw as u8, ..Default::default() });
+                    cx += cw;
+                } else {
+                    break;
+                }
+            }
+        };
+        let display_w = |s: &str| -> u16 {
+            s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
+        };
 
         let dialog_bg = to_ct_color(theme.ui.dialog_bg, theme);
         let dialog_fg = to_ct_color(theme.ui.panel_fg, theme);
@@ -4074,10 +4208,8 @@ impl Dialog for GoogleDriveDialog {
         if self.show_setup {
             // Setup & Step-by-Step Guide View in TUI
             let title = "Google Drive API Setup (Required)";
-            let tx = x + (w.saturating_sub(title.len() as u16)) / 2;
-            for (i, c) in title.chars().enumerate() {
-                renderer.set_cell(tx + i as u16, y + 2, Cell { ch: c, bg: dialog_bg, fg: active_fg, ..Default::default() });
-            }
+            let tx = x + (w.saturating_sub(display_w(title))) / 2;
+            draw_str_clipped(renderer, tx, y + 2, x + w.saturating_sub(2), title, active_fg, dialog_bg);
 
             let s1 = "1. GCP Console: Create project & enable 'Google Drive API'";
             let s2 = "2. OAuth Consent Screen (Google Auth Platform):";
@@ -4090,77 +4222,62 @@ impl Dialog for GoogleDriveDialog {
             let steps = [s1, s2, s2_a, s2_b, s2_c, s3, s4];
             for (row_idx, s) in steps.iter().enumerate() {
                 let cy = y + 4 + row_idx as u16;
+                if cy >= y + h.saturating_sub(1) { break; }
                 let fg_step = if row_idx == 1 || row_idx == 5 {
                     active_fg
                 } else {
                     to_ct_color(theme.syntax.comment.unwrap_or(theme.editor.line_number), theme)
                 };
-                for (i, c) in s.chars().take((w - 6) as usize).enumerate() {
-                    renderer.set_cell(x + 3 + i as u16, cy, Cell { ch: c, bg: dialog_bg, fg: fg_step, ..Default::default() });
-                }
+                draw_str_clipped(renderer, x + 3, cy, x + w.saturating_sub(3), s, fg_step, dialog_bg);
             }
 
             // Client ID Field
             let id_lbl = "Client ID: ";
-            for (i, c) in id_lbl.chars().enumerate() {
-                renderer.set_cell(x + 3 + i as u16, y + 12, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
-            let id_box_x = x + 3 + id_lbl.len() as u16;
-            let id_box_w = (w.saturating_sub(id_lbl.len() as u16 + 6)).max(10);
+            draw_str_clipped(renderer, x + 3, y + 12, x + w.saturating_sub(3), id_lbl, dialog_fg, dialog_bg);
+            let id_box_x = x + 3 + display_w(id_lbl);
+            let id_box_w = w.saturating_sub(display_w(id_lbl) + 6).max(1);
             let id_bg = if self.setup_active_field == 0 { to_ct_color(theme.editor.selection, theme) } else { to_ct_color(theme.ui.panel_bg, theme) };
             for dx in 0..id_box_w {
                 renderer.set_cell(id_box_x + dx, y + 12, Cell { ch: ' ', bg: id_bg, ..Default::default() });
             }
             let display_id = if self.client_id_input.is_empty() { "(paste client id here)" } else { &self.client_id_input };
-            for (i, c) in display_id.chars().take(id_box_w as usize).enumerate() {
-                renderer.set_cell(id_box_x + i as u16, y + 12, Cell { ch: c, bg: id_bg, fg: dialog_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, id_box_x, y + 12, id_box_x + id_box_w, display_id, dialog_fg, id_bg);
 
             // Client Secret Field
             let sec_lbl = "Client Secret: ";
-            for (i, c) in sec_lbl.chars().enumerate() {
-                renderer.set_cell(x + 3 + i as u16, y + 14, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
-            let sec_box_x = x + 3 + sec_lbl.len() as u16;
-            let sec_box_w = (w.saturating_sub(sec_lbl.len() as u16 + 6)).max(10);
+            draw_str_clipped(renderer, x + 3, y + 14, x + w.saturating_sub(3), sec_lbl, dialog_fg, dialog_bg);
+            let sec_box_x = x + 3 + display_w(sec_lbl);
+            let sec_box_w = w.saturating_sub(display_w(sec_lbl) + 6).max(1);
             let sec_bg = if self.setup_active_field == 1 { to_ct_color(theme.editor.selection, theme) } else { to_ct_color(theme.ui.panel_bg, theme) };
             for dx in 0..sec_box_w {
                 renderer.set_cell(sec_box_x + dx, y + 14, Cell { ch: ' ', bg: sec_bg, ..Default::default() });
             }
-            let masked_sec = "•".repeat(self.client_secret_input.len().min(sec_box_w as usize));
+            let masked_sec = "•".repeat(self.client_secret_input.chars().count().min(sec_box_w as usize));
             let display_sec = if self.client_secret_input.is_empty() { "(paste client secret here)" } else { &masked_sec };
-            for (i, c) in display_sec.chars().take(sec_box_w as usize).enumerate() {
-                renderer.set_cell(sec_box_x + i as u16, y + 14, Cell { ch: c, bg: sec_bg, fg: dialog_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, sec_box_x, y + 14, sec_box_x + sec_box_w, display_sec, dialog_fg, sec_bg);
 
             // Save and Connect button
             let btn_str = "[ Save & Connect (Enter) ]";
-            let bx = x + (w.saturating_sub(btn_str.len() as u16)) / 2;
+            let bx = x + (w.saturating_sub(display_w(btn_str))) / 2;
             let by = y + 17;
-            for (i, c) in btn_str.chars().enumerate() {
-                renderer.set_cell(bx + i as u16, by, Cell { ch: c, bg: active_bg, fg: active_fg, ..Default::default() });
+            if by < y + h.saturating_sub(1) {
+                draw_str_clipped(renderer, bx, by, x + w.saturating_sub(2), btn_str, active_fg, active_bg);
             }
 
             let hint_str = "Tip: Press Ctrl+V to paste JSON or credentials";
-            let hx = x + (w.saturating_sub(hint_str.len() as u16)) / 2;
+            let hx = x + (w.saturating_sub(display_w(hint_str))) / 2;
             let hy = y + 19;
-            for (i, c) in hint_str.chars().enumerate() {
-                renderer.set_cell(hx + i as u16, hy, Cell { ch: c, bg: dialog_bg, fg: to_ct_color(theme.syntax.comment.unwrap_or(theme.editor.line_number), theme), ..Default::default() });
+            if hy < y + h.saturating_sub(1) {
+                draw_str_clipped(renderer, hx, hy, x + w.saturating_sub(2), hint_str, to_ct_color(theme.syntax.comment.unwrap_or(theme.editor.line_number), theme), dialog_bg);
             }
 
-            if let Some(ref info) = self.info_message {
-                let info_text = format!("✓ {}", info);
-                let ix = x + 3;
-                let iy = y + 21;
-                for (i, c) in info_text.chars().take((w - 6) as usize).enumerate() {
-                    renderer.set_cell(ix + i as u16, iy, Cell { ch: c, bg: dialog_bg, fg: Color::Green, ..Default::default() });
-                }
-            } else if let Some(ref err) = self.error_message {
-                let err_text = format!("Error: {}", err);
-                let ex = x + 3;
-                let ey = y + 21;
-                for (i, c) in err_text.chars().take((w - 6) as usize).enumerate() {
-                    renderer.set_cell(ex + i as u16, ey, Cell { ch: c, bg: dialog_bg, fg: Color::Red, ..Default::default() });
+            if y + 21 < y + h.saturating_sub(1) {
+                if let Some(ref info) = self.info_message {
+                    let info_text = format!("✓ {}", info);
+                    draw_str_clipped(renderer, x + 3, y + 21, x + w.saturating_sub(3), &info_text, Color::Green, dialog_bg);
+                } else if let Some(ref err) = self.error_message {
+                    let err_text = format!("Error: {}", err);
+                    draw_str_clipped(renderer, x + 3, y + 21, x + w.saturating_sub(3), &err_text, Color::Red, dialog_bg);
                 }
             }
             return;
@@ -4169,36 +4286,29 @@ impl Dialog for GoogleDriveDialog {
         if !is_auth && self.items.is_empty() {
             // Not connected view
             let msg = "Connect Google Drive to edit cloud files";
-            let mx = x + (w.saturating_sub(msg.len() as u16)) / 2;
+            let mx = x + (w.saturating_sub(display_w(msg))) / 2;
             let my = y + 6;
-            for (i, c) in msg.chars().enumerate() {
-                renderer.set_cell(mx + i as u16, my, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, mx, my, x + w.saturating_sub(2), msg, dialog_fg, dialog_bg);
 
             let btn_label = if self.is_loading { &self.i18n_connecting } else { &self.i18n_connect };
             let btn_text = format!("[ {} ]", btn_label);
-            let bx = x + (w.saturating_sub(btn_text.len() as u16)) / 2;
+            let bx = x + (w.saturating_sub(display_w(&btn_text))) / 2;
             let by = y + 10;
             let btn_bg = if self.selected_btn == 0 { active_bg } else { to_ct_color(theme.ui.status_bar_bg, theme) };
             let btn_fg = if self.selected_btn == 0 { active_fg } else { to_ct_color(theme.ui.status_bar_fg, theme) };
-
-            for (i, c) in btn_text.chars().enumerate() {
-                renderer.set_cell(bx + i as u16, by, Cell { ch: c, bg: btn_bg, fg: btn_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, bx, by, x + w.saturating_sub(2), &btn_text, btn_fg, btn_bg);
 
             let cfg_str = "[ Configure API Keys (c) ]";
-            let cx_pos = x + (w.saturating_sub(cfg_str.len() as u16)) / 2;
+            let cx_pos = x + (w.saturating_sub(display_w(cfg_str))) / 2;
             let cy_pos = y + 13;
-            for (i, c) in cfg_str.chars().enumerate() {
-                renderer.set_cell(cx_pos + i as u16, cy_pos, Cell { ch: c, bg: dialog_bg, fg: to_ct_color(theme.syntax.comment.unwrap_or(theme.editor.line_number), theme), ..Default::default() });
+            if cy_pos < y + h.saturating_sub(1) {
+                draw_str_clipped(renderer, cx_pos, cy_pos, x + w.saturating_sub(2), cfg_str, to_ct_color(theme.syntax.comment.unwrap_or(theme.editor.line_number), theme), dialog_bg);
             }
 
             if let Some(ref err) = self.error_message {
-                let err_text = format!("Error: {}", err);
-                let ex = x + 3;
-                let ey = y + 15;
-                for (i, c) in err_text.chars().take((w - 6) as usize).enumerate() {
-                    renderer.set_cell(ex + i as u16, ey, Cell { ch: c, bg: dialog_bg, fg: Color::Red, ..Default::default() });
+                if y + 15 < y + h.saturating_sub(1) {
+                    let err_text = format!("Error: {}", err);
+                    draw_str_clipped(renderer, x + 3, y + 15, x + w.saturating_sub(3), &err_text, Color::Red, dialog_bg);
                 }
             }
             return;
@@ -4206,41 +4316,38 @@ impl Dialog for GoogleDriveDialog {
 
         // Top info: Breadcrumb on left, Account/Sign Out on right
         let breadcrumb = self.folder_stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / ");
-        let mut cur_bx = x + 2;
-        for c in breadcrumb.chars() {
-            let cw = c.width().unwrap_or(0) as u16;
-            if cur_bx + cw < x + w / 2 {
-                renderer.set_cell(cur_bx, y + 2, Cell { ch: c, bg: dialog_bg, fg: to_ct_color(theme.syntax.keyword.unwrap_or(theme.editor.cursor), theme), width: cw as u8, ..Default::default() });
-                cur_bx += cw;
-            } else {
-                break;
-            }
-        }
+        draw_str_clipped(
+            renderer,
+            x + 2,
+            y + 2,
+            x + w / 2,
+            &breadcrumb,
+            to_ct_color(theme.syntax.keyword.unwrap_or(theme.editor.cursor), theme),
+            dialog_bg,
+        );
 
         if let Some(email) = zee_core::gdrive::GDriveManager::connected_account_email() {
             let email_str = format!("({})", email);
-            let ex = x + w - 2 - email_str.len() as u16;
-            for (i, c) in email_str.chars().enumerate() {
-                renderer.set_cell(ex + i as u16, y + 2, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
+            let email_w = display_w(&email_str);
+            let min_ex = x + w / 2 + 1;
+            let ex = x + w.saturating_sub(email_w + 2);
+            let start_ex = ex.max(min_ex);
+            draw_str_clipped(renderer, start_ex, y + 2, x + w.saturating_sub(2), &email_str, dialog_fg, dialog_bg);
         }
 
         // Search query row
         let search_y = y + 3;
         let search_label = "Search: ";
-        for (i, c) in search_label.chars().enumerate() {
-            renderer.set_cell(x + 2 + i as u16, search_y, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-        }
-        let search_box_x = x + 2 + search_label.len() as u16;
-        let search_box_w = (w.saturating_sub(search_label.len() as u16 + 4)).min(40);
+        draw_str_clipped(renderer, x + 2, search_y, x + w.saturating_sub(2), search_label, dialog_fg, dialog_bg);
+        let search_box_x = x + 2 + display_w(search_label);
+        let search_box_w = w.saturating_sub(display_w(search_label) + 4).min(40);
+        let panel_bg = to_ct_color(theme.ui.panel_bg, theme);
         for dx in 0..search_box_w {
-            renderer.set_cell(search_box_x + dx, search_y, Cell { ch: ' ', bg: to_ct_color(theme.ui.panel_bg, theme), ..Default::default() });
+            renderer.set_cell(search_box_x + dx, search_y, Cell { ch: ' ', bg: panel_bg, ..Default::default() });
         }
         let display_search = if self.search_query.is_empty() { &self.i18n_search_placeholder } else { &self.search_query };
         let search_fg = if self.search_query.is_empty() { to_ct_color(theme.editor.line_number, theme) } else { to_ct_color(theme.ui.panel_fg, theme) };
-        for (i, c) in display_search.chars().take(search_box_w as usize).enumerate() {
-            renderer.set_cell(search_box_x + i as u16, search_y, Cell { ch: c, bg: to_ct_color(theme.ui.panel_bg, theme), fg: search_fg, ..Default::default() });
-        }
+        draw_str_clipped(renderer, search_box_x, search_y, search_box_x + search_box_w, display_search, search_fg, panel_bg);
 
         // File list area: rows from y+5 to y+h-4
         let list_top = y + 5;
@@ -4248,18 +4355,14 @@ impl Dialog for GoogleDriveDialog {
 
         if self.is_loading {
             let loading_str = "Loading Google Drive...";
-            let lx = x + (w.saturating_sub(loading_str.len() as u16)) / 2;
+            let lx = x + (w.saturating_sub(display_w(loading_str))) / 2;
             let ly = list_top + list_height / 2;
-            for (i, c) in loading_str.chars().enumerate() {
-                renderer.set_cell(lx + i as u16, ly, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, lx, ly, x + w.saturating_sub(2), loading_str, dialog_fg, dialog_bg);
         } else if self.items.is_empty() {
             let empty_str = "No files found in folder";
-            let ex = x + (w.saturating_sub(empty_str.len() as u16)) / 2;
+            let ex = x + (w.saturating_sub(display_w(empty_str))) / 2;
             let ey = list_top + list_height / 2;
-            for (i, c) in empty_str.chars().enumerate() {
-                renderer.set_cell(ex + i as u16, ey, Cell { ch: c, bg: dialog_bg, fg: dialog_fg, ..Default::default() });
-            }
+            draw_str_clipped(renderer, ex, ey, x + w.saturating_sub(2), empty_str, dialog_fg, dialog_bg);
         } else {
             let start_idx = if self.selected_idx >= list_height as usize {
                 self.selected_idx - list_height as usize + 1
@@ -4282,21 +4385,18 @@ impl Dialog for GoogleDriveDialog {
                     };
 
                     // Clear line
-                    for dx in 2..w - 2 {
+                    for dx in 2..w.saturating_sub(2) {
                         renderer.set_cell(x + dx, iy, Cell { ch: ' ', bg, ..Default::default() });
                     }
 
-                    // Icon + Name
+                    // Icon + Name (respecting wide emoji & CJK character widths)
                     let icon = if item.is_folder { "📁 " } else { "📄 " };
                     let mut cur_x = x + 3;
-                    for c in icon.chars() {
-                        renderer.set_cell(cur_x, iy, Cell { ch: c, bg, fg, ..Default::default() });
-                        cur_x += 1;
-                    }
-
-                    for c in item.name.chars() {
+                    let name_limit = x + w.saturating_sub(16);
+                    for c in icon.chars().chain(item.name.chars()) {
                         let cw = c.width().unwrap_or(0) as u16;
-                        if cur_x + cw < x + w - 16 {
+                        if cw == 0 { continue; }
+                        if cur_x + cw < name_limit {
                             renderer.set_cell(cur_x, iy, Cell { ch: c, bg, fg, width: cw as u8, ..Default::default() });
                             cur_x += cw;
                         } else {
@@ -4313,10 +4413,8 @@ impl Dialog for GoogleDriveDialog {
                         } else {
                             format!("{:.1} MB", sz as f64 / (1024.0 * 1024.0))
                         };
-                        let sx = x + w - 14;
-                        for (i, c) in sz_str.chars().enumerate() {
-                            renderer.set_cell(sx + i as u16, iy, Cell { ch: c, bg, fg, ..Default::default() });
-                        }
+                        let sx = x + w.saturating_sub(14);
+                        draw_str_clipped(renderer, sx, iy, x + w.saturating_sub(2), &sz_str, fg, bg);
                     }
                 }
             }
@@ -4324,16 +4422,19 @@ impl Dialog for GoogleDriveDialog {
 
         // Bottom error / status
         if let Some(ref err) = self.error_message {
-            let ey = y + h - 3;
-            for (i, c) in err.chars().take((w - 6) as usize).enumerate() {
-                renderer.set_cell(x + 3 + i as u16, ey, Cell { ch: c, bg: dialog_bg, fg: Color::Red, ..Default::default() });
-            }
+            let ey = y + h.saturating_sub(3);
+            draw_str_clipped(renderer, x + 3, ey, x + w.saturating_sub(3), err, Color::Red, dialog_bg);
         }
 
-        // Bottom buttons: Open, Cancel, Sign Out
+        // Bottom buttons: Open, Cancel, Sign Out (right-aligned using actual display widths)
         let buttons = [&self.i18n_open, &self.i18n_cancel, &self.i18n_sign_out];
-        let by = y + h - 2;
-        let mut bx = x + w - 35;
+        let total_btns_w: u16 = buttons
+            .iter()
+            .map(|b| display_w(b) + 4)
+            .sum::<u16>()
+            + (buttons.len().saturating_sub(1) as u16 * 2);
+        let by = y + h.saturating_sub(2);
+        let mut bx = x + w.saturating_sub(total_btns_w + 3).max(2);
         let cur_item_openable = self.items.get(self.selected_idx).map(|it| it.is_openable()).unwrap_or(false);
         for (idx, btn) in buttons.iter().enumerate() {
             let is_sel = idx == self.selected_btn;
@@ -4346,12 +4447,9 @@ impl Dialog for GoogleDriveDialog {
                 (to_ct_color(theme.ui.status_bar_bg, theme), to_ct_color(theme.ui.status_bar_fg, theme))
             };
             let text = format!("[ {} ]", btn);
-            for c in text.chars() {
-                let cw = c.width().unwrap_or(0) as u16;
-                renderer.set_cell(bx, by, Cell { ch: c, bg: bbg, fg: bfg, width: cw as u8, ..Default::default() });
-                bx += cw;
-            }
-            bx += 2;
+            let bw = display_w(&text);
+            draw_str_clipped(renderer, bx, by, x + w.saturating_sub(2), &text, bfg, bbg);
+            bx += bw + 2;
         }
     }
 
@@ -4399,7 +4497,10 @@ impl Dialog for GoogleDriveDialog {
                     }
                     DialogResult::Pending
                 }
-                KeyCode::Char(c) if key.modifiers.is_empty() => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
                     if self.setup_active_field == 0 {
                         self.client_id_input.push(c);
                     } else {
@@ -4425,7 +4526,9 @@ impl Dialog for GoogleDriveDialog {
         } else {
             match key.code {
                 KeyCode::Esc => DialogResult::Cancel,
-                KeyCode::Char('c') | KeyCode::Char('C') if key.modifiers.is_empty() => {
+                KeyCode::Char('c') | KeyCode::Char('C')
+                    if key.modifiers.contains(KeyModifiers::ALT) =>
+                {
                     self.show_setup = true;
                     DialogResult::Pending
                 }
@@ -4471,7 +4574,10 @@ impl Dialog for GoogleDriveDialog {
                     }
                     DialogResult::Pending
                 }
-                KeyCode::Char(c) if key.modifiers.is_empty() => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
                     self.error_message = None;
                     self.search_query.push(c);
                     self.fetch_files();
@@ -4486,45 +4592,89 @@ impl Dialog for GoogleDriveDialog {
         if let Some(path) = self.poll_messages() {
             return DialogResult::Ok(Action::ConfirmPath(path));
         }
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            let (mx, my) = (mouse.column, mouse.row);
-            let list_top = y + 5;
-            let list_height = (h.saturating_sub(9)).max(1);
-            if my >= list_top && my < list_top + list_height {
-                let clicked_row = (my - list_top) as usize;
-                let start_idx = if self.selected_idx >= list_height as usize {
-                    self.selected_idx - list_height as usize + 1
-                } else {
-                    0
-                };
-                let item_idx = start_idx + clicked_row;
-                if item_idx < self.items.len() {
-                    self.selected_idx = item_idx;
-                    self.selected_btn = 0;
-                    self.open_selected();
+        if w < 10 || h < 10 || mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return DialogResult::Pending;
+        }
+        let (mx, my) = (mouse.column, mouse.row);
+        let display_w = |s: &str| -> u16 {
+            s.chars().map(|c| c.width().unwrap_or(0) as u16).sum()
+        };
+
+        if self.show_setup {
+            if my == y + 12 {
+                self.setup_active_field = 0;
+            } else if my == y + 14 {
+                self.setup_active_field = 1;
+            } else if my == y + 17 {
+                let btn_str = "[ Save & Connect (Enter) ]";
+                let bw = display_w(btn_str);
+                let bx = x + (w.saturating_sub(bw)) / 2;
+                if mx >= bx && mx < bx + bw {
+                    return self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
             }
-            // Check bottom buttons row
-            let by = y + h - 2;
-            if my == by {
-                let buttons = [&self.i18n_open, &self.i18n_cancel, &self.i18n_sign_out];
-                let mut bx = x + w - 35;
-                for (idx, btn) in buttons.iter().enumerate() {
-                    let text = format!("[ {} ]", btn);
-                    let btn_len = text.chars().map(|c| c.width().unwrap_or(0) as u16).sum::<u16>();
-                    if mx >= bx && mx < bx + btn_len {
-                        self.selected_btn = idx;
-                        if idx == 0 {
-                            self.open_selected();
-                        } else if idx == 1 {
-                            return DialogResult::Cancel;
-                        } else if idx == 2 {
-                            self.sign_out();
-                        }
-                        break;
+            return DialogResult::Pending;
+        }
+
+        if !zee_core::gdrive::GDriveManager::is_authenticated() && self.items.is_empty() {
+            let btn_label = if self.is_loading { &self.i18n_connecting } else { &self.i18n_connect };
+            let btn_text = format!("[ {} ]", btn_label);
+            let bw = display_w(&btn_text);
+            let bx = x + (w.saturating_sub(bw)) / 2;
+            if my == y + 10 && mx >= bx && mx < bx + bw {
+                self.start_auth();
+                return DialogResult::Pending;
+            }
+            let cfg_str = "[ Configure API Keys (c) ]";
+            let cw = display_w(cfg_str);
+            let cx_pos = x + (w.saturating_sub(cw)) / 2;
+            if my == y + 13 && mx >= cx_pos && mx < cx_pos + cw {
+                self.show_setup = true;
+            }
+            return DialogResult::Pending;
+        }
+
+        let list_top = y + 5;
+        let list_height = (h.saturating_sub(9)).max(1);
+        if my >= list_top && my < list_top + list_height {
+            let clicked_row = (my - list_top) as usize;
+            let start_idx = if self.selected_idx >= list_height as usize {
+                self.selected_idx - list_height as usize + 1
+            } else {
+                0
+            };
+            let item_idx = start_idx + clicked_row;
+            if item_idx < self.items.len() {
+                self.selected_idx = item_idx;
+                self.selected_btn = 0;
+                self.open_selected();
+            }
+        }
+        // Check bottom buttons row (matching render's display-width alignment)
+        let by = y + h.saturating_sub(2);
+        if my == by {
+            let buttons = [&self.i18n_open, &self.i18n_cancel, &self.i18n_sign_out];
+            let total_btns_w: u16 = buttons
+                .iter()
+                .map(|b| display_w(b) + 4)
+                .sum::<u16>()
+                + (buttons.len().saturating_sub(1) as u16 * 2);
+            let mut bx = x + w.saturating_sub(total_btns_w + 3).max(2);
+            for (idx, btn) in buttons.iter().enumerate() {
+                let text = format!("[ {} ]", btn);
+                let btn_len = display_w(&text);
+                if mx >= bx && mx < bx + btn_len {
+                    self.selected_btn = idx;
+                    if idx == 0 {
+                        self.open_selected();
+                    } else if idx == 1 {
+                        return DialogResult::Cancel;
+                    } else if idx == 2 {
+                        self.sign_out();
                     }
-                    bx += btn_len + 2;
+                    break;
                 }
+                bx += btn_len + 2;
             }
         }
         DialogResult::Pending
@@ -5273,6 +5423,101 @@ mod tests {
             "About dialog must NOT display 'TUI editor'. Rendered:\n{}",
             full_text
         );
+    }
+
+    #[test]
+    fn test_tui_dialogs_pass1_fixes_regression() {
+        let i18n_en = zee_core::I18n::load("en");
+        let i18n_ja = zee_core::I18n::load("ja");
+        let theme = zee_core::theme::Theme::default();
+
+        // 1. SaveAsDialog with bare relative filename must NOT set empty current_dir
+        let save_dlg = SaveAsDialog::new(Some(&PathBuf::from("zee-config.zip")), None, zee_core::Encoding::Utf8, &i18n_en);
+        assert!(!save_dlg.browser.current_dir.as_os_str().is_empty());
+        assert!(save_dlg.browser.current_dir.is_absolute());
+
+        // 2. FileBrowser: Enter on empty input must NOT fall through; Ctrl+A must NOT insert 'a'
+        let mut save_dlg = save_dlg;
+        save_dlg.browser.input_text.clear();
+        save_dlg.browser.input_focused = true;
+        assert!(matches!(save_dlg.handle_key(make_key(KeyCode::Enter)), DialogResult::Pending));
+        let _ = save_dlg.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(save_dlg.browser.input_text.is_empty());
+
+        // 3. MessageDialog with empty buttons must not panic on Enter
+        let mut empty_msg = MessageDialog::new("T".to_string(), "M".to_string(), vec![]);
+        assert!(matches!(empty_msg.handle_key(make_key(KeyCode::Enter)), DialogResult::Cancel));
+
+        // 4. UpdateDialog Japanese mouse hitbox: clicking Cancel must return Cancel, not trigger download
+        let mut upd = UpdateDialog::new_without_check(&i18n_ja);
+        *upd.state.lock().unwrap() = UpdateState::Available {
+            latest_version: "9.9.9".to_string(),
+            asset_url: Some("https://example.com/a.zip".to_string()),
+            html_url: "https://example.com".to_string(),
+        };
+        let (uw, uh) = upd.dimensions();
+        let state_snap = upd.state.lock().unwrap().clone();
+        let btns = upd.get_buttons(&state_snap);
+        let w0: u16 = btns[0].chars().map(|c| c.width().unwrap_or(0) as u16).sum::<u16>() + 4;
+        let w1: u16 = btns[1].chars().map(|c| c.width().unwrap_or(0) as u16).sum::<u16>() + 4;
+        let w2: u16 = btns[2].chars().map(|c| c.width().unwrap_or(0) as u16).sum::<u16>() + 4;
+        let total = w0 + w1 + w2 + 4;
+        let cancel_x = (uw.saturating_sub(total)) / 2 + w0 + 2 + 1;
+        let click_cancel = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cancel_x,
+            row: uh - 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(upd.handle_mouse(click_cancel, 0, 0, uw, uh), DialogResult::Cancel));
+
+        // 5. SettingsDialog scroll wheel wraps at Self::BUTTON_ROW (12), not 10
+        let mut settings = SettingsDialog::new(
+            zee_core::Config::default(),
+            &[theme.clone()],
+            &i18n_en,
+        );
+        settings.selected_row = 0;
+        let scroll_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = settings.handle_mouse(scroll_up, 0, 0, 70, 20);
+        assert_eq!(settings.selected_row, SettingsDialog::BUTTON_ROW);
+
+        // 6. GoogleDriveDialog accepts Shift+Char uppercase in setup & allows 'c' in search
+        let mut gd = GoogleDriveDialog::new(&i18n_ja);
+        gd.show_setup = true;
+        gd.setup_active_field = 1;
+        gd.client_secret_input.clear();
+        let _ = gd.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        let _ = gd.handle_key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::SHIFT));
+        assert_eq!(gd.client_secret_input, "G_");
+
+        // Switch to file list view with a dummy item and type 'c' -> appends to search_query without jumping to setup
+        gd.show_setup = false;
+        gd.is_loading = true; // avoid spawning real HTTP thread during test
+        gd.items.push(zee_core::gdrive::GDriveItem {
+            id: "1".to_string(),
+            name: "config.toml".to_string(),
+            mime_type: "text/plain".to_string(),
+            size: Some(42),
+            modified_time: None,
+            is_folder: false,
+        });
+        let _ = gd.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let _ = gd.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(!gd.show_setup);
+        assert_eq!(gd.search_query, "cA");
+        assert!(gd.pending_refetch);
+
+        // Tiny terminal size rendering must not panic for any dialog
+        let mut tiny_r = crate::renderer::Renderer::new(10, 5);
+        gd.render(&mut tiny_r, &theme, 0, 0, 10, 5);
+        save_dlg.render(&mut tiny_r, &theme, 0, 0, 10, 5);
+        upd.render(&mut tiny_r, &theme, 0, 0, 10, 5);
     }
 }
 

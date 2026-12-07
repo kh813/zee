@@ -12,11 +12,19 @@ struct ScrollbarDrag {
     thumb_grab_offset: Pixels,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DragSelectionMode {
+    Char,
+    Word(std::ops::Range<usize>),
+    Line(std::ops::Range<usize>),
+}
+
 pub struct EditorView {
     pub workspace: Entity<Workspace>,
     pub focus_handle: FocusHandle,
     last_click_at: Option<std::time::Instant>,
     click_count: usize,
+    drag_selection_mode: DragSelectionMode,
     preedit_text: Option<String>,
     preedit_range: Option<std::ops::Range<usize>>,
     pending_d: bool,
@@ -54,15 +62,18 @@ impl EditorView {
             cx.notify();
         }).detach();
 
-        let initial_ime = zee_core::is_cjk_ime_active();
         let editor_view_weak = cx.entity().downgrade();
         let bg_executor = cx.background_executor().clone();
         cx.spawn(move |_, cx: &mut AsyncApp| {
             let cx = cx.clone();
             async move {
-                let mut prev = initial_ime;
+                let mut prev = false;
+                let mut first = true;
                 loop {
-                    smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                    if !first {
+                        smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                    }
+                    first = false;
                     if editor_view_weak.upgrade().is_none() {
                         break;
                     }
@@ -100,6 +111,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             last_click_at: None,
             click_count: 0,
+            drag_selection_mode: DragSelectionMode::Char,
             preedit_text: None,
             preedit_range: None,
             pending_d: false,
@@ -123,7 +135,7 @@ impl EditorView {
             cjk_width_px: cjk_width,
             last_font_config: (config.font_family.clone(), font_size),
             is_mouse_down: false,
-            is_ime_active: initial_ime,
+            is_ime_active: false,
             scrollbar_drag: None,
             last_bounds: None,
             count: 0,
@@ -264,6 +276,12 @@ impl EditorView {
                         w.vi_message = Some(("E37: No write since last change (add ! to override)".into(), true));
                         cx.notify();
                     });
+                } else if force {
+                    workspace.update(cx, |w, cx| {
+                        w.close_active_editor();
+                        w.update_outline();
+                        cx.notify();
+                    });
                 } else {
                     window.dispatch_action(Box::new(crate::app::CloseTab {}), cx);
                 }
@@ -309,6 +327,13 @@ impl EditorView {
                         w.vi_message = Some(("E37: No write since last change (add ! to override)".into(), true));
                         cx.notify();
                     });
+                } else if force {
+                    workspace.update(cx, |w, cx| {
+                        w.editors.clear();
+                        w.active_editor_index = 0;
+                        cx.notify();
+                    });
+                    window.dispatch_action(Box::new(crate::app::Quit {}), cx);
                 } else {
                     window.dispatch_action(Box::new(crate::app::Quit {}), cx);
                 }
@@ -521,16 +546,46 @@ impl EditorView {
                         }
                         "install" => {
                             if let Some(id) = arg {
-                                match zee_core::plugin::PluginManager::install_from_registry(&id, None, Some(&w.config.plugin_registries)) {
-                                    Ok(_) => {
-                                        w.reload_plugins();
-                                        plugins_changed = true;
-                                        w.vi_message = Some((format!("Plugin '{}' installed successfully", id), false));
+                                let registries = w.config.plugin_registries.clone();
+                                w.vi_message = Some((format!("Installing plugin '{}'...", id), false));
+                                let ws_weak = workspace.downgrade();
+                                let bg = cx.background_executor().clone();
+                                cx.spawn(move |_, cx: &mut AsyncApp| {
+                                    let cx = cx.clone();
+                                    async move {
+                                        let id_bg = id.clone();
+                                        let res = bg
+                                            .spawn(async move {
+                                                zee_core::plugin::PluginManager::install_from_registry(
+                                                    &id_bg,
+                                                    None,
+                                                    Some(&registries),
+                                                )
+                                                .map_err(|e| e.to_string())
+                                            })
+                                            .await;
+                                        let _ = cx.update(|cx| {
+                                            let mut installed_ok = false;
+                                            let _ = ws_weak.update(cx, |w, cx| {
+                                                match &res {
+                                                    Ok(_) => {
+                                                        w.reload_plugins();
+                                                        installed_ok = true;
+                                                        w.vi_message = Some((format!("Plugin '{}' installed successfully", id), false));
+                                                    }
+                                                    Err(e) => {
+                                                        w.vi_message = Some((format!("Failed to install '{}': {}", id, e), true));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                            if installed_ok {
+                                                crate::app::reload_plugins_all_windows(cx);
+                                            }
+                                        });
                                     }
-                                    Err(e) => {
-                                        w.vi_message = Some((format!("Failed to install '{}': {}", id, e), true));
-                                    }
-                                }
+                                })
+                                .detach();
                             } else {
                                 w.vi_message = Some(("Usage: :plugin install <id>".to_string(), true));
                             }
@@ -612,72 +667,130 @@ impl EditorView {
                 });
             }
             zee_core::ExCommand::ReadCommand(shell_cmd) => {
-                workspace.update(cx, |w, cx| {
-                    if w.active_editor().map(|e| e.read_only).unwrap_or(false) {
-                        w.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
-                        cx.notify();
+                let target_editor_id = {
+                    let ws = workspace.read(cx);
+                    if ws.active_editor().map(|e| e.read_only).unwrap_or(false) {
+                        workspace.update(cx, |w, cx| {
+                            w.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                            cx.notify();
+                        });
                         return;
                     }
-                    #[cfg(target_os = "windows")]
-                    let output = std::process::Command::new("cmd").args(["/C", &shell_cmd]).output();
-                    #[cfg(not(target_os = "windows"))]
-                    let output = std::process::Command::new("sh").args(["-c", &shell_cmd]).output();
-
-                    match output {
-                        Ok(out) => {
-                            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                            let did_insert = if let Some(editor) = w.active_editor_mut() {
-                                let (line, _) = editor.char_to_line_col(editor.cursor);
-                                let insert_pos = if line + 1 < editor.line_count() {
-                                    editor.rope.line_to_char(line + 1)
-                                } else {
-                                    editor.rope.len_chars()
-                                };
-                                let formatted = if !stdout.ends_with('\n') && !stdout.is_empty() {
-                                    format!("{}\n", stdout)
-                                } else {
-                                    stdout.clone()
-                                };
-                                let lines = formatted.lines().count();
-                                editor.insert(insert_pos, &formatted);
-                                w.vi_message = Some((format!("!{} ({} lines)", shell_cmd, lines), false));
-                                true
-                            } else {
-                                false
-                            };
-                            if did_insert {
-                                w.ensure_active_editor_cursor_visible(false);
-                                w.update_outline();
-                            }
-                        }
-                        Err(e) => {
-                            w.vi_message = Some((format!("E485: Command error: {}", e), true));
-                        }
+                    match ws.active_editor().map(|e| e.id) {
+                        Some(id) => id,
+                        None => return,
                     }
-                    cx.notify();
-                });
+                };
+                let ws_weak = workspace.downgrade();
+                let bg = cx.background_executor().clone();
+                let cmd_display = shell_cmd.clone();
+                cx.spawn(move |_, cx: &mut AsyncApp| {
+                    let cx = cx.clone();
+                    async move {
+                        let output = bg
+                            .spawn(async move {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    use std::os::windows::process::CommandExt;
+                                    let mut c = std::process::Command::new("cmd");
+                                    c.args(["/C", &shell_cmd]).creation_flags(0x08000000);
+                                    c.output().map_err(|e| e.to_string())
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    std::process::Command::new("sh")
+                                        .args(["-c", &shell_cmd])
+                                        .output()
+                                        .map_err(|e| e.to_string())
+                                }
+                            })
+                            .await;
+                        let _ = ws_weak.update(&mut cx.clone(), |w, cx| {
+                            match output {
+                                Ok(out) => {
+                                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                                    let did_insert = if let Some(editor) = w.editors.iter_mut().find(|e| e.id == target_editor_id) {
+                                        if editor.read_only {
+                                            w.vi_message = Some(("E21: Cannot make changes, 'readonly' is set".into(), true));
+                                            false
+                                        } else {
+                                            let (line, _) = editor.char_to_line_col(editor.cursor);
+                                            let insert_pos = if line + 1 < editor.line_count() {
+                                                editor.rope.line_to_char(line + 1)
+                                            } else {
+                                                editor.rope.len_chars()
+                                            };
+                                            let formatted = if !stdout.ends_with('\n') && !stdout.is_empty() {
+                                                format!("{}\n", stdout)
+                                            } else {
+                                                stdout.clone()
+                                            };
+                                            let lines = formatted.lines().count();
+                                            editor.insert(insert_pos, &formatted);
+                                            w.vi_message = Some((format!("!{} ({} lines)", cmd_display, lines), false));
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if did_insert {
+                                        w.ensure_active_editor_cursor_visible(false);
+                                        w.update_outline();
+                                    }
+                                }
+                                Err(e) => {
+                                    w.vi_message = Some((format!("E485: Command error: {}", e), true));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             zee_core::ExCommand::Shell(shell_cmd) => {
-                workspace.update(cx, |w, cx| {
-                    #[cfg(target_os = "windows")]
-                    let output = std::process::Command::new("cmd").args(["/C", &shell_cmd]).output();
-                    #[cfg(not(target_os = "windows"))]
-                    let output = std::process::Command::new("sh").args(["-c", &shell_cmd]).output();
-
-                    match output {
-                        Ok(out) => {
-                            let stdout = String::from_utf8_lossy(&out.stdout);
-                            let stderr = String::from_utf8_lossy(&out.stderr);
-                            let first_line = stdout.lines().next().or_else(|| stderr.lines().next()).unwrap_or("done");
-                            let is_err = !out.status.success();
-                            w.vi_message = Some((format!("!{}: {}", shell_cmd, first_line), is_err));
-                        }
-                        Err(e) => {
-                            w.vi_message = Some((format!("E485: Command execution failed: {}", e), true));
-                        }
+                let ws_weak = workspace.downgrade();
+                let bg = cx.background_executor().clone();
+                let cmd_display = shell_cmd.clone();
+                cx.spawn(move |_, cx: &mut AsyncApp| {
+                    let cx = cx.clone();
+                    async move {
+                        let output = bg
+                            .spawn(async move {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    use std::os::windows::process::CommandExt;
+                                    let mut c = std::process::Command::new("cmd");
+                                    c.args(["/C", &shell_cmd]).creation_flags(0x08000000);
+                                    c.output().map_err(|e| e.to_string())
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    std::process::Command::new("sh")
+                                        .args(["-c", &shell_cmd])
+                                        .output()
+                                        .map_err(|e| e.to_string())
+                                }
+                            })
+                            .await;
+                        let _ = ws_weak.update(&mut cx.clone(), |w, cx| {
+                            match output {
+                                Ok(out) => {
+                                    let stdout = String::from_utf8_lossy(&out.stdout);
+                                    let stderr = String::from_utf8_lossy(&out.stderr);
+                                    let first_line = stdout.lines().next().or_else(|| stderr.lines().next()).unwrap_or("done");
+                                    let is_err = !out.status.success();
+                                    w.vi_message = Some((format!("!{}: {}", cmd_display, first_line), is_err));
+                                }
+                                Err(e) => {
+                                    w.vi_message = Some((format!("E485: Command execution failed: {}", e), true));
+                                }
+                            }
+                            cx.notify();
+                        });
                     }
-                    cx.notify();
-                });
+                })
+                .detach();
             }
             zee_core::ExCommand::Global { pattern, invert, action } => {
                 workspace.update(cx, |w, cx| {
@@ -746,8 +859,24 @@ impl EditorView {
         let key = &normalized_key;
 
         // In vi mode (Normal or Visual), detect colon to enter command line
+        // unless a character-argument operator (`r`, `f`, `F`, `t`, `T`, `m`, `'`, `` ` ``) is waiting for `:` as its char argument.
+        let expecting_char_arg = self.pending_r
+            || self.pending_f
+            || self.pending_capital_f
+            || self.pending_t
+            || self.pending_capital_t
+            || self.pending_m
+            || self.pending_single_quote
+            || self.pending_backtick;
         let is_colon_trigger = key == ":" || (raw_key == ";" && shift) || raw_key == ":" || key == "：";
-        if vi_mode_enabled && current_vi_mode != Some(zee_core::ViMode::Insert) && self.workspace.read(cx).vi_cmd.is_none() && is_colon_trigger && !control && !cmd {
+        if vi_mode_enabled
+            && !expecting_char_arg
+            && current_vi_mode != Some(zee_core::ViMode::Insert)
+            && self.workspace.read(cx).vi_cmd.is_none()
+            && is_colon_trigger
+            && !control
+            && !cmd
+        {
             self.ignore_next_text_input = true;
             self.workspace.update(cx, |w, cx| {
                 w.vi_cmd = Some(":".into());
@@ -1017,6 +1146,25 @@ impl EditorView {
                 }
             }
 
+            // Vi Insert mode: handle Ctrl+[ (Escape alias) before the general Ctrl/Cmd early return.
+            if control
+                && !cmd
+                && key.as_str() == "["
+                && current_vi_mode == Some(zee_core::ViMode::Insert)
+            {
+                self.workspace.update(cx, |w, cx| {
+                    if let Some(editor) = w.active_editor_mut() {
+                        editor.vi_mode = zee_core::ViMode::Normal;
+                        editor.selection = None;
+                        editor.selection_anchor = None;
+                    }
+                    cx.notify();
+                });
+                self.preedit_text = None;
+                self.preedit_range = None;
+                return;
+            }
+
             // If other Cmd/Ctrl is pressed, key combinations are handled as shortcuts/actions
             if control || cmd {
                 return;
@@ -1180,7 +1328,7 @@ impl EditorView {
                 || (self.count > 0 && matches!(key, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
             {
                 if let Ok(digit) = key.parse::<usize>() {
-                    self.count = self.count.saturating_mul(10).saturating_add(digit);
+                    self.count = self.count.saturating_mul(10).saturating_add(digit).min(1_000_000);
                     return;
                 }
             }
@@ -1189,11 +1337,14 @@ impl EditorView {
         let has_count = self.count > 0;
         let count_val = if has_count { self.count } else { 1 };
         let repeat = if self.pending_d || self.pending_c || self.pending_y {
-            self.pending_op_count.max(1) * count_val
+            self.pending_op_count.max(1).saturating_mul(count_val).min(1_000_000)
         } else {
             count_val
         };
         self.count = 0;
+        if key != "g" {
+            self.pending_g = false;
+        }
 
         if self.pending_r {
             if key != "escape" && key.chars().count() == 1 {
@@ -1285,8 +1436,8 @@ impl EditorView {
                     }
                     cx.notify();
                 });
-                return;
             }
+            return;
         }
 
         if self.pending_unindent {
@@ -1300,8 +1451,8 @@ impl EditorView {
                     }
                     cx.notify();
                 });
-                return;
             }
+            return;
         }
 
         if self.pending_d {
@@ -1320,7 +1471,7 @@ impl EditorView {
                         "d" => {
                             let (line, _) = editor.char_to_line_col(editor.cursor);
                             let line_start = editor.rope.line_to_char(line);
-                            let target_end_line = (line + repeat).min(editor.rope.len_lines());
+                            let target_end_line = line.saturating_add(repeat).min(editor.rope.len_lines());
                             let next_line_start = if target_end_line < editor.rope.len_lines() {
                                 editor.rope.line_to_char(target_end_line)
                             } else {
@@ -1447,9 +1598,8 @@ impl EditorView {
             }
             self.pending_d = false;
             self.pending_op_count = 0;
-            if handled {
-                return;
-            }
+            let _ = handled;
+            return;
         }
 
         if self.pending_c {
@@ -1580,8 +1730,8 @@ impl EditorView {
             self.pending_op_count = 0;
             if handled {
                 self.ignore_next_text_input = true;
-                return;
             }
+            return;
         }
 
         if self.pending_y {
@@ -1703,9 +1853,8 @@ impl EditorView {
             }
             self.pending_y = false;
             self.pending_op_count = 0;
-            if handled {
-                return;
-            }
+            let _ = handled;
+            return;
         }
 
         match key {
@@ -1838,7 +1987,7 @@ impl EditorView {
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
                         let offset = repeat.saturating_sub(1);
-                        let target_line = (editor.scroll_row + offset).min(editor.line_count().saturating_sub(1));
+                        let target_line = editor.scroll_row.saturating_add(offset).min(editor.line_count().saturating_sub(1));
                         let line_str = editor.rope.line(target_line).to_string();
                         let indent = line_str.chars().take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r').count();
                         editor.cursor = editor.line_col_to_char(target_line, indent);
@@ -2220,6 +2369,7 @@ impl EditorView {
             }
             "r" => {
                 self.pending_r = true;
+                self.ignore_next_text_input = true;
             }
             "s" => {
                 self.ignore_next_text_input = true;
@@ -2643,11 +2793,15 @@ impl EditorView {
 
         let current_mode = self.workspace.read(cx).active_editor().map(|e| e.vi_mode);
         let is_block = current_mode == Some(zee_core::ViMode::VisualBlock);
+        if key != "g" {
+            self.pending_g = false;
+        }
 
         match key {
             "escape" => {
                 self.pending_single_quote = false;
                 self.pending_backtick = false;
+                self.pending_g = false;
                 self.workspace.update(cx, |w, cx| {
                     if let Some(editor) = w.active_editor_mut() {
                         editor.vi_mode = zee_core::ViMode::Normal;
@@ -3023,6 +3177,8 @@ impl EditorView {
                             let target_col = anchor_col.min(cursor_col);
                             editor.cursor = editor.line_col_to_char(target_line, target_col);
                         }
+                        editor.selection = None;
+                        editor.selection_anchor = None;
                         editor.vi_mode = zee_core::ViMode::Insert;
                     }
                     cx.notify();
@@ -3039,6 +3195,8 @@ impl EditorView {
                             let target_col = anchor_col.max(cursor_col) + 1;
                             editor.cursor = editor.line_col_to_char(target_line, target_col);
                         }
+                        editor.selection = None;
+                        editor.selection_anchor = None;
                         editor.vi_mode = zee_core::ViMode::Insert;
                     }
                     cx.notify();
@@ -3049,11 +3207,8 @@ impl EditorView {
                     let expand_tab = w.config.expand_tab;
                     let tab_size = w.config.tab_size;
                     if let Some(editor) = w.active_editor_mut() {
-                        if let Some(range) = editor.selection.clone() {
-                            let start_line = editor.rope.char_to_line(range.start);
-                            let end_line = editor.rope.char_to_line(range.end.saturating_sub(1));
-                            editor.indent_range(start_line, end_line, expand_tab, tab_size);
-                        }
+                        let (start_line, end_line) = editor.selected_line_bounds();
+                        editor.indent_range(start_line, end_line, expand_tab, tab_size);
                         editor.selection = None;
                         editor.selection_anchor = None;
                         editor.vi_mode = zee_core::ViMode::Normal;
@@ -3065,11 +3220,8 @@ impl EditorView {
                 self.workspace.update(cx, |w, cx| {
                     let tab_size = w.config.tab_size;
                     if let Some(editor) = w.active_editor_mut() {
-                        if let Some(range) = editor.selection.clone() {
-                            let start_line = editor.rope.char_to_line(range.start);
-                            let end_line = editor.rope.char_to_line(range.end.saturating_sub(1));
-                            editor.unindent_range(start_line, end_line, tab_size);
-                        }
+                        let (start_line, end_line) = editor.selected_line_bounds();
+                        editor.unindent_range(start_line, end_line, tab_size);
                         editor.selection = None;
                         editor.selection_anchor = None;
                         editor.vi_mode = zee_core::ViMode::Normal;
@@ -3408,8 +3560,24 @@ impl EditorView {
         if let Some(bounds) = self.last_bounds {
             let scrollbar_left = bounds.origin.x + bounds.size.width - px(14.0);
             if event.position.x >= scrollbar_left && event.position.x <= bounds.origin.x + bounds.size.width {
-                self.handle_scrollbar_mouse_down(event, window, cx);
-                return;
+                let has_scrollbar = {
+                    let ws = self.workspace.read(cx);
+                    ws.active_editor()
+                        .map(|ed| {
+                            self.max_scroll_row(
+                                ed,
+                                ws.config.line_height,
+                                ws.config.word_wrap,
+                                ws.config.tab_size,
+                                window.viewport_size().height,
+                            ) > 0
+                        })
+                        .unwrap_or(false)
+                };
+                if has_scrollbar {
+                    self.handle_scrollbar_mouse_down(event, window, cx);
+                    return;
+                }
             }
         }
 
@@ -3441,6 +3609,7 @@ impl EditorView {
         });
         let is_gutter_click = event.position.x >= editor_left && event.position.x < (editor_left + gutter_width);
 
+        let mut new_drag_mode = DragSelectionMode::Char;
         self.workspace.update(cx, |w, cx| {
             let vi_mode_enabled = w.config.vi_mode;
             let editor = match w.active_editor_mut() {
@@ -3450,6 +3619,9 @@ impl EditorView {
             if is_gutter_click {
                 let (line, _) = editor.char_to_line_col(char_pos);
                 editor.select_line(line);
+                if let Some(range) = editor.selection.clone() {
+                    new_drag_mode = DragSelectionMode::Line(range);
+                }
             } else if event.modifiers.alt {
                 // Alt + Drag: Visual Block (Rectangular) selection
                 editor.vi_mode = zee_core::ViMode::VisualBlock;
@@ -3473,10 +3645,18 @@ impl EditorView {
                             editor.selection_anchor = Some(char_pos);
                         }
                     }
-                    2 => editor.select_word(char_pos),
+                    2 => {
+                        editor.select_word(char_pos);
+                        if let Some(range) = editor.selection.clone() {
+                            new_drag_mode = DragSelectionMode::Word(range);
+                        }
+                    }
                     3 => {
                         let (line, _) = editor.char_to_line_col(char_pos);
                         editor.select_line(line);
+                        if let Some(range) = editor.selection.clone() {
+                            new_drag_mode = DragSelectionMode::Line(range);
+                        }
                     }
                     _ => {
                         editor.cursor = char_pos;
@@ -3487,9 +3667,16 @@ impl EditorView {
             }
             cx.notify();
         });
+        self.drag_selection_mode = new_drag_mode;
     }
 
     fn handle_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.scrollbar_drag = None;
+            self.is_mouse_down = false;
+            self.drag_selection_mode = DragSelectionMode::Char;
+            return;
+        }
         if self.workspace.read(cx).modal_open {
             return;
         }
@@ -3536,7 +3723,7 @@ impl EditorView {
             return;
         }
 
-        if self.is_mouse_down || event.pressed_button == Some(MouseButton::Left) {
+        if self.is_mouse_down && event.pressed_button == Some(MouseButton::Left) {
             let tab_bar_height = px(36.0);
             #[cfg(not(target_os = "macos"))]
             let menu_bar_height = px(28.0);
@@ -3546,6 +3733,7 @@ impl EditorView {
             let viewport_height = window.viewport_size().height;
 
             let char_pos = self.mouse_pos_to_char_pos(event.position, window, cx);
+            let drag_mode = self.drag_selection_mode.clone();
             self.workspace.update(cx, |w, cx| {
                 let line_height = w.config.line_height;
                 let word_wrap = w.config.word_wrap;
@@ -3564,26 +3752,65 @@ impl EditorView {
                     editor.scroll_row += 1;
                 }
 
-                if editor.selection_anchor.is_none() {
-                    editor.selection_anchor = Some(editor.cursor);
+                match drag_mode {
+                    DragSelectionMode::Char => {
+                        if editor.selection_anchor.is_none() {
+                            editor.selection_anchor = Some(editor.cursor);
+                        }
+                        editor.cursor = char_pos;
+                        editor.update_selection();
+                    }
+                    DragSelectionMode::Word(anchor_range) => {
+                        editor.select_word(char_pos);
+                        let cur_range = editor.selection.clone().unwrap_or(char_pos..char_pos);
+                        let start = anchor_range.start.min(cur_range.start);
+                        let end = anchor_range.end.max(cur_range.end);
+                        if cur_range.start < anchor_range.start {
+                            editor.selection_anchor = Some(end);
+                            editor.cursor = start;
+                        } else {
+                            editor.selection_anchor = Some(start);
+                            editor.cursor = end;
+                        }
+                        editor.selection = if start < end { Some(start..end) } else { None };
+                    }
+                    DragSelectionMode::Line(anchor_range) => {
+                        let (line, _) = editor.char_to_line_col(char_pos);
+                        let line_start = editor.rope.line_to_char(line);
+                        let line_end = if line + 1 < editor.line_count() {
+                            editor.rope.line_to_char(line + 1)
+                        } else {
+                            editor.rope.len_chars()
+                        };
+                        let start = anchor_range.start.min(line_start);
+                        let end = anchor_range.end.max(line_end);
+                        if line_start < anchor_range.start {
+                            editor.selection_anchor = Some(end);
+                            editor.cursor = start;
+                        } else {
+                            editor.selection_anchor = Some(start);
+                            editor.cursor = end;
+                        }
+                        editor.selection = if start < end { Some(start..end) } else { None };
+                    }
                 }
-                editor.cursor = char_pos;
-                editor.update_selection();
                 cx.notify();
             });
         }
     }
 
     fn handle_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let was_scrollbar_drag = self.scrollbar_drag.take().is_some();
+        self.is_mouse_down = false;
+        self.drag_selection_mode = DragSelectionMode::Char;
         if self.workspace.read(cx).modal_open {
-            return;
-        }
-        if self.scrollbar_drag.is_some() {
-            self.scrollbar_drag = None;
             cx.notify();
             return;
         }
-        self.is_mouse_down = false;
+        if was_scrollbar_drag {
+            cx.notify();
+            return;
+        }
         self.workspace.update(cx, |w, cx| {
             let vi_mode_enabled = w.config.vi_mode;
             if let Some(editor) = w.active_editor_mut() {
@@ -3641,7 +3868,13 @@ impl EditorView {
                 ).len().max(1);
                 total_vrows += vrows;
                 if total_vrows >= visible_lines {
-                    target_line = l;
+                    // If adding line `l` overshoots `visible_lines`, start at `l + 1` so
+                    // the bottom visual rows of the final wrapped line remain reachable.
+                    target_line = if total_vrows > visible_lines && l + 1 < line_count {
+                        l + 1
+                    } else {
+                        l
+                    };
                     break;
                 }
             }
@@ -3870,6 +4103,43 @@ impl EntityInputHandler for EditorView {
             self.preedit_text = None;
             self.preedit_range = None;
             cx.notify();
+            return;
+        }
+
+        if vi_mode_enabled && is_normal_or_visual && self.pending_r {
+            self.pending_r = false;
+            self.preedit_range = None;
+            self.preedit_text = None;
+            if !text.is_empty() {
+                self.workspace.update(cx, |w, cx| {
+                    let did_edit = if let Some(editor) = w.active_editor_mut() {
+                        if !editor.read_only && editor.cursor < editor.rope.len_chars() {
+                            let (line, col) = editor.char_to_line_col(editor.cursor);
+                            let max_col = editor.get_line_max_col(line);
+                            if col < max_col {
+                                let pos = editor.cursor;
+                                editor.with_undo_group(|ed| {
+                                    ed.delete(pos..pos + 1);
+                                    ed.insert(pos, text);
+                                });
+                                editor.cursor = pos;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if did_edit {
+                        w.ensure_active_editor_cursor_visible(false);
+                        w.update_outline();
+                    }
+                    cx.notify();
+                });
+            }
             return;
         }
 
@@ -4508,7 +4778,7 @@ impl EditorView {
             window.viewport_size().height,
         );
 
-        if max_scroll_row == 0 || line_count <= visible_lines as usize {
+        if max_scroll_row == 0 {
             return div().w_0().h_0().into_any_element();
         }
 

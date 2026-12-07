@@ -1623,10 +1623,10 @@ mod tests {
             "macOS standard release must build GUI (zeeg)"
         );
         assert!(
-            !macos_section.contains("zee-tui")
-                && !macos_section.contains("zee-cli-")
-                && !macos_section.contains("CLI_ARCHIVE_NAME"),
-            "CRITICAL REGRESSION: macOS standard release must be GUI only (no zee-tui / CLI zip)"
+            macos_section.contains("-p zee-tui --bin zee")
+                && macos_section.contains("zee-cli-")
+                && macos_section.contains("CLI_ARCHIVE_NAME"),
+            "macOS standard release must also build and package CLI (zee-cli-*-macos-arm64.zip) for Homebrew & CLI self-update"
         );
 
         assert!(

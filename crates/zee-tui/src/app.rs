@@ -442,6 +442,17 @@ impl App {
         }
     }
 
+    /// Returns true when the active theme uses a light editor background (e.g. Light,
+    /// Catppuccin Latte, Solarized Light) rather than the terminal's own background.
+    /// On terminals that ignore OSC 12 (such as macOS Terminal.app or tmux), a dark
+    /// terminal profile's light hardware cursor becomes nearly invisible on light themes,
+    /// so we render a high-contrast software cursor cell using `theme.editor.cursor`
+    /// (matching the GUI) and hide the hardware cursor while keeping `MoveTo` for IME.
+    fn uses_software_insert_cursor(&self) -> bool {
+        self.theme.meta.name != "Terminal Default"
+            && Self::is_light_color(self.theme.editor.background)
+    }
+
     fn get_token_color(&self, token: zee_core::syntax::TokenType) -> Color {
         let theme = &self.theme;
         let color = match token {
@@ -6319,6 +6330,102 @@ impl App {
             dialog.render(&mut self.renderer, &self.theme, x, y, dw, dh);
         }
 
+        // Pre-compute panel/dialog text-input cursor position so light themes can paint a
+        // high-contrast software cursor cell before presenting the frame.
+        let panel_cursor_pos = if self.active_menu.is_none()
+            && !self.is_vi_cmd_mode
+            && self.focus == Focus::Panel
+            && self.current_dialog.is_none()
+        {
+            let (px, py, _pw, _ph) = self.layout.panel_bounds();
+            let find_label = format!("{}: ", self.i18n.get("panel.find"));
+            let rep_label = format!("{}: ", self.i18n.get("panel.replace"));
+            let find_label_w: u16 = find_label.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+            let rep_label_w: u16 = rep_label.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+            let label_w = find_label_w.max(rep_label_w);
+            let input_x = px + 1 + label_w;
+            let cursor_x = match self.find_panel.focused_field {
+                PanelField::FindInput => {
+                    let text_w: u16 = self.find_panel.find_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                    input_x + text_w.min(30)
+                }
+                PanelField::ReplaceInput => {
+                    let text_w: u16 = self.find_panel.replace_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                    input_x + text_w.min(30)
+                }
+                _ => 0,
+            };
+            let cursor_y = match self.find_panel.focused_field {
+                PanelField::ReplaceInput => py + 1,
+                _ => py,
+            };
+            if cursor_x > 0 && cursor_x < self.width && cursor_y < self.height {
+                Some((cursor_x, cursor_y))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let dialog_cursor_pos = if self.active_menu.is_none()
+            && !self.is_vi_cmd_mode
+            && (self.focus == Focus::Dialog || self.current_dialog.is_some())
+        {
+            self.current_dialog.as_ref().and_then(|dialog| {
+                dialog.cursor_pos().map(|(dx, dy)| {
+                    let (x, y, dw, dh) = self.layout.dialog_bounds(dialog.dimensions());
+                    let cx = x.saturating_add(dx)
+                        .min(x.saturating_add(dw.saturating_sub(2)))
+                        .min(self.width.saturating_sub(1));
+                    let cy = y.saturating_add(dy)
+                        .min(y.saturating_add(dh.saturating_sub(1)))
+                        .min(self.height.saturating_sub(1));
+                    (cx, cy)
+                })
+            })
+        } else {
+            None
+        };
+
+        let use_light_panel_cursor = self.theme.meta.name != "Terminal Default"
+            && Self::is_light_color(self.theme.ui.panel_bg);
+        if let Some((cx, cy)) = panel_cursor_pos {
+            if use_light_panel_cursor && cx < self.width && cy < self.height {
+                let existing = self.renderer.get_cell(cx, cy).clone();
+                self.renderer.set_cell(
+                    cx,
+                    cy,
+                    Cell {
+                        ch: existing.ch,
+                        bg: self.to_ct_color(self.theme.editor.cursor),
+                        fg: self.to_ct_color(self.theme.ui.panel_bg),
+                        width: existing.width.max(1),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        let use_light_dialog_cursor = self.theme.meta.name != "Terminal Default"
+            && Self::is_light_color(self.theme.ui.dialog_bg);
+        if let Some((cx, cy)) = dialog_cursor_pos {
+            if use_light_dialog_cursor && cx < self.width && cy < self.height {
+                let existing = self.renderer.get_cell(cx, cy).clone();
+                self.renderer.set_cell(
+                    cx,
+                    cy,
+                    Cell {
+                        ch: existing.ch,
+                        bg: self.to_ct_color(self.theme.editor.cursor),
+                        fg: self.to_ct_color(self.theme.ui.dialog_bg),
+                        width: existing.width.max(1),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
         self.renderer.present(writer)?;
 
         // Move terminal cursor to the logical cursor position for IME
@@ -6352,13 +6459,22 @@ impl App {
                     if is_insert_mode {
                         let (cr, cg, cb) = self.theme.editor.cursor.to_rgb_tuple();
                         write!(writer, "\x1b]12;#{:02x}{:02x}{:02x}\x07", cr, cg, cb)?;
-                        let style = if self.is_ime_active() {
-                            crossterm::cursor::SetCursorStyle::BlinkingUnderScore
+                        if self.uses_software_insert_cursor() {
+                            // Light theme software cursor is already rendered into the cell buffer
+                            // using theme.editor.cursor (or ime_cursor_fg when IME is active); hide
+                            // the terminal's hardware cursor so dark terminal profiles (e.g. macOS
+                            // Terminal.app ignoring OSC 12) cannot wash it out, while keeping MoveTo
+                            // positioned for IME candidate windows.
+                            execute!(writer, cursor::Hide, cursor::MoveTo(rx, ry))?;
                         } else {
-                            crossterm::cursor::SetCursorStyle::BlinkingBar
-                        };
-                        execute!(writer, style)?;
-                        execute!(writer, cursor::Show, cursor::MoveTo(rx, ry))?;
+                            let style = if self.is_ime_active() {
+                                crossterm::cursor::SetCursorStyle::BlinkingUnderScore
+                            } else {
+                                crossterm::cursor::SetCursorStyle::BlinkingBar
+                            };
+                            execute!(writer, style)?;
+                            execute!(writer, cursor::Show, cursor::MoveTo(rx, ry))?;
+                        }
                     } else {
                         // In Vi Normal/Visual mode, a high-contrast software block cursor is already
                         // rendered into the cell buffer using theme.editor.vi_command_cursor(); hide the terminal's
@@ -6371,47 +6487,25 @@ impl App {
                     execute!(writer, cursor::Hide, cursor::MoveTo(0, 0))?;
                 }
             } else if self.focus == Focus::Panel && self.current_dialog.is_none() {
-                // Focus hardware cursor on find panel input
-                let (px, py, _pw, _ph) = self.layout.panel_bounds();
-                let find_label = format!("{}: ", self.i18n.get("panel.find"));
-                let rep_label = format!("{}: ", self.i18n.get("panel.replace"));
-                let find_label_w: u16 = find_label.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-                let rep_label_w: u16 = rep_label.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-                let label_w = find_label_w.max(rep_label_w);
-                let input_x = px + 1 + label_w;
-                let cursor_x = match self.find_panel.focused_field {
-                    PanelField::FindInput => {
-                        let text_w: u16 = self.find_panel.find_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-                        input_x + text_w.min(30)
-                    },
-                    PanelField::ReplaceInput => {
-                        let text_w: u16 = self.find_panel.replace_text.chars().map(|c| c.width().unwrap_or(0) as u16).sum();
-                        input_x + text_w.min(30)
-                    },
-                    _ => 0,
-                };
-                let cursor_y = match self.find_panel.focused_field {
-                    PanelField::ReplaceInput => py + 1,
-                    _ => py,
-                };
-                if cursor_x > 0 {
-                    execute!(writer, cursor::Show, cursor::MoveTo(cursor_x, cursor_y))?;
+                if let Some((cursor_x, cursor_y)) = panel_cursor_pos {
+                    let (cr, cg, cb) = self.theme.editor.cursor.to_rgb_tuple();
+                    write!(writer, "\x1b]12;#{:02x}{:02x}{:02x}\x07", cr, cg, cb)?;
+                    if use_light_panel_cursor {
+                        execute!(writer, cursor::Hide, cursor::MoveTo(cursor_x, cursor_y))?;
+                    } else {
+                        execute!(writer, cursor::Show, cursor::MoveTo(cursor_x, cursor_y))?;
+                    }
                 } else {
                     execute!(writer, cursor::Hide, cursor::MoveTo(0, 0))?;
                 }
             } else if self.focus == Focus::Dialog || self.current_dialog.is_some() {
-                if let Some(ref dialog) = self.current_dialog {
-                    if let Some((dx, dy)) = dialog.cursor_pos() {
-                        let (x, y, dw, dh) = self.layout.dialog_bounds(dialog.dimensions());
-                        let cx = x.saturating_add(dx)
-                            .min(x.saturating_add(dw.saturating_sub(2)))
-                            .min(self.width.saturating_sub(1));
-                        let cy = y.saturating_add(dy)
-                            .min(y.saturating_add(dh.saturating_sub(1)))
-                            .min(self.height.saturating_sub(1));
-                        execute!(writer, cursor::Show, cursor::MoveTo(cx, cy))?;
+                if let Some((cx, cy)) = dialog_cursor_pos {
+                    let (cr, cg, cb) = self.theme.editor.cursor.to_rgb_tuple();
+                    write!(writer, "\x1b]12;#{:02x}{:02x}{:02x}\x07", cr, cg, cb)?;
+                    if use_light_dialog_cursor {
+                        execute!(writer, cursor::Hide, cursor::MoveTo(cx, cy))?;
                     } else {
-                        execute!(writer, cursor::Hide, cursor::MoveTo(0, 0))?;
+                        execute!(writer, cursor::Show, cursor::MoveTo(cx, cy))?;
                     }
                 } else {
                     execute!(writer, cursor::Hide, cursor::MoveTo(0, 0))?;
@@ -6892,15 +6986,22 @@ impl App {
         }
 
         let is_find_focused = self.find_panel.focused_field == PanelField::FindInput;
-        let input_bg = if is_find_focused { focused_bg } else { normal_bg };
-        let input_fg = if is_find_focused { focused_fg } else { normal_fg };
-
-        // Error color if no matches
         let buffer = &self.buffers[self.active_buffer];
-        let input_fg = if !self.find_panel.find_text.is_empty() && buffer.find_results.is_empty() {
-            error_fg
+        let has_no_match = !self.find_panel.find_text.is_empty() && buffer.find_results.is_empty();
+        let (input_bg, input_fg) = if has_no_match {
+            if is_find_focused {
+                // High-contrast crimson bg + white fg avoids red-on-blue clashing on Dark/Tokyo Night/Terminal Default
+                (
+                    self.to_ct_color(zee_core::theme::Color::Rgb(185, 28, 28)),
+                    self.to_ct_color(zee_core::theme::Color::Rgb(255, 255, 255)),
+                )
+            } else {
+                (normal_bg, error_fg)
+            }
+        } else if is_find_focused {
+            (focused_bg, focused_fg)
         } else {
-            input_fg
+            (normal_bg, normal_fg)
         };
 
         for dx in 0..input_w {
@@ -7134,12 +7235,14 @@ impl App {
         let gutter_fg = self.to_ct_color(self.theme.editor.line_number);
         let selection_bg = self.to_ct_color(self.theme.editor.selection);
         let selection_fg = editor_fg;
+        let insert_cursor_bg = self.to_ct_color(self.theme.editor.cursor);
         let cursor_bg = self.to_ct_color(self.theme.editor.vi_command_cursor());
         let cursor_fg = if editor_bg == Color::Reset {
             Color::AnsiValue(234)
         } else {
             editor_bg
         };
+        let use_software_insert_cursor = self.uses_software_insert_cursor();
         let ime_cursor_fg = if Self::is_light_color(self.theme.editor.background) {
             self.to_ct_color(zee_core::theme::Color::Rgb(194, 65, 12))
         } else {
@@ -7277,6 +7380,7 @@ impl App {
                             true
                         };
                         let is_cursor_cell = char_idx == buffer.cursor && focus == Focus::Editor;
+                        let is_software_block = !is_insert_mode || use_software_insert_cursor;
 
                         let mut cell_underline = false;
                         if is_cursor_cell {
@@ -7286,14 +7390,25 @@ impl App {
                                 fg = cursor_fg;
                             } else if is_ime_active {
                                 cell_underline = true;
+                                if use_software_insert_cursor {
+                                    bg = ime_cursor_fg;
+                                    fg = cursor_fg;
+                                }
+                            } else if use_software_insert_cursor {
+                                bg = insert_cursor_bg;
+                                fg = cursor_fg;
+                                if self.config.vi_mode {
+                                    cell_underline = true;
+                                }
                             }
                         }
 
                         if c == '\t' {
                             for dx in 0..char_w {
                                 if visual_x + dx < ew {
-                                    let cell_bg = if is_cursor_cell && !is_insert_mode && dx > 0 { line_bg } else { bg };
-                                    renderer.set_cell(ex + visual_x + dx, ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_underline, bold: cell_bold, ..Default::default() });
+                                    let cell_bg = if is_cursor_cell && is_software_block && dx > 0 { line_bg } else { bg };
+                                    let cell_ul = if is_cursor_cell && is_software_block && dx > 0 { false } else { cell_underline };
+                                    renderer.set_cell(ex + visual_x + dx, ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_ul, bold: cell_bold, ..Default::default() });
                                 }
                             }
                         } else if c != '\n' && c != '\r' {
@@ -7311,6 +7426,9 @@ impl App {
                                         renderer.set_cell(ex + visual_x, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
                                         visual_x += 1;
                                     }
+                                } else if use_software_insert_cursor {
+                                    renderer.set_cell(rx, ry, Cell { ch: ' ', bg: insert_cursor_bg, fg: cursor_fg, width: 1, underline: self.config.vi_mode, ..Default::default() });
+                                    visual_x += 1;
                                 } else if bg != line_bg {
                                     renderer.set_cell(rx, ry, Cell { ch: ' ', bg, fg, width: 1, ..Default::default() });
                                     visual_x += 1;
@@ -7354,6 +7472,9 @@ impl App {
                                         renderer.set_cell(ex + visual_x, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, width: 1, underline: true, ..Default::default() });
                                         visual_x += 1;
                                     }
+                                } else if use_software_insert_cursor {
+                                    renderer.set_cell(ex + visual_x, ry, Cell { ch: ' ', bg: insert_cursor_bg, fg: cursor_fg, width: 1, underline: self.config.vi_mode, ..Default::default() });
+                                    visual_x += 1;
                                 }
                             } else if has_newline_at_end {
                                 let in_sel = if buffer.vi_mode == zee_core::ViMode::VisualBlock {
@@ -7511,6 +7632,7 @@ impl App {
                             true
                         };
                         let is_cursor_cell = char_idx == buffer.cursor && focus == Focus::Editor;
+                        let is_software_block = !is_insert_mode || use_software_insert_cursor;
 
                         let mut cell_underline = false;
                         if is_cursor_cell {
@@ -7520,6 +7642,16 @@ impl App {
                                 fg = cursor_fg;
                             } else if is_ime_active {
                                 cell_underline = true;
+                                if use_software_insert_cursor {
+                                    bg = ime_cursor_fg;
+                                    fg = cursor_fg;
+                                }
+                            } else if use_software_insert_cursor {
+                                bg = insert_cursor_bg;
+                                fg = cursor_fg;
+                                if self.config.vi_mode {
+                                    cell_underline = true;
+                                }
                             }
                         }
 
@@ -7527,8 +7659,9 @@ impl App {
                             for dx in 0..char_w {
                                 let vx = visual_x + dx;
                                 if vx >= scroll_col && vx < scroll_col + ew_usize {
-                                    let cell_bg = if is_cursor_cell && !is_insert_mode && dx > 0 { line_bg } else { bg };
-                                    renderer.set_cell(ex + (vx - scroll_col) as u16, ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_underline, bold: cell_bold, ..Default::default() });
+                                    let cell_bg = if is_cursor_cell && is_software_block && dx > 0 { line_bg } else { bg };
+                                    let cell_ul = if is_cursor_cell && is_software_block && dx > 0 { false } else { cell_underline };
+                                    renderer.set_cell(ex + (vx - scroll_col) as u16, ry, Cell { ch: ' ', bg: cell_bg, fg, width: 1, underline: cell_ul, bold: cell_bold, ..Default::default() });
                                 }
                             }
                         } else if c != '\n' && c != '\r' {
@@ -7547,6 +7680,9 @@ impl App {
                                         renderer.set_cell(rx + 1, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
                                         visual_x += 1;
                                     }
+                                } else if use_software_insert_cursor {
+                                    renderer.set_cell(rx, ry, Cell { ch: ' ', bg: insert_cursor_bg, fg: cursor_fg, underline: self.config.vi_mode, ..Default::default() });
+                                    visual_x += 1;
                                 } else if bg != line_bg {
                                     renderer.set_cell(rx, ry, Cell { ch: ' ', bg, fg, ..Default::default() });
                                     visual_x += 1;
@@ -7589,6 +7725,9 @@ impl App {
                                      renderer.set_cell(rx + 1, ry, Cell { ch: '_', bg: line_bg, fg: ime_cursor_fg, underline: true, ..Default::default() });
                                      visual_x += 1;
                                  }
+                             } else if use_software_insert_cursor {
+                                 renderer.set_cell(rx, ry, Cell { ch: ' ', bg: insert_cursor_bg, fg: cursor_fg, underline: self.config.vi_mode, ..Default::default() });
+                                 visual_x += 1;
                              } else {
                                  visual_x += 1;
                              }
@@ -7962,6 +8101,8 @@ mod tests {
 
         // Switch to Light theme to verify theme heading1 and link colors
         app.perform_action(Action::SetTheme("light".to_string()));
+        // Move cursor to EOF so the Light-theme software cursor does not sit on '# Header 1'
+        app.buffers[0].cursor = app.buffers[0].rope.len_chars();
         app.recompute_layout();
         app.render_editor();
 
@@ -9812,8 +9953,21 @@ mod tests {
 
     #[test]
     fn test_vi_mode_cursor_rendering_modes() {
+        struct SshGuard(Option<String>);
+        impl Drop for SshGuard {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.0 {
+                    unsafe { std::env::set_var("SSH_CONNECTION", v); }
+                } else {
+                    unsafe { std::env::remove_var("SSH_CONNECTION"); }
+                }
+            }
+        }
         let _ssh_guard = SSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ssh_env = SshGuard(std::env::var("SSH_CONNECTION").ok());
+        unsafe { std::env::set_var("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22"); }
         let mut app = App::new(vec![]).expect("Failed to init App");
+        app.adaptive_ime_active = false;
         app.width = 100;
         app.height = 30;
         app.renderer.resize(100, 30);
@@ -9872,18 +10026,419 @@ mod tests {
                 );
             }
 
-            // 2. Insert Mode: cursor cell should NOT be block inverted, and hardware cursor should be shown with Insert mode OSC 12 color
+            // 2. Insert Mode:
+            // - On light themes, a high-contrast software cursor cell using theme.editor.cursor
+            //   (distinct from vi_command_cursor()) + underline is rendered and hardware cursor is hidden
+            //   so dark terminal profiles ignoring OSC 12 (e.g. macOS Terminal.app) never wash it out.
+            // - On dark themes / Terminal Default, hardware bar/underscore cursor is shown with OSC 12.
             app.buffers[app.active_buffer].cursor = 0;
             app.buffers[app.active_buffer].vi_mode = zee_core::ViMode::Insert;
             let mut out = Vec::new();
             app.render_to_writer(&mut out).expect("render_to_writer failed");
             let insert_cell = app.renderer.get_cell(ex, ey);
-            assert_ne!(insert_cell.bg, normal_cursor_color, "Insert mode in theme '{}' should keep regular line background", theme.meta.name);
-            assert_ne!(insert_cell.fg, expected_cursor_fg, "Insert mode in theme '{}' should keep regular text foreground", theme.meta.name);
             let out_str = String::from_utf8_lossy(&out);
             assert!(out_str.contains(&insert_osc12), "Insert mode in theme '{}' should emit OSC 12 for insert cursor color", theme.meta.name);
-            assert!(out_str.contains("\x1b[?25h"), "Insert mode in theme '{}' should show hardware bar/underscore cursor", theme.meta.name);
+            assert_ne!(insert_cell.bg, normal_cursor_color, "Insert mode in theme '{}' must stay visually distinct from Vi Normal block color", theme.meta.name);
+            if app.uses_software_insert_cursor() {
+                assert_eq!(insert_cell.bg, insert_cursor_color, "Insert mode in light theme '{}' should render software cursor with theme.editor.cursor", theme.meta.name);
+                assert_eq!(insert_cell.fg, expected_cursor_fg, "Insert mode in light theme '{}' should invert foreground against theme.editor.cursor", theme.meta.name);
+                assert!(insert_cell.underline, "Vi Insert mode in light theme '{}' should underline cursor cell to further distinguish from Normal mode", theme.meta.name);
+                assert!(
+                    out_str.ends_with("\x1b[?25l") || out_str.contains("\x1b[?25l\x1b["),
+                    "Insert mode in light theme '{}' should hide hardware cursor so dark terminal profiles cannot obscure software cursor",
+                    theme.meta.name
+                );
+            } else {
+                assert_ne!(insert_cell.fg, expected_cursor_fg, "Insert mode in dark theme '{}' should keep regular text foreground", theme.meta.name);
+                assert!(out_str.contains("\x1b[?25h"), "Insert mode in dark theme '{}' should show hardware bar/underscore cursor", theme.meta.name);
+            }
         }
+    }
+
+    #[test]
+    fn test_light_themes_software_cursor_in_editor_panel_and_dialogs() {
+        struct SshGuard(Option<String>);
+        impl Drop for SshGuard {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.0 {
+                    unsafe { std::env::set_var("SSH_CONNECTION", v); }
+                } else {
+                    unsafe { std::env::remove_var("SSH_CONNECTION"); }
+                }
+            }
+        }
+        let _ssh_guard = SSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ssh_env = SshGuard(std::env::var("SSH_CONNECTION").ok());
+        unsafe { std::env::set_var("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22"); }
+        let light_themes: Vec<_> = zee_core::theme::Theme::builtins()
+            .into_iter()
+            .filter(|t| t.meta.name != "Terminal Default" && App::is_light_color(t.editor.background))
+            .collect();
+        assert!(
+            light_themes.len() >= 3,
+            "Expected at least 3 built-in light themes (Light, Catppuccin Latte, Solarized Light)"
+        );
+
+        for word_wrap in [false, true] {
+            for theme in &light_themes {
+                let mut app = App::new(vec![]).expect("Failed to init App");
+                app.width = 100;
+                app.height = 30;
+                app.renderer.resize(100, 30);
+                app.config.word_wrap = word_wrap;
+                app.config.vi_mode = false;
+                app.theme = theme.clone();
+                app.recompute_layout();
+                app.focus = Focus::Editor;
+                app.active_menu = None;
+                app.adaptive_ime_active = false;
+                // Line 0: "\tAあ\n", Line 1: "\n", Line 2: "end"
+                app.buffers[0].insert(0, "\tAあ\n\nend");
+
+                let insert_cursor_bg = app.to_ct_color(theme.editor.cursor);
+                let editor_bg = app.to_ct_color(theme.editor.background);
+                let (ex, ey, _, _) = app.layout.editor_bounds();
+
+                // 1. Standard mode cursor on tab, ASCII, CJK, EOL, empty line, and EOF:
+                //    all must paint high-contrast software cursor using theme.editor.cursor + hide HW cursor.
+                let tab_w = app.config.tab_size as u16;
+                let cases = [
+                    (0usize, ex, ey, "tab"),
+                    (1usize, ex + tab_w, ey, "ASCII"),
+                    (2usize, ex + tab_w + 1, ey, "CJK"),
+                    (3usize, ex + tab_w + 3, ey, "EOL"),
+                    (4usize, ex, ey + 1, "empty line"),
+                    (8usize, ex + 3, ey + 2, "EOF"),
+                ];
+                for &(pos, rx, ry, label) in &cases {
+                    app.buffers[0].cursor = pos;
+                    let mut out = Vec::new();
+                    app.render_to_writer(&mut out).expect("render editor");
+                    let cell = app.renderer.get_cell(rx, ry);
+                    assert_eq!(
+                        cell.bg, insert_cursor_bg,
+                        "Light theme '{}' (wrap={}) standard cursor at {} must use theme.editor.cursor bg",
+                        theme.meta.name, word_wrap, label
+                    );
+                    assert_eq!(
+                        cell.fg, editor_bg,
+                        "Light theme '{}' (wrap={}) standard cursor at {} must invert fg to editor_bg",
+                        theme.meta.name, word_wrap, label
+                    );
+                    assert!(
+                        !cell.underline,
+                        "Standard mode (non-Vi, IME off) at {} in '{}' should not underline cursor cell",
+                        label, theme.meta.name
+                    );
+                    if label == "tab" && tab_w > 1 {
+                        assert_ne!(
+                            app.renderer.get_cell(rx + 1, ry).bg,
+                            insert_cursor_bg,
+                            "Tab software cursor must highlight only the first cell of the tab"
+                        );
+                    }
+                    let out_str = String::from_utf8_lossy(&out);
+                    assert!(
+                        out_str.ends_with("\x1b[?25l") || out_str.contains("\x1b[?25l\x1b["),
+                        "Light theme '{}' standard cursor must hide terminal hardware cursor",
+                        theme.meta.name
+                    );
+                }
+
+                // 1b. IME-active cursor over text on Light theme uses burnt-orange highlight + underline + hidden HW cursor
+                app.adaptive_ime_active = true;
+                app.buffers[0].cursor = 1; // 'A'
+                let mut out = Vec::new();
+                app.render_to_writer(&mut out).expect("render editor IME active");
+                let ime_cell = app.renderer.get_cell(ex + tab_w, ey);
+                let expected_ime_bg = app.to_ct_color(zee_core::theme::Color::Rgb(194, 65, 12));
+                assert_eq!(ime_cell.ch, 'A');
+                assert_eq!(ime_cell.bg, expected_ime_bg, "IME-active cursor on Light theme '{}' must highlight with burnt orange", theme.meta.name);
+                assert_eq!(ime_cell.fg, editor_bg, "IME-active cursor on Light theme '{}' must invert fg to editor_bg", theme.meta.name);
+                assert!(ime_cell.underline, "IME-active cursor on Light theme '{}' must set underline", theme.meta.name);
+                app.adaptive_ime_active = false;
+
+                // 2. Find panel input on Light theme renders software cursor cell and hides HW cursor
+                app.layout.panel_height = 2;
+                app.focus = Focus::Panel;
+                app.find_panel.focused_field = crate::widgets::find_panel::PanelField::FindInput;
+                app.find_panel.find_text = "abc".to_string();
+                app.recompute_layout();
+                let mut out = Vec::new();
+                app.render_to_writer(&mut out).expect("render panel");
+                let (px, py, _, _) = app.layout.panel_bounds();
+                let find_label_w: u16 = format!("{}: ", app.i18n.get("panel.find")).chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                let rep_label_w: u16 = format!("{}: ", app.i18n.get("panel.replace")).chars().map(|c| c.width().unwrap_or(0) as u16).sum();
+                let panel_cx = px + 1 + find_label_w.max(rep_label_w) + 3;
+                assert_eq!(
+                    app.renderer.get_cell(panel_cx, py).bg,
+                    insert_cursor_bg,
+                    "Light theme '{}' Find panel input must render software cursor with theme.editor.cursor",
+                    theme.meta.name
+                );
+                let out_str = String::from_utf8_lossy(&out);
+                assert!(
+                    out_str.ends_with("\x1b[?25l") || out_str.contains("\x1b[?25l\x1b["),
+                    "Light theme '{}' Find panel must hide terminal hardware cursor",
+                    theme.meta.name
+                );
+
+                // 3. Dialog text input (GoToLineDialog) on Light theme renders software cursor cell and hides HW cursor
+                app.layout.panel_height = 0;
+                let dlg = crate::widgets::dialog::GoToLineDialog::new(&app.i18n);
+                let dlg_dims = dlg.dimensions();
+                let (dx, dy) = dlg.cursor_pos().expect("GoToLineDialog cursor_pos");
+                app.current_dialog = Some(Box::new(dlg));
+                app.focus = Focus::Dialog;
+                app.recompute_layout();
+                let mut out = Vec::new();
+                app.render_to_writer(&mut out).expect("render dialog");
+                let (bx, by, _, _) = app.layout.dialog_bounds(dlg_dims);
+                assert_eq!(
+                    app.renderer.get_cell(bx + dx, by + dy).bg,
+                    insert_cursor_bg,
+                    "Light theme '{}' Dialog input must render software cursor with theme.editor.cursor",
+                    theme.meta.name
+                );
+                let out_str = String::from_utf8_lossy(&out);
+                assert!(
+                    out_str.ends_with("\x1b[?25l") || out_str.contains("\x1b[?25l\x1b["),
+                    "Light theme '{}' Dialog input must hide terminal hardware cursor",
+                    theme.meta.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_themes_full_ui_rendered_contrast_and_cursor_visibility_audit() {
+        struct EnvGuard {
+            ssh: Option<String>,
+            term_program: Option<String>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.ssh {
+                    Some(v) => unsafe { std::env::set_var("SSH_CONNECTION", v); },
+                    None => unsafe { std::env::remove_var("SSH_CONNECTION"); },
+                }
+                match &self.term_program {
+                    Some(v) => unsafe { std::env::set_var("TERM_PROGRAM", v); },
+                    None => unsafe { std::env::remove_var("TERM_PROGRAM"); },
+                }
+            }
+        }
+        let _lock = SSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard {
+            ssh: std::env::var("SSH_CONNECTION").ok(),
+            term_program: std::env::var("TERM_PROGRAM").ok(),
+        };
+        unsafe { std::env::set_var("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22"); }
+
+        let mut violations: Vec<String> = Vec::new();
+        let mut check_region_contrast = |app: &App,
+                                         label: &str,
+                                         theme_name: &str,
+                                         is_256: bool,
+                                         rx: u16,
+                                         ry: u16,
+                                         rw: u16,
+                                         rh: u16,
+                                         min_ratio: f64| {
+            let max_x = (rx + rw).min(app.width);
+            let max_y = (ry + rh).min(app.height);
+            let mut reported_for_region = false;
+            for y in ry..max_y {
+                for x in rx..max_x {
+                    let cell = app.renderer.get_cell(x, y);
+                    if cell.ch == ' '
+                        || cell.ch == '\0'
+                        || matches!(cell.ch, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╭' | '╮' | '╰' | '╯')
+                    {
+                        continue;
+                    }
+                    let fg_rgb = ct_color_to_rgb(cell.fg);
+                    let bg_rgb = if cell.bg == crossterm::style::Color::Reset {
+                        (0, 0, 0)
+                    } else {
+                        ct_color_to_rgb(cell.bg)
+                    };
+                    let ratio = contrast_ratio(fg_rgb, bg_rgb);
+                    if ratio < min_ratio && !reported_for_region {
+                        violations.push(format!(
+                            "[Visual Audit] {} char '{}' at ({},{}) in theme '{}' (256-col: {}) has low contrast {:.2}:1 < {:.2}:1 (fg: {:?}, bg: {:?})",
+                            label, cell.ch, x, y, theme_name, is_256, ratio, min_ratio, cell.fg, cell.bg
+                        ));
+                        reported_for_region = true;
+                    }
+                }
+            }
+        };
+
+        let themes = zee_core::theme::Theme::builtins();
+        for is_apple_term in [false, true] {
+            if is_apple_term {
+                unsafe { std::env::set_var("TERM_PROGRAM", "Apple_Terminal"); }
+            } else {
+                unsafe { std::env::remove_var("TERM_PROGRAM"); }
+            }
+
+            for theme in &themes {
+                let mut app = App::new(vec![]).expect("init app");
+                app.width = 100;
+                app.height = 30;
+                app.renderer.resize(100, 30);
+                app.theme = theme.clone();
+                app.adaptive_ime_active = false;
+                app.config.vi_mode = false;
+                app.active_menu = None;
+                app.buffers[0].insert(0, "# Heading One\nalpha beta alpha\n## Heading Two\nselected line\n");
+                if let Some(hl) = Editor::detect_syntax_with_content(std::path::Path::new("doc.md"), None) {
+                    app.buffers[0].syntax_highlighter = Some(hl);
+                }
+                app.recompute_layout();
+
+                // 1. Editor Selection + Search Matches + Standard/IME Cursor contrast
+                app.focus = Focus::Editor;
+                app.buffers[0].selection = Some(46..54); // "selected"
+                app.find_panel.find_text = "alpha".to_string();
+                app.run_search();
+                assert_eq!(app.buffers[0].find_results.len(), 2);
+                app.buffers[0].current_match_idx = Some(0);
+                app.buffers[0].cursor = 0;
+
+                let (ex, ey, ew, eh) = app.layout.editor_bounds();
+                let mut out = Vec::new();
+                app.render_to_writer(&mut out).expect("render editor");
+                check_region_contrast(&app, "Editor (selection/search/syntax)", &theme.meta.name, is_apple_term, ex, ey, ew, eh, 2.5);
+
+                // Verify actual rendered software cursor contrast on every Light theme (both IME OFF & ON)
+                if app.uses_software_insert_cursor() {
+                    let line_bg_rgb = ct_color_to_rgb(app.renderer.get_cell(ex + 2, ey).bg);
+                    let cur_cell = app.renderer.get_cell(ex, ey);
+                    let cur_bg_rgb = ct_color_to_rgb(cur_cell.bg);
+                    let cur_fg_rgb = ct_color_to_rgb(cur_cell.fg);
+                    assert!(
+                        contrast_ratio(cur_bg_rgb, line_bg_rgb) >= 4.5,
+                        "[Visual Audit] Light theme '{}' (256-col: {}) standard cursor bg contrast {:.2}:1 < 4.5:1",
+                        theme.meta.name, is_apple_term, contrast_ratio(cur_bg_rgb, line_bg_rgb)
+                    );
+                    assert!(
+                        contrast_ratio(cur_fg_rgb, cur_bg_rgb) >= 4.5,
+                        "[Visual Audit] Light theme '{}' (256-col: {}) standard cursor fg contrast {:.2}:1 < 4.5:1",
+                        theme.meta.name, is_apple_term, contrast_ratio(cur_fg_rgb, cur_bg_rgb)
+                    );
+
+                    // IME ON contrast check on Light theme
+                    app.adaptive_ime_active = true;
+                    out.clear();
+                    app.render_to_writer(&mut out).expect("render editor IME");
+                    let ime_cell = app.renderer.get_cell(ex, ey);
+                    let ime_bg_rgb = ct_color_to_rgb(ime_cell.bg);
+                    let ime_fg_rgb = ct_color_to_rgb(ime_cell.fg);
+                    assert!(
+                        contrast_ratio(ime_bg_rgb, line_bg_rgb) >= 4.0,
+                        "[Visual Audit] Light theme '{}' (256-col: {}) IME cursor bg contrast {:.2}:1 < 4.0:1",
+                        theme.meta.name, is_apple_term, contrast_ratio(ime_bg_rgb, line_bg_rgb)
+                    );
+                    assert!(
+                        contrast_ratio(ime_fg_rgb, ime_bg_rgb) >= 4.0,
+                        "[Visual Audit] Light theme '{}' (256-col: {}) IME cursor fg contrast {:.2}:1 < 4.0:1",
+                        theme.meta.name, is_apple_term, contrast_ratio(ime_fg_rgb, ime_bg_rgb)
+                    );
+                    app.adaptive_ime_active = false;
+                }
+
+                // 2. Find & Replace Panel contrast (both with matches and with no-match error text)
+                app.layout.panel_height = 2;
+                app.find_panel.is_replace_mode = true;
+                app.find_panel.focused_field = crate::widgets::find_panel::PanelField::FindInput;
+                app.find_panel.find_text = "alpha".to_string();
+                app.find_panel.replace_text = "omega".to_string();
+                app.focus = Focus::Panel;
+                app.recompute_layout();
+                let (px, py, pw, ph) = app.layout.panel_bounds();
+                out.clear();
+                app.render_to_writer(&mut out).expect("render find/replace panel");
+                check_region_contrast(&app, "Find/Replace Panel (matched)", &theme.meta.name, is_apple_term, px, py, pw, ph, 2.5);
+
+                app.buffers[0].find_results.clear();
+                app.find_panel.find_text = "nomatch".to_string();
+                out.clear();
+                app.render_to_writer(&mut out).expect("render find/replace no-match");
+                check_region_contrast(&app, "Find/Replace Panel (error)", &theme.meta.name, is_apple_term, px, py, pw, ph, 2.5);
+                app.layout.panel_height = 0;
+
+                // 3. Sidebar Outline Tab contrast
+                app.sidebar.visible = true;
+                app.sidebar.active_tab = crate::widgets::sidebar::SidebarTab::Outline;
+                app.layout.sidebar_width = 28;
+                app.recompute_layout();
+                app.update_active_outline();
+                app.renderer.clear();
+                app.render_sidebar();
+                let (sx, sy, sw, sh) = app.layout.sidebar_bounds();
+                check_region_contrast(&app, "Sidebar Outline", &theme.meta.name, is_apple_term, sx, sy, sw, sh, 2.5);
+                app.sidebar.visible = false;
+
+                // 4. All major TUI dialogs contrast + Light-theme cursor contrast
+                let mut dialogs: Vec<(&str, Box<dyn crate::widgets::dialog::Dialog>)> = vec![
+                    ("AboutDialog", Box::new(crate::widgets::dialog::AboutDialog::new(&app.i18n))),
+                    (
+                        "MessageDialog",
+                        Box::new(crate::widgets::dialog::MessageDialog::new(
+                            "Notice".to_string(),
+                            "Sample message".to_string(),
+                            vec![("OK".to_string(), crate::widgets::dialog::Action::Confirm)],
+                        )),
+                    ),
+                    ("GoToLineDialog", Box::new(crate::widgets::dialog::GoToLineDialog::new(&app.i18n))),
+                    ("SettingsDialog", Box::new(crate::widgets::dialog::SettingsDialog::new(app.config.clone(), &themes, &app.i18n))),
+                    ("OpenDialog", Box::new(crate::widgets::dialog::OpenDialog::new(None, &app.i18n))),
+                    ("SaveAsDialog", Box::new(crate::widgets::dialog::SaveAsDialog::new(None, Some("txt"), zee_core::Encoding::Utf8, &app.i18n))),
+                    ("UpdateDialog", Box::new(crate::widgets::dialog::UpdateDialog::new(&app.i18n, false))),
+                ];
+                let pm = zee_core::plugin::PluginManager::empty();
+                dialogs.push((
+                    "PluginManagerDialog",
+                    Box::new(crate::widgets::dialog::PluginManagerDialog::new(&pm, None, &app.i18n)),
+                ));
+
+                for (dlg_name, dlg) in dialogs {
+                    let dims = dlg.dimensions();
+                    let cur_rel = dlg.cursor_pos();
+                    app.current_dialog = Some(dlg);
+                    app.focus = Focus::Dialog;
+                    app.recompute_layout();
+                    out.clear();
+                    app.render_to_writer(&mut out).expect("render dialog");
+                    let (dx, dy, dw, dh) = app.layout.dialog_bounds(dims);
+                    check_region_contrast(&app, dlg_name, &theme.meta.name, is_apple_term, dx, dy, dw, dh, 2.5);
+
+                    if let Some((rx, ry)) = cur_rel {
+                        if theme.meta.name != "Terminal Default" && App::is_light_color(theme.ui.dialog_bg) {
+                            let cx = dx.saturating_add(rx).min(dx.saturating_add(dw.saturating_sub(2))).min(app.width.saturating_sub(1));
+                            let cy = dy.saturating_add(ry).min(dy.saturating_add(dh.saturating_sub(1))).min(app.height.saturating_sub(1));
+                            let dcur = app.renderer.get_cell(cx, cy);
+                            let dlg_bg_rgb = ct_color_to_rgb(app.to_ct_color(theme.ui.dialog_bg));
+                            let dcur_bg_rgb = ct_color_to_rgb(dcur.bg);
+                            assert!(
+                                contrast_ratio(dcur_bg_rgb, dlg_bg_rgb) >= 4.5,
+                                "[Visual Audit] {} cursor in Light theme '{}' (256-col: {}) has low contrast {:.2}:1 < 4.5:1",
+                                dlg_name, theme.meta.name, is_apple_term, contrast_ratio(dcur_bg_rgb, dlg_bg_rgb)
+                            );
+                        }
+                    }
+                    app.current_dialog = None;
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Visual contrast audit found {} violation(s):\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
     }
 
     static SSH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

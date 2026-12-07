@@ -756,6 +756,7 @@ mod tests {
                 check("ui.panel_fg vs panel_bg", color_to_rgb(theme.ui.panel_fg, use_256), color_to_rgb(theme.ui.panel_bg, use_256), 3.0);
                 check("ui.panel_error_fg vs panel_bg", color_to_rgb(theme.ui.panel_error_fg, use_256), color_to_rgb(theme.ui.panel_bg, use_256), 2.5);
                 check("ui.panel_fg vs dialog_bg", color_to_rgb(theme.ui.panel_fg, use_256), color_to_rgb(theme.ui.dialog_bg, use_256), 3.0);
+                check("ui.dialog_border vs dialog_bg", color_to_rgb(theme.ui.dialog_border, use_256), color_to_rgb(theme.ui.dialog_bg, use_256), 2.5);
                 check("editor.line_number vs dialog_bg", ln, color_to_rgb(theme.ui.dialog_bg, use_256), 2.5);
                 check("ui.button_active_fg vs button_active_bg", color_to_rgb(theme.ui.button_active_fg, use_256), color_to_rgb(theme.ui.button_active_bg, use_256), 3.0);
 

@@ -6670,6 +6670,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_gui_cursor_and_ime_contrast_all_builtin_themes() {
+        fn rel_lum((r, g, b): (u8, u8, u8)) -> f64 {
+            let chan = |v: u8| {
+                let s = (v as f64) / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+        }
+        fn contrast(c1: (u8, u8, u8), c2: (u8, u8, u8)) -> f64 {
+            let (l1, l2) = (rel_lum(c1), rel_lum(c2));
+            let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Verify EditorView uses theme-adaptive high-contrast IME cursor colors (burnt orange on Light, amber on Dark)
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        assert!(
+            ev_src.contains("gpui::rgb(0xc2410c)") && ev_src.contains("gpui::rgb(0xffa726)"),
+            "GUI EditorView must use high-contrast burnt orange (0xc2410c) on Light themes and amber (0xffa726) on Dark themes for IME cursor"
+        );
+
+        for theme in zee_core::theme::Theme::builtins() {
+            if theme.meta.name == "Terminal Default" {
+                continue;
+            }
+            let bg = theme.editor.background.to_rgb_tuple();
+            let cl = theme.editor.current_line.unwrap_or(theme.editor.background).to_rgb_tuple();
+            let cur = theme.editor.cursor.to_rgb_tuple();
+            let vi_cur = theme.editor.vi_command_cursor().to_rgb_tuple();
+            let is_light = (bg.0 as u32 * 299 + bg.1 as u32 * 587 + bg.2 as u32 * 114) > 140_000;
+            let ime_cur = if is_light { (0xc2, 0x41, 0x0c) } else { (0xff, 0xa7, 0x26) };
+
+            assert!(
+                contrast(cur, bg) >= 5.0 && contrast(cur, cl) >= 5.0,
+                "GUI theme '{}' insert cursor contrast too low ({:.2}:1 / {:.2}:1)",
+                theme.meta.name, contrast(cur, bg), contrast(cur, cl)
+            );
+            assert!(
+                contrast(vi_cur, bg) >= 5.0 && contrast(vi_cur, cl) >= 5.0,
+                "GUI theme '{}' Vi block cursor contrast too low ({:.2}:1 / {:.2}:1)",
+                theme.meta.name, contrast(vi_cur, bg), contrast(vi_cur, cl)
+            );
+            assert!(
+                contrast(ime_cur, bg) >= 4.0 && contrast(ime_cur, cl) >= 3.8,
+                "GUI theme '{}' IME cursor contrast too low ({:.2}:1 / {:.2}:1)",
+                theme.meta.name, contrast(ime_cur, bg), contrast(ime_cur, cl)
+            );
+            assert!(
+                contrast(theme.ui.dialog_border.to_rgb_tuple(), theme.ui.dialog_bg.to_rgb_tuple()) >= 2.5,
+                "GUI theme '{}' dialog_border vs dialog_bg contrast too low",
+                theme.meta.name
+            );
+        }
+    }
 }
 
 

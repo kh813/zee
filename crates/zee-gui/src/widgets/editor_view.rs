@@ -5323,7 +5323,13 @@ impl EditorView {
                     self.cjk_width_px,
                     self.ascii_width_px,
                 );
-                let ime_cursor_color = gpui::rgb(0xffa726); // Vibrant amber/orange
+                let (br, bg, bb) = theme.editor.background.to_rgb_tuple();
+                let is_light_bg = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) > 140_000;
+                let ime_cursor_color = if is_light_bg {
+                    gpui::rgb(0xc2410c) // High-contrast burnt orange for Light themes
+                } else {
+                    gpui::rgb(0xffa726) // Vibrant amber/orange for Dark themes
+                };
                 let underscore_height = px(3.0);
                 let underscore_top = line_height - underscore_height;
 

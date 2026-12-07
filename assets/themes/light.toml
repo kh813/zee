@@ -26,7 +26,7 @@ panel_bg = "#e4e8ec"
 panel_fg = "#2d3748"
 panel_error_fg = "#b91c1c"
 dialog_bg = "#ffffff"
-dialog_border = "#d0e1fd"
+dialog_border = "#1d4ed8"
 button_active_bg = "#d0e1fd"
 button_active_fg = "#1d4ed8"
 

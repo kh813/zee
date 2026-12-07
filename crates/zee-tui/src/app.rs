@@ -12344,6 +12344,11 @@ mod tests {
 
         // 9. Word-wrap mouse wheel scrolling on a single long wrapped line + gutter click
         let mut wrap_app = App::new(vec![]).expect("init wrap");
+        wrap_app.width = 40;
+        wrap_app.height = 12;
+        wrap_app.renderer.resize(40, 12);
+        wrap_app.layout.width = 40;
+        wrap_app.layout.height = 12;
         wrap_app.config.word_wrap = true;
         wrap_app.sidebar.visible = false;
         wrap_app.recompute_layout();

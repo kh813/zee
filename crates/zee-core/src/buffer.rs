@@ -7970,6 +7970,68 @@ mod tests {
         md.cursor = md.rope.len_chars();
         md.insert_newline_with_auto_indent(4, true);
         assert!(md.rope.to_string().contains(&format!("\n{}. ", usize::MAX)));
+
+        // 11. delete_visual_block restores top-left cursor even when top line is shorter than min_col
+        let mut vb = Editor::new();
+        vb.insert(0, "a\n12345\n12345");
+        vb.vi_mode = crate::ViMode::VisualBlock;
+        // Anchor at line 0 col 0 ('a'), cursor at line 2 col 3 ('4') -> min_col = 0
+        // Better: anchor at line 2 col 3 ('4') -> cursor at line 0 col 0? Wait: test anchor at line 1 col 3, cursor at line 2 col 4, and also shorter top line
+        vb.selection_anchor = Some(vb.line_col_to_char(2, 3));
+        vb.cursor = vb.line_col_to_char(0, 1);
+        // min_line=0, min_col=1; line 0 has only 1 char ("a"), line 1 & 2 delete cols 1..=3
+        vb.delete_visual_block();
+        assert_eq!(vb.char_to_line_col(vb.cursor), (0, 1), "delete_visual_block must land at top-left (clamped to top line)");
+        assert_eq!(vb.selection_anchor, None);
+
+        // 12. Non-extending cursor movements must always clear selection_anchor
+        let mut nav = Editor::new();
+        nav.insert(0, "hello world foo\nsecond line");
+        let reset_with_anchor = |e: &mut Editor| {
+            e.cursor = 6;
+            e.selection_anchor = Some(2);
+            e.selection = Some(2..6);
+        };
+        reset_with_anchor(&mut nav); nav.move_cursor_home(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_cursor_end(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_word_forward(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_word_backward(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_word_end(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_bigword_forward(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_bigword_backward(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_bigword_end(false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_cursor_vup_px(80.0, 8.0, 16.0, 4, false); assert_eq!(nav.selection_anchor, None);
+        reset_with_anchor(&mut nav); nav.move_cursor_vdown_px(80.0, 8.0, 16.0, 4, false); assert_eq!(nav.selection_anchor, None);
+
+        // 13. from_file sizes line_states/line_tokens to rope.len_lines() (trailing \n and bare \r)
+        //     and apply_reload_payload clears stale find_results/current_match_idx
+        let tmp = std::env::temp_dir().join(format!("zee_buf_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let trailing_nl_path = tmp.join("plain.txt");
+        std::fs::write(&trailing_nl_path, "line1\nline2\n").unwrap();
+        let mut from_f = Editor::from_file(&trailing_nl_path).unwrap();
+        assert_eq!(from_f.line_states.len(), from_f.rope.len_lines());
+        assert_eq!(from_f.line_tokens.len(), from_f.rope.len_lines());
+        // Highlighting the final empty line after trailing \n must not panic even if syntax is attached later
+        let rs_def = crate::syntax::SyntaxDefinition::find_by_name("Rust").unwrap();
+        from_f.syntax_highlighter = Some(crate::syntax::SyntaxHighlighter::new(rs_def).unwrap());
+        let last_line_idx = from_f.rope.len_lines() - 1;
+        let _ = from_f.highlight_line(last_line_idx);
+
+        // Stale find_results cleared on apply_reload_payload
+        from_f.find_results = vec![crate::search::Match { char_range: 0..5 }];
+        from_f.current_match_idx = Some(0);
+        let payload = Editor::read_reload_payload(&trailing_nl_path).unwrap();
+        from_f.apply_reload_payload(payload);
+        assert!(from_f.find_results.is_empty());
+        assert_eq!(from_f.current_match_idx, None);
+
+        let cr_only_path = tmp.join("cr_only.txt");
+        std::fs::write(&cr_only_path, "a\rb\rc").unwrap();
+        let cr_f = Editor::from_file(&cr_only_path).unwrap();
+        assert_eq!(cr_f.line_states.len(), cr_f.rope.len_lines());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

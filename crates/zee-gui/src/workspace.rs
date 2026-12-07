@@ -373,11 +373,11 @@ impl Workspace {
             }
             let total_chars = editor.rope.len_chars();
             let idx = match editor.current_match_idx {
-                Some(i) => (i + 1) % editor.find_results.len(),
-                None => 0,
+                Some(i) if i < editor.find_results.len() => (i + 1) % editor.find_results.len(),
+                _ => 0,
             };
             let range = editor.find_results[idx].char_range.clone();
-            if range.end > total_chars {
+            if range.start > range.end || range.end > total_chars {
                 // Stale search results after buffer shrink: clear them safely instead of setting OOB selection.
                 editor.find_results.clear();
                 editor.current_match_idx = None;
@@ -402,17 +402,11 @@ impl Workspace {
             }
             let total_chars = editor.rope.len_chars();
             let idx = match editor.current_match_idx {
-                Some(i) => {
-                    if i == 0 {
-                        editor.find_results.len() - 1
-                    } else {
-                        i - 1
-                    }
-                }
-                None => editor.find_results.len() - 1,
+                Some(i) if i > 0 && i < editor.find_results.len() => i - 1,
+                _ => editor.find_results.len() - 1,
             };
             let range = editor.find_results[idx].char_range.clone();
-            if range.end > total_chars {
+            if range.start > range.end || range.end > total_chars {
                 editor.find_results.clear();
                 editor.current_match_idx = None;
                 return None;
@@ -6518,6 +6512,163 @@ mod tests {
                 chord
             );
         }
+    }
+
+    #[test]
+    fn test_recent_bugfixes_comprehensive_gui_regression_coverage() {
+        // 1. restore_from_window_session preserves unsaved edits on a read-only file and groups Undo
+        let temp_dir = std::env::temp_dir().join(format!("zee_gui_ro_restore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let ro_path = temp_dir.join("locked.txt");
+        std::fs::write(&ro_path, "disk original").unwrap();
+        let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_path, perms).unwrap();
+
+        let session = zee_core::session::WindowSession {
+            window_state: None,
+            root_folder: None,
+            sidebar_visible: false,
+            sidebar_tab: "files".to_string(),
+            expanded_folders: vec![],
+            files: vec![zee_core::session::SessionEditorState {
+                path: Some(ro_path.clone()),
+                cursor: 5,
+                scroll_row: 999,
+                is_modified: true,
+                unsaved_content: Some("unsaved edits".to_string()),
+                pinned: false,
+            }],
+            active_index: 0,
+        };
+        let mut ws_ro = Workspace::new(Config::default());
+        ws_ro.restore_from_window_session(&session);
+        {
+            let ed = ws_ro.active_editor_mut().expect("restored editor");
+            assert_eq!(ed.rope.to_string(), "unsaved edits", "Unsaved edits must NOT be dropped on read-only file");
+            assert!(ed.read_only, "read_only flag must remain true after restore");
+            assert!(ed.is_modified());
+            assert_eq!(ed.scroll_row, 0, "scroll_row must be clamped");
+            // Single atomic Undo (once writable) reverts cleanly to disk original
+            ed.read_only = false;
+            ed.undo();
+            assert_eq!(ed.rope.to_string(), "disk original", "Restore delete+insert must undo in 1 step");
+        }
+        let mut restore_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        restore_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro_path, restore_perms);
+
+        // 2. add_editor with pinned=true inserts at pinned_count() (preserving pinned-left invariant)
+        let mut ws_pin = Workspace::new(Config::default());
+        ws_pin.active_editor_mut().unwrap().insert(0, "unpinned tab");
+        let mut pinned_ed = Editor::new();
+        pinned_ed.pinned = true;
+        pinned_ed.insert(0, "pinned tab");
+        ws_pin.add_editor(pinned_ed);
+        assert_eq!(ws_pin.editors.len(), 2);
+        assert!(ws_pin.editors[0].pinned, "Pinned editor must be inserted left of unpinned tabs");
+        assert!(!ws_pin.editors[1].pinned);
+        assert_eq!(ws_pin.active_editor_index, 0);
+
+        // 3. reload_config_with_appearance resolves `os-default` to Light/Dark GUI theme (never Terminal Default)
+        {
+            static CFG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _lock = CFG_LOCK.lock().unwrap();
+            let cfg_dir = temp_dir.join("cfg");
+            std::fs::create_dir_all(&cfg_dir).unwrap();
+            std::fs::write(cfg_dir.join("config.toml"), "theme = \"os-default\"\n").unwrap();
+            zee_core::config::Config::set_custom_config_dir(Some(cfg_dir));
+
+            let mut ws_theme = Workspace::new(Config::default());
+            ws_theme.reload_config_with_appearance(gpui::WindowAppearance::Light);
+            assert_ne!(
+                ws_theme.theme.meta.name, "Terminal Default",
+                "GUI reload_config must never apply TUI-only Terminal Default for os-default"
+            );
+            assert!(
+                ws_theme.theme.meta.name.to_lowercase().contains("light"),
+                "os-default under Light appearance must resolve to a Light theme, got {}",
+                ws_theme.theme.meta.name
+            );
+
+            zee_core::config::Config::set_custom_config_dir(None);
+        }
+
+        // 4. search_next / search_prev clamp stale OOB find_results without panicking
+        let mut ws_search = Workspace::new(Config::default());
+        {
+            let ed = ws_search.active_editor_mut().unwrap();
+            ed.insert(0, "short");
+            ed.find_results = vec![zee_core::search::Match { char_range: 500..510 }];
+            ed.current_match_idx = Some(42);
+        }
+        let _ = ws_search.search_prev();
+        assert!(ws_search.active_editor().unwrap().cursor <= 5);
+        let _ = ws_search.search_next();
+        assert!(ws_search.active_editor().unwrap().cursor <= 5);
+
+        // 5. set_vcs_status caches vcs_root_is_workspace_root accurately
+        let mut ws_vcs = Workspace::new(Config::default());
+        ws_vcs.file_tree.set_root(&temp_dir);
+        ws_vcs.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            repo_root: temp_dir.to_string_lossy().into_owned(),
+            branch: "main".to_string(),
+            ..Default::default()
+        });
+        assert!(ws_vcs.vcs_root_is_workspace_root);
+        let parent_dir = temp_dir.parent().unwrap().to_path_buf();
+        ws_vcs.set_vcs_status(zee_core::vcs::VcsStatus {
+            is_repo: true,
+            repo_root: parent_dir.to_string_lossy().into_owned(),
+            branch: "main".to_string(),
+            ..Default::default()
+        });
+        assert!(!ws_vcs.vcs_root_is_workspace_root);
+        ws_vcs.set_vcs_status(zee_core::vcs::VcsStatus::default());
+        assert!(!ws_vcs.vcs_root_is_workspace_root);
+
+        // 6. Structural guards for Pass 1-4 GUI behavioral fixes
+        let ev_src = include_str!("widgets/editor_view.rs").replace("\r\n", "\n");
+        let ev_new_start = ev_src.find("pub fn new(").unwrap();
+        let ev_new_end = ev_src[ev_new_start..].find("Self {").unwrap() + ev_new_start;
+        let ev_new_body = &ev_src[ev_new_start..ev_new_end];
+        assert!(
+            !ev_new_body.contains("if !vi_enabled"),
+            "EditorView::new IME polling must remain active in normal mode (not gated on vi_mode)"
+        );
+
+        let dlg_src = include_str!("widgets/dialog.rs").replace("\r\n", "\n");
+        assert!(
+            dlg_src.contains("Some(UpdateStatus::Downloading)"),
+            "Update dialog must block dismissing mid-download"
+        );
+        assert!(
+            dlg_src.contains("if zee_core::gdrive::GDriveManager::has_configured_credentials()"),
+            "GoogleDrive Escape in setup view must close dialog when credentials are unconfigured"
+        );
+
+        let tab_src = include_str!("widgets/tab_bar.rs").replace("\r\n", "\n");
+        assert!(
+            tab_src.contains("pending_auto_scroll"),
+            "TabBar must defer active-tab auto-scroll until layout metrics refresh"
+        );
+
+        let fp_src = include_str!("widgets/find_panel.rs").replace("\r\n", "\n");
+        assert!(
+            fp_src.contains("ensure_results_fresh_for_active_editor"),
+            "FindPanel must refresh stale search results when navigating matches after switching tabs"
+        );
+
+        let wv_src = include_str!("window_view.rs").replace("\r\n", "\n");
+        assert!(
+            wv_src.contains("fn restore_editor_focus(&self"),
+            "WindowView must restore focus via self.window_handle (multi-window safe)"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 

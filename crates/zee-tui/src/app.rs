@@ -11632,6 +11632,230 @@ mod tests {
         s_app.find_next();
         assert!(s_app.buffers[0].cursor <= s_app.buffers[0].rope.len_chars());
     }
+
+    #[test]
+    fn test_tui_recent_bugfixes_save_error_focus_tabs_wrap_mouse_settings_and_vi_parity() {
+        let tmp = std::env::temp_dir().join(format!("zee_tui_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. ReloadFile Save failure must NOT discard unsaved edits and must keep error dialog open
+        let ro_file = tmp.join("readonly_reload.txt");
+        std::fs::write(&ro_file, "disk content").unwrap();
+        let mut rel_app = App::new(vec![ro_file.clone()]).expect("open file");
+        rel_app.buffers[0].insert(0, "UNSAVED_");
+        // Point buffer path to a directory so save_buffer fails reliably even as root
+        rel_app.buffers[0].path = Some(tmp.clone());
+        rel_app.pending_op = PendingOp::Reload;
+        rel_app.current_dialog = Some(Box::new(dialog::MessageDialog::new(
+            "Reload".into(),
+            "Save?".into(),
+            vec![("Save".into(), dialog::Action::Save)],
+        )));
+        rel_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::Save));
+        assert!(
+            rel_app.buffers[0].rope.to_string().starts_with("UNSAVED_"),
+            "Reload Save failure must NEVER discard unsaved buffer edits"
+        );
+        assert!(
+            rel_app.current_dialog.is_some() && rel_app.focus == Focus::Dialog,
+            "Reload Save failure must display a save error dialog"
+        );
+
+        // 2. Untitled Close -> Save opens SaveAsDialog with PendingOp::SaveAsThenClose
+        let mut unt_app = App::new(vec![]).expect("init untitled");
+        unt_app.buffers[0].insert(0, "unsaved draft");
+        unt_app.perform_action(Action::Close);
+        assert_eq!(unt_app.pending_op, PendingOp::Close);
+        unt_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::Save));
+        assert_eq!(unt_app.pending_op, PendingOp::SaveAsThenClose);
+        assert!(unt_app.current_dialog.is_some());
+        assert_eq!(unt_app.focus, Focus::Dialog);
+
+        // 3. FuzzyFinder ConfirmPath (PendingOp::None) on binary file must preserve error dialog
+        let bin_file = tmp.join("app.png");
+        std::fs::write(&bin_file, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let mut fz_app = App::new(vec![]).expect("init fuzzy");
+        fz_app.pending_op = PendingOp::None;
+        fz_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::ConfirmPath(bin_file.clone())));
+        assert!(
+            fz_app.current_dialog.is_some() && fz_app.focus == Focus::Dialog,
+            "Opening binary file via FuzzyFinder must keep error dialog visible"
+        );
+
+        // 4. Sidebar OpenFile on binary file must keep Focus::Dialog (not clobber with Focus::Editor)
+        let mut sb_app = App::new(vec![]).expect("init sidebar");
+        sb_app.sidebar.set_root(tmp.clone());
+        sb_app.sidebar.visible = true;
+        sb_app.sidebar.active_tab = crate::widgets::sidebar::SidebarTab::Files;
+        sb_app.sidebar.refresh_files();
+        let flat = sb_app.sidebar.flatten_files();
+        if let Some(bin_idx) = flat.iter().position(|it| it.path == bin_file) {
+            sb_app.sidebar.selected_file_idx = bin_idx;
+            sb_app.focus = Focus::Sidebar;
+            sb_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(sb_app.current_dialog.is_some());
+            assert_eq!(
+                sb_app.focus,
+                Focus::Dialog,
+                "Sidebar OpenFile failure must preserve Focus::Dialog"
+            );
+        }
+
+        // 5. View -> Files / Outline from menu must preserve Focus::Sidebar
+        let mut menu_app = App::new(vec![]).expect("init menu");
+        menu_app.open_menu(2); // View menu
+        menu_app.perform_action(Action::ToggleOutline);
+        if menu_app.current_dialog.is_none() && menu_app.focus == Focus::Menu {
+            menu_app.focus = Focus::Editor;
+        }
+        assert_eq!(menu_app.focus, Focus::Sidebar, "ToggleOutline must keep Focus::Sidebar");
+
+        // 6. SettingsDialog vi_mode toggle synchronizes all open buffers & clears VisualBlock/cmd mode
+        let mut set_app = App::new(vec![]).expect("init settings");
+        set_app.perform_action(Action::New);
+        let mut cfg_on = set_app.config.clone();
+        cfg_on.vi_mode = true;
+        set_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::SaveSettings(Box::new(cfg_on))));
+        assert!(set_app.buffers.iter().all(|b| b.vi_mode == zee_core::ViMode::Normal));
+        set_app.buffers[0].vi_mode = zee_core::ViMode::VisualBlock;
+        set_app.is_vi_cmd_mode = true;
+        let mut cfg_off = set_app.config.clone();
+        cfg_off.vi_mode = false;
+        set_app.handle_dialog_result(dialog::DialogResult::Ok(dialog::Action::SaveSettings(Box::new(cfg_off))));
+        assert!(set_app.buffers.iter().all(|b| b.vi_mode == zee_core::ViMode::Insert));
+        assert!(!set_app.is_vi_cmd_mode);
+
+        // 7. CLI with_targets file:line:col scrolls viewport to target line; restore_session keeps clean untitled clean
+        let big_file = tmp.join("many.rs");
+        let many: String = (1..=200).map(|i| format!("let x{} = {};\n", i, i)).collect();
+        std::fs::write(&big_file, &many).unwrap();
+        let target = zee_core::cli::FileTarget {
+            path: big_file,
+            line: Some(150),
+            col: Some(1),
+        };
+        let cli_app = App::with_targets(vec![target]).expect("with_targets");
+        assert!(
+            cli_app.buffers[0].scroll_row > 0,
+            "App::with_targets(file:150:1) must scroll viewport to line 150"
+        );
+
+        let mut sess_app = App::new(vec![]).expect("init session");
+        let empty_sess = zee_core::session::UpdateSession {
+            root_folder: None,
+            sidebar_visible: false,
+            expanded_folders: vec![],
+            files: vec![zee_core::session::SessionEditorState {
+                path: None,
+                cursor: 0,
+                scroll_row: 500,
+                is_modified: false,
+                unsaved_content: Some(String::new()),
+                pinned: false,
+            }],
+            active_index: 0,
+            sidebar_tab: String::new(),
+            window_state: None,
+            extra_windows: vec![],
+        };
+        sess_app.restore_session(empty_sess);
+        assert!(
+            !sess_app.buffers[0].is_modified(),
+            "restore_session must keep clean empty untitled tab unmodified"
+        );
+        assert_eq!(sess_app.buffers[0].scroll_row, 0);
+
+        // 8. render_tabs syncs tab_rects for both modified `[+] ` shift and overflow offset_x = 2
+        let mut tab_app = App::new(vec![]).expect("init tabs");
+        tab_app.width = 40;
+        tab_app.renderer.resize(40, 24);
+        tab_app.layout.width = 40;
+        tab_app.recompute_layout();
+        for _ in 0..5 {
+            tab_app.perform_action(Action::New);
+        }
+        tab_app.buffers[0].insert(0, "dirty");
+        let mut out = Vec::new();
+        tab_app.render_to_writer(&mut out).unwrap();
+        assert!(
+            !tab_app.layout.tab_rects.is_empty() && tab_app.layout.tab_rects[0].1 == 2,
+            "Overflowing tab bar must shift tab_rects start by offset_x=2"
+        );
+        assert!(
+            tab_app.layout.tab_rects.last().unwrap().2 <= 38,
+            "Clipped tabs beyond display_w must not remain in tab_rects"
+        );
+
+        // 9. Word-wrap mouse wheel scrolling on a single long wrapped line + gutter click
+        let mut wrap_app = App::new(vec![]).expect("init wrap");
+        wrap_app.config.word_wrap = true;
+        wrap_app.sidebar.visible = false;
+        wrap_app.recompute_layout();
+        wrap_app.buffers[0].insert(0, &format!("{}\nsecond line", "w".repeat(2000)));
+        assert_eq!(wrap_app.buffers[0].scroll_vrow, 0);
+        let (_, ey, _, _) = wrap_app.layout.editor_bounds();
+        wrap_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: ey + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            wrap_app.buffers[0].scroll_vrow, 1,
+            "Word-wrap ScrollDown must advance scroll_vrow on a tall single wrapped line"
+        );
+        wrap_app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: ey + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(wrap_app.buffers[0].scroll_vrow, 0);
+
+        // 10. Vi read_only guards (diw, ciw, o, O, VisualBlock I/A) & Ctrl+V enters VisualBlock in Vi Normal
+        let mut vi_ro = App::new(vec![]).expect("init vi_ro");
+        vi_ro.config.vi_mode = true;
+        vi_ro.buffers[0].insert(0, "hello world");
+        vi_ro.buffers[0].cursor = 0;
+        vi_ro.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        vi_ro.buffers[0].read_only = true;
+        for seq in ["diw", "ciw", "o", "O"] {
+            for c in seq.chars() {
+                vi_ro.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            assert_eq!(vi_ro.buffers[0].rope.to_string(), "hello world");
+            assert_eq!(vi_ro.buffers[0].vi_mode, zee_core::ViMode::Normal);
+        }
+        // Ctrl+V in Vi Normal must enter VisualBlock (not Paste)
+        vi_ro.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(vi_ro.buffers[0].vi_mode, zee_core::ViMode::VisualBlock);
+        vi_ro.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        assert_eq!(
+            vi_ro.buffers[0].vi_mode,
+            zee_core::ViMode::VisualBlock,
+            "VisualBlock I on read_only buffer must not switch to Insert mode"
+        );
+
+        // 11. Vi `:r <file>` on EOF without trailing newline inserts on a new line below
+        let read_src = tmp.join("snippet.txt");
+        std::fs::write(&read_src, "inserted line").unwrap();
+        let mut r_app = App::new(vec![]).expect("init r_app");
+        r_app.config.vi_mode = true;
+        r_app.buffers[0].vi_mode = zee_core::ViMode::Normal;
+        r_app.buffers[0].insert(0, "last line without nl");
+        r_app.buffers[0].cursor = 0;
+        r_app.is_vi_cmd_mode = true;
+        r_app.vi_cmd = format!(":r {}", read_src.display());
+        r_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            r_app.buffers[0].rope.to_string(),
+            "last line without nl\ninserted line",
+            ":r at EOF without trailing newline must start on a new line"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 

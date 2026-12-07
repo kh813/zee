@@ -5519,6 +5519,71 @@ mod tests {
         save_dlg.render(&mut tiny_r, &theme, 0, 0, 10, 5);
         upd.render(&mut tiny_r, &theme, 0, 0, 10, 5);
     }
+
+    #[test]
+    fn test_tui_dialogs_pass4_poll_registries_openfolder_tab_and_home_nav() {
+        let i18n = zee_core::I18n::load("en");
+
+        // 1. GoogleDriveDialog::poll() processes background ListDone and DownloadDone without input
+        let mut gd = GoogleDriveDialog::new(&i18n);
+        gd.show_setup = false;
+        gd.is_loading = true;
+        gd.tx
+            .send(GDriveMsg::ListDone(Ok(vec![zee_core::gdrive::GDriveItem {
+                id: "id1".to_string(),
+                name: "notes.md".to_string(),
+                mime_type: "text/markdown".to_string(),
+                size: Some(128),
+                modified_time: None,
+                is_folder: false,
+            }])))
+            .unwrap();
+        assert!(matches!(gd.poll(), None));
+        assert!(!gd.is_loading);
+        assert_eq!(gd.items.len(), 1);
+        assert_eq!(gd.items[0].name, "notes.md");
+
+        let dl_path = PathBuf::from("/tmp/gdrive_notes.md");
+        gd.tx.send(GDriveMsg::DownloadDone(Ok(dl_path.clone()))).unwrap();
+        match gd.poll() {
+            Some(DialogResult::Ok(Action::ConfirmPath(p))) => assert_eq!(p, dl_path),
+            _ => panic!("Expected ConfirmPath from GoogleDriveDialog::poll()"),
+        }
+
+        // 2. PluginManagerDialog preserves custom configured plugin_registries (never drops them to None)
+        let custom_regs = vec!["https://example.invalid/custom/index.json".to_string()];
+        let pm = zee_core::plugin::PluginManager::empty();
+        let pm_dlg = PluginManagerDialog::new(&pm, Some(&custom_regs), &i18n);
+        assert_eq!(pm_dlg.registries, custom_regs);
+
+        // 3. OpenFolderDialog Tab cycles cleanly back to browser without getting trapped
+        let mut ofd = OpenFolderDialog::new(None, &i18n);
+        ofd.browser.input_focused = false;
+        let _ = ofd.handle_key(make_key(KeyCode::Tab));
+        assert!(ofd.browser.input_focused || ofd.selected_open_btn);
+        let mut saw_browser_again = false;
+        for _ in 0..4 {
+            let _ = ofd.handle_key(make_key(KeyCode::Tab));
+            if !ofd.browser.input_focused && !ofd.selected_open_btn {
+                saw_browser_again = true;
+                break;
+            }
+        }
+        assert!(saw_browser_again, "OpenFolderDialog Tab must cycle cleanly without focus trap");
+
+        // 4. FileBrowser '~' quick-nav button navigates to user_root_dir() (cross-platform)
+        let mut fb = FileBrowser::new(PathBuf::from("/"));
+        // navs = ["..", "/", "~", "Docs", "Downloads"] at row y + 3
+        // nx starts at x+2: ".." (len 4 + 1 = 5), "/" (len 3 + 1 = 4) -> "~" starts at x + 2 + 9 = 11
+        let click_tilde = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = fb.handle_mouse(click_tilde, 0, 0, 70, 20);
+        assert_eq!(fb.current_dir, zee_core::file_tree::user_root_dir());
+    }
 }
 
 

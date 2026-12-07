@@ -2167,5 +2167,35 @@ mod tests {
         assert!(script.contains("chcp 65001 >nul"));
         assert!(script.contains("100%%dir"));
         assert!(script.contains(r#"rmdir /s /q "C:\Users\太郎\Temp\stage1""#));
+
+        // 4. UpdateCheckCache backward-compatible deserialization (missing include_prerelease defaults to false)
+        let legacy_json = r#"{"last_checked_epoch_secs": 12345, "latest_version": "0.5.0"}"#;
+        let parsed: UpdateCheckCache = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.include_prerelease);
+        assert_eq!(parsed.latest_version, "0.5.0");
+
+        // 5. Security & cross-platform safety contracts in selfupdate.rs production code
+        let src = include_str!("selfupdate.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            prod.contains("fn ShellExecuteW(") && !prod.contains(r#".args(["/c", "start""#),
+            "Windows open_url must use ShellExecuteW rather than cmd /c start"
+        );
+        assert!(
+            prod.contains(r#"&["zeeg.exe", "zee.exe"]"#),
+            "Windows GUI self-update must prioritize zeeg.exe over zee.exe"
+        );
+        assert!(
+            prod.contains(r#"open \"$2\""#) && prod.contains(r#".arg("zee-relaunch")"#),
+            "Unix relaunch_gui must pass target paths as positional args ($1/$2)"
+        );
+        assert!(
+            !prod.contains("let _ = fs::copy(&new_bin_path, &temp_target);"),
+            "Unix CLI in-place update must check fs::copy result instead of discarding errors"
+        );
+        assert!(
+            prod.contains("c.include_prerelease == include_prerelease"),
+            "check_background_update must invalidate cache when include_prerelease changes"
+        );
     }
 }

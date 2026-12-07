@@ -703,4 +703,23 @@ mod tests {
             handle.join().unwrap();
         }
     }
+
+    #[test]
+    fn test_ime_initial_throttle_and_macos_cfstring_ffi_contracts() {
+        let src = include_str!("ime.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        // All 3 OS throttle trackers + macOS LAST_SYNC_MS must initialize to u64::MAX
+        assert!(
+            prod.matches("AtomicU64::new(u64::MAX)").count() >= 4,
+            "All LAST_CHECK_MS / LAST_SYNC_MS statics must initialize to u64::MAX so the first call is never skipped"
+        );
+        assert!(
+            prod.contains("CFGetTypeID(cf_str) != CFStringGetTypeID()"),
+            "macOS cfstring_to_string must verify CFStringGetTypeID before CFStringGetLength"
+        );
+        assert!(
+            prod.contains("fn CFStringGetCString(") && !prod.contains(") -> bool;"),
+            "CFStringGetCString FFI must return u8 (CoreFoundation Boolean), never Rust bool"
+        );
+    }
 }

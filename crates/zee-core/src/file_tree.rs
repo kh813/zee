@@ -688,4 +688,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_file_tree_unicode_case_only_rename_and_windows_symlink_dir_contract() {
+        let temp_dir = std::env::temp_dir().join(format!("zee_unicode_case_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let lower = temp_dir.join("café.txt");
+        fs::write(&lower, "espresso").unwrap();
+        let mut tree = FileTree::new(&temp_dir, false);
+        let upper = tree
+            .rename_item(&lower, "CAFÉ.txt")
+            .expect("Unicode case-only rename café.txt -> CAFÉ.txt must succeed");
+        assert_eq!(upper, temp_dir.join("CAFÉ.txt"));
+        assert_eq!(fs::read_to_string(&upper).unwrap(), "espresso");
+
+        // Structural contract: Windows delete_item must use FileTypeExt::is_symlink_dir()
+        let src = include_str!("file_tree.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            prod.contains("meta.file_type().is_symlink_dir()"),
+            "Windows symlink deletion must use FileTypeExt::is_symlink_dir() rather than dead meta.is_dir()"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

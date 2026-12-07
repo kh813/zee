@@ -132,6 +132,113 @@ pub struct ReleaseInfo {
     pub is_prerelease: bool,
 }
 
+/// Extract a release tag name from a GitHub `/releases/tag/<tag>` URL (or redirect Location).
+pub(crate) fn parse_tag_from_release_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// Build `ReleaseAsset` entries from a release's `SHA256SUMS.txt` content without calling `api.github.com`.
+pub(crate) fn parse_assets_from_sha256sums(tag: &str, text: &str) -> Vec<ReleaseAsset> {
+    let mut assets = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(digest) = parts.next() else { continue };
+        let Some(raw_name) = parts.last() else { continue };
+        let is_hex64 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex64 {
+            continue;
+        }
+        let name = raw_name.trim_start_matches('*').trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        assets.push(ReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: format!(
+                "https://github.com/{}/releases/download/{}/{}",
+                GITHUB_REPO, tag, name
+            ),
+            size: 0,
+        });
+    }
+    assets
+}
+
+/// Rate-limit-free fallback that discovers the latest stable release via GitHub's web redirect
+/// (`github.com/<repo>/releases/latest` -> `/releases/tag/<tag>`) and lists release assets via
+/// `SHA256SUMS.txt`. Used automatically whenever `api.github.com` returns HTTP 403/429 or fails.
+fn check_latest_via_web_redirect(app_type: AppType, user_agent: &str) -> Result<ReleaseInfo> {
+    let latest_web_url = format!("https://github.com/{}/releases/latest", GITHUB_REPO);
+    let no_redirect_agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+
+    let resp = no_redirect_agent
+        .get(&latest_web_url)
+        .set("User-Agent", user_agent)
+        .call()
+        .context("Failed to connect to GitHub Releases web endpoint")?;
+
+    let resolved_url = if (300..400).contains(&resp.status()) {
+        resp.header("Location")
+            .or_else(|| resp.header("location"))
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow!("GitHub Releases redirect missing Location header"))?
+    } else {
+        resp.get_url().to_string()
+    };
+
+    let tag_name = parse_tag_from_release_url(&resolved_url)
+        .ok_or_else(|| anyhow!("Could not determine latest release tag from '{}'", resolved_url))?;
+    let version = tag_name.trim_start_matches(|c| c == 'v' || c == 'V').to_string();
+    let html_url = format!("https://github.com/{}/releases/tag/{}", GITHUB_REPO, tag_name);
+
+    let sums_url = format!(
+        "https://github.com/{}/releases/download/{}/SHA256SUMS.txt",
+        GITHUB_REPO, tag_name
+    );
+    let assets = match ureq::get(&sums_url)
+        .set("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+    {
+        Ok(r) if r.status() == 200 => match r.into_string() {
+            Ok(text) => parse_assets_from_sha256sums(&tag_name, &text),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+
+    let matching_asset = find_matching_asset(&assets, app_type);
+    Ok(ReleaseInfo {
+        tag_name,
+        version,
+        html_url,
+        asset_name: matching_asset.map(|a| a.name.clone()),
+        asset_url: matching_asset.map(|a| a.browser_download_url.clone()),
+        asset_size: matching_asset.and_then(|a| if a.size > 0 { Some(a.size) } else { None }),
+        body: None,
+        is_prerelease: false,
+    })
+}
+
 /// Query GitHub Releases for the latest published release (defaults to stable only).
 pub fn check_latest(app_type: AppType) -> Result<ReleaseInfo> {
     check_latest_with_options(app_type, false)
@@ -140,44 +247,70 @@ pub fn check_latest(app_type: AppType) -> Result<ReleaseInfo> {
 /// Query GitHub Releases for the latest published release, optionally including pre-releases.
 pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) -> Result<ReleaseInfo> {
     let user_agent = format!("zee-updater/{}", CURRENT_VERSION);
+    let auth_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .filter(|t| !t.trim().is_empty());
 
-    let release = if include_prerelease {
-        // Query release list to find the newest release (including prereleases)
-        let list_url = format!("https://api.github.com/repos/{}/releases?per_page=10", GITHUB_REPO);
-        let resp = ureq::get(&list_url)
-            .set("User-Agent", &user_agent)
-            .set("Accept", "application/vnd.github+json")
-            .timeout(std::time::Duration::from_secs(10))
-            .call()
-            .context("Failed to connect to GitHub Releases API")?;
+    let api_result: Result<GithubReleaseResponse> = (|| {
+        if include_prerelease {
+            // Query release list to find the newest release (including prereleases)
+            let list_url = format!("https://api.github.com/repos/{}/releases?per_page=10", GITHUB_REPO);
+            let mut req = ureq::get(&list_url)
+                .set("User-Agent", &user_agent)
+                .set("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(10));
+            if let Some(ref tok) = auth_token {
+                req = req.set("Authorization", &format!("Bearer {}", tok.trim()));
+            }
+            let resp = req
+                .call()
+                .context("Failed to connect to GitHub Releases API")?;
 
-        if resp.status() != 200 {
-            return Err(anyhow!("GitHub API returned HTTP status {}", resp.status()));
+            if resp.status() != 200 {
+                return Err(anyhow!("GitHub API returned HTTP status {}", resp.status()));
+            }
+
+            let releases: Vec<GithubReleaseResponse> = resp.into_json()
+                .context("Failed to parse GitHub releases list JSON")?;
+
+            // Filter out drafts and find first/newest valid release
+            releases.into_iter()
+                .find(|r| !r.draft)
+                .ok_or_else(|| anyhow!("No releases found"))
+        } else {
+            // Default: Stable release only via /releases/latest
+            let api_url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+            let mut req = ureq::get(&api_url)
+                .set("User-Agent", &user_agent)
+                .set("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(10));
+            if let Some(ref tok) = auth_token {
+                req = req.set("Authorization", &format!("Bearer {}", tok.trim()));
+            }
+            let resp = req
+                .call()
+                .context("Failed to connect to GitHub Releases API")?;
+
+            if resp.status() != 200 {
+                return Err(anyhow!("GitHub API returned HTTP status {}", resp.status()));
+            }
+
+            resp.into_json()
+                .context("Failed to parse GitHub release JSON")
         }
+    })();
 
-        let releases: Vec<GithubReleaseResponse> = resp.into_json()
-            .context("Failed to parse GitHub releases list JSON")?;
-
-        // Filter out drafts and find first/newest valid release
-        releases.into_iter()
-            .find(|r| !r.draft)
-            .ok_or_else(|| anyhow!("No releases found"))?
-    } else {
-        // Default: Stable release only via /releases/latest
-        let api_url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
-        let resp = ureq::get(&api_url)
-            .set("User-Agent", &user_agent)
-            .set("Accept", "application/vnd.github+json")
-            .timeout(std::time::Duration::from_secs(10))
-            .call()
-            .context("Failed to connect to GitHub Releases API")?;
-
-        if resp.status() != 200 {
-            return Err(anyhow!("GitHub API returned HTTP status {}", resp.status()));
+    let release = match api_result {
+        Ok(r) => r,
+        Err(api_err) => {
+            // Automatic rate-limit-free fallback via github.com/releases/latest + SHA256SUMS.txt
+            // so shared IPs / NAT / corporate networks hitting GitHub API 403 rate limits still update smoothly.
+            if let Ok(web_info) = check_latest_via_web_redirect(app_type, &user_agent) {
+                return Ok(web_info);
+            }
+            return Err(api_err);
         }
-
-        resp.into_json()
-            .context("Failed to parse GitHub release JSON")?
     };
 
     let version = release.tag_name.trim_start_matches('v').to_string();
@@ -2252,6 +2385,46 @@ mod tests {
             find_matching_asset_for_platform(&assets, AppType::Gui, "windows", "x86_64")
                 .map(|a| a.name.as_str()),
             Some("zee-v0.4.18-windows-x64.zip")
+        );
+    }
+
+    #[test]
+    fn test_web_redirect_fallback_parsers_for_github_api_rate_limit() {
+        // 1. parse_tag_from_release_url extracts tag cleanly from full & relative URLs
+        assert_eq!(
+            parse_tag_from_release_url("https://github.com/kh813/zee/releases/tag/v0.4.18"),
+            Some("v0.4.18".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_url("/kh813/zee/releases/tag/v0.4.18?foo=1#top"),
+            Some("v0.4.18".to_string())
+        );
+        assert_eq!(parse_tag_from_release_url("https://github.com/kh813/zee/releases"), None);
+
+        // 2. parse_assets_from_sha256sums parses valid checksums, skips invalid/traversal entries,
+        //    and feeds directly into find_matching_asset_for_platform
+        let sums = "\
+5387686e54b405c658ce11edcc9ba7cb9e98b3c54da4cbb842dfc91e61ce3096  zee-cli-v0.4.18-linux-x64.zip
+68751cad1e6f38803ea943c9b389d90b10c28e5191ebd7234464a5c0dcc1cc59 *zee-cli-v0.4.18-macos-arm64.zip
+5a55cb6b88a5fcfdb194f86c338b7cd31993d2e1040b81e69a3f0197c3c3f8da  zee-v0.4.18-macos-arm64.zip
+cf9085e29bd837044426f32cee3aeb6e1dc24e5306bf0cf7953d281529ff9334  zee-v0.4.18-windows-x64.zip
+not-a-sha256  ignored.zip
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../evil.zip
+";
+        let assets = parse_assets_from_sha256sums("v0.4.18", sums);
+        assert_eq!(assets.len(), 4);
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Cli, "macos", "aarch64")
+                .map(|a| (a.name.as_str(), a.browser_download_url.as_str())),
+            Some((
+                "zee-cli-v0.4.18-macos-arm64.zip",
+                "https://github.com/kh813/zee/releases/download/v0.4.18/zee-cli-v0.4.18-macos-arm64.zip"
+            ))
+        );
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Gui, "macos", "aarch64")
+                .map(|a| a.name.as_str()),
+            Some("zee-v0.4.18-macos-arm64.zip")
         );
     }
 }

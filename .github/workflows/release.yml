@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 1. macOS: Apple Silicon GUI only (Zee.app)
+          # 1. macOS: Apple Silicon GUI (Zee.app) & CLI (zee)
           - name: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
@@ -91,14 +91,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      # --- macOS: GUI only (Zee.app) ---
-      - name: Build & Package macOS GUI (Zee.app)
+      # --- macOS: GUI (Zee.app) & CLI (zee) ---
+      - name: Build & Package macOS GUI (Zee.app) & CLI (zee)
         if: matrix.is_macos
         run: |
           TAG_NAME="${RELEASE_TAG:-v0.1.0}"
           VERSION="${TAG_NAME#v}"
           GUI_ARCHIVE_NAME="zee-${TAG_NAME}-${{ matrix.platform }}"
-          cargo build --release -p zee-gui --bin zeeg --target ${{ matrix.target }}
+          CLI_ARCHIVE_NAME="zee-cli-${TAG_NAME}-${{ matrix.platform }}"
+          cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee --target ${{ matrix.target }}
           mkdir -p dist/Zee.app/Contents/MacOS
           mkdir -p dist/Zee.app/Contents/Resources
           cp "target/${{ matrix.target }}/release/zeeg" dist/Zee.app/Contents/MacOS/zeeg
@@ -166,8 +167,15 @@ jobs:
           </plist>
           EOF
           codesign --force --deep --sign - "dist/Zee.app" || true
+          mkdir -p "dist/${CLI_ARCHIVE_NAME}"
+          cp "target/${{ matrix.target }}/release/zee" "dist/${CLI_ARCHIVE_NAME}/zee"
+          chmod +x "dist/${CLI_ARCHIVE_NAME}/zee"
+          strip -x "dist/${CLI_ARCHIVE_NAME}/zee" || true
+          codesign --force --sign - "dist/${CLI_ARCHIVE_NAME}/zee" || true
+          cp README.md MANUAL.md LICENSE* "dist/${CLI_ARCHIVE_NAME}/" 2>/dev/null || true
           cd dist
           zip -r "${GUI_ARCHIVE_NAME}.zip" Zee.app
+          zip -r "${CLI_ARCHIVE_NAME}.zip" "${CLI_ARCHIVE_NAME}"
           cd ..
 
       # --- Linux: CLI only (zee) ---
@@ -250,3 +258,26 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+
+  sync-homebrew-tap:
+    name: Sync Homebrew Tap
+    needs: publish-release
+    if: (startsWith(github.ref, 'refs/tags/') || inputs.tag != '') && !contains(inputs.tag || github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger kh813/homebrew-tap sync
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ -n "${HOMEBREW_TAP_TOKEN}" ]; then
+            curl --fail --silent --show-error -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              https://api.github.com/repos/kh813/homebrew-tap/dispatches \
+              -d "{\"event_type\":\"zee-release\",\"client_payload\":{\"tag\":\"${TAG_NAME}\"}}"
+            echo "Dispatched immediate Homebrew tap sync for ${TAG_NAME}."
+          else
+            echo "HOMEBREW_TAP_TOKEN secret is not configured; kh813/homebrew-tap's hourly sync-zee-release workflow will automatically update the tap for ${TAG_NAME} within 1 hour."
+          fi

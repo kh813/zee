@@ -2198,4 +2198,60 @@ mod tests {
             "check_background_update must invalidate cache when include_prerelease changes"
         );
     }
+
+    #[test]
+    fn test_release_workflow_macos_cli_assets_and_homebrew_tap_sync_contracts() {
+        // 1. Verify release.yml builds macOS GUI + macOS CLI + Linux CLI + Windows GUI and triggers Homebrew tap sync
+        let release_yml = include_str!("../../../.github/workflows/release.yml").replace("\r\n", "\n");
+        assert!(
+            release_yml.contains("-p zee-gui --bin zeeg -p zee-tui --bin zee"),
+            "macOS release job must build both GUI (zeeg) and CLI (zee) so Homebrew & CLI self-update work on macOS"
+        );
+        assert!(
+            release_yml.contains(r#"CLI_ARCHIVE_NAME="zee-cli-${TAG_NAME}-${{ matrix.platform }}""#)
+                && release_yml.contains(r#"zip -r "${CLI_ARCHIVE_NAME}.zip" "${CLI_ARCHIVE_NAME}""#),
+            "macOS release job must package zee-cli-<tag>-macos-arm64.zip"
+        );
+        assert!(
+            release_yml.contains("sync-homebrew-tap:")
+                && release_yml.contains("kh813/homebrew-tap/dispatches"),
+            "release.yml must include sync-homebrew-tap job to keep Homebrew tap synchronized"
+        );
+
+        // 2. Verify find_matching_asset_for_platform resolves all 4 release artifacts accurately
+        let make_asset = |name: &str| ReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{}", name),
+            size: 1024,
+        };
+        let assets = vec![
+            make_asset("SHA256SUMS.txt"),
+            make_asset("zee-v0.4.18-macos-arm64.zip"),
+            make_asset("zee-cli-v0.4.18-macos-arm64.zip"),
+            make_asset("zee-cli-v0.4.18-linux-x64.zip"),
+            make_asset("zee-v0.4.18-windows-x64.zip"),
+        ];
+
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Gui, "macos", "aarch64")
+                .map(|a| a.name.as_str()),
+            Some("zee-v0.4.18-macos-arm64.zip")
+        );
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Cli, "macos", "aarch64")
+                .map(|a| a.name.as_str()),
+            Some("zee-cli-v0.4.18-macos-arm64.zip"),
+            "macOS CLI self-updater must match zee-cli-*-macos-arm64.zip instead of failing with None"
+        );
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Cli, "linux", "x86_64")
+                .map(|a| a.name.as_str()),
+            Some("zee-cli-v0.4.18-linux-x64.zip")
+        );
+        assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Gui, "windows", "x86_64")
+                .map(|a| a.name.as_str()),
+            Some("zee-v0.4.18-windows-x64.zip")
+        );
+    }
 }

@@ -108,6 +108,7 @@ pub struct App {
     pub cursor_screen_pos: Option<(u16, u16)>,
     pub available_update: Option<String>,
     pub update_rx: std::sync::mpsc::Receiver<String>,
+    pub pending_chord: Option<char>,
 }
 
 impl App {
@@ -286,6 +287,7 @@ impl App {
             cursor_screen_pos: None,
             available_update: cached_update,
             update_rx,
+            pending_chord: None,
         };
 
         app.update_active_outline();
@@ -597,11 +599,11 @@ impl App {
                 menu: Menu::new("Templates", template_items),
             },
             MenuItem::Action { label: i18n.get("menu.file.open").to_string(), action: Action::Open, shortcut: Some("Ctrl+O".to_string()) },
-            MenuItem::Action { label: i18n.get("menu.file.open_folder").to_string(), action: Action::OpenFolder, shortcut: Some("Ctrl+Shift+O".to_string()) },
+            MenuItem::Action { label: i18n.get("menu.file.open_folder").to_string(), action: Action::OpenFolder, shortcut: Some("Ctrl+K O".to_string()) },
             MenuItem::Action { label: i18n.get("menu.file.fuzzy_finder").to_string(), action: Action::FuzzyFinder, shortcut: Some("Ctrl+P".to_string()) },
             MenuItem::Action { label: i18n.get("menu.file.open_gdrive").to_string(), action: Action::OpenGoogleDrive, shortcut: None },
             MenuItem::Separator,
-            MenuItem::Action { label: i18n.get("menu.file.reload").to_string(), action: Action::ReloadFile, shortcut: Some("Ctrl+Shift+R".to_string()) },
+            MenuItem::Action { label: i18n.get("menu.file.reload").to_string(), action: Action::ReloadFile, shortcut: Some("Ctrl+K R".to_string()) },
             MenuItem::Separator,
         ];
 
@@ -626,7 +628,7 @@ impl App {
         });
         file_items.push(MenuItem::Separator);
         file_items.push(MenuItem::Action { label: i18n.get("menu.file.save").to_string(), action: Action::Save, shortcut: Some("Ctrl+S".to_string()) });
-        file_items.push(MenuItem::Action { label: i18n.get("menu.file.save_as").to_string(), action: Action::SaveAs, shortcut: Some("Ctrl+Shift+S".to_string()) });
+        file_items.push(MenuItem::Action { label: i18n.get("menu.file.save_as").to_string(), action: Action::SaveAs, shortcut: Some("Ctrl+K S".to_string()) });
         file_items.push(MenuItem::Separator);
         file_items.push(MenuItem::Action {
             label: i18n.get("menu.file.export_config").to_string(),
@@ -702,7 +704,7 @@ impl App {
                 MenuItem::Action { label: i18n.get("menu.edit.find_next").to_string(), action: Action::FindNext, shortcut: Some("Enter / F3".to_string()) },
                 MenuItem::Action { label: i18n.get("menu.edit.find_prev").to_string(), action: Action::FindPrev, shortcut: Some("Shift+Enter / Alt+Enter".to_string()) },
                 MenuItem::Action { label: i18n.get("menu.edit.replace").to_string(), action: Action::Replace, shortcut: Some("Ctrl+R".to_string()) },
-                MenuItem::Action { label: i18n.get("menu.edit.project_search").to_string(), action: Action::ProjectSearch, shortcut: Some("Ctrl+Shift+F".to_string()) },
+                MenuItem::Action { label: i18n.get("menu.edit.project_search").to_string(), action: Action::ProjectSearch, shortcut: Some("Ctrl+K F".to_string()) },
                 MenuItem::Separator,
                 MenuItem::Action { label: i18n.get("menu.edit.select_all").to_string(), action: Action::SelectAll, shortcut: Some("Ctrl+A".to_string()) },
                 MenuItem::Action { label: i18n.get("menu.edit.toggle_comment").to_string(), action: Action::ToggleComment, shortcut: Some("Ctrl+/".to_string()) },
@@ -1146,10 +1148,15 @@ impl App {
             ),
             cursor::Hide
         )?;
+        // Also enable xterm modifyOtherKeys (level 1) so terminals that do not implement Kitty
+        // keyboard protocol (e.g. xterm, iTerm2 default, tmux with extended-keys) still distinguish
+        // Ctrl+Shift+<letter> shortcuts such as Ctrl+Shift+O.
+        let _ = write!(stdout, "\x1b[>4;1m");
         
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
             let mut stdout = io::stdout();
+            let _ = write!(stdout, "\x1b[>4;0m");
             let _ = execute!(stdout, event::PopKeyboardEnhancementFlags);
             let _ = terminal::disable_raw_mode();
             let _ = write!(stdout, "\x1b]112\x07");
@@ -1167,6 +1174,7 @@ impl App {
     }
 
     fn cleanup_terminal(&self, stdout: &mut Stdout) -> Result<()> {
+        let _ = write!(stdout, "\x1b[>4;0m");
         let _ = execute!(stdout, event::PopKeyboardEnhancementFlags);
         terminal::disable_raw_mode()?;
         let _ = write!(stdout, "\x1b]112\x07");
@@ -1206,16 +1214,40 @@ impl App {
         };
         let normalized_lower_char = normalized_char.map(|c| c.to_ascii_lowercase());
 
+        // Resolve pending Ctrl+K chord (works on all terminals including macOS Terminal.app,
+        // where Ctrl+Shift+<letter> cannot be distinguished from Ctrl+<letter> or is swallowed).
+        if let Some('k') = self.pending_chord.take() {
+            if let Some(ch) = normalized_lower_char {
+                match ch {
+                    'o' => { self.perform_action(Action::OpenFolder); return; }
+                    's' => { self.perform_action(Action::SaveAs); return; }
+                    'f' => { self.perform_action(Action::ProjectSearch); return; }
+                    'r' => { self.perform_action(Action::ReloadFile); return; }
+                    _ => return,
+                }
+            }
+            return;
+        }
+
+        // Treat SUPER (Cmd on terminals that forward it via Kitty keyboard protocol) as primary
+        // shortcut modifier alongside CONTROL, and treat uppercase ASCII char with Ctrl/Super
+        // as Shift+letter even if a terminal omits the SHIFT modifier bit.
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::SUPER);
+        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+        let has_shift = key.modifiers.contains(KeyModifiers::SHIFT)
+            || (has_ctrl && matches!(normalized_char, Some(c) if c.is_ascii_uppercase()));
+
         // Custom keybinding overrides from config.toml [keybindings]
         if self.focus != Focus::Dialog {
             let mut key_str = String::new();
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if has_ctrl {
                 key_str.push_str("ctrl-");
             }
-            if key.modifiers.contains(KeyModifiers::ALT) {
+            if has_alt {
                 key_str.push_str("alt-");
             }
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
+            if has_shift {
                 key_str.push_str("shift-");
             }
             let key_code_str = match key.code {
@@ -1255,11 +1287,7 @@ impl App {
             return;
         }
 
-        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
-        let has_shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
-        // Global shortcuts (Ctrl+...) only if not in a dialog
+        // Global shortcuts (Ctrl+... / Cmd+...) only if not in a dialog
         if self.focus != Focus::Dialog && has_ctrl && !has_alt && !has_shift {
             // When inside Find panel, intercept Ctrl+P and Ctrl+N for search navigation
             if self.focus == Focus::Panel && matches!(normalized_lower_char, Some('p') | Some('n')) {
@@ -1314,6 +1342,7 @@ impl App {
                     'b' => { self.perform_action(Action::ToggleSidebar); return; }
                     'h' => { self.perform_action(Action::About); return; }
                     'e' => { self.perform_action(Action::ToggleViMode); return; }
+                    'k' => { self.pending_chord = Some('k'); return; }
                     'l' => { self.needs_clear = true; return; }
                     ',' => { self.perform_action(Action::OpenSettings); return; }
                     '/' | '_' => { self.perform_action(Action::ToggleComment); return; }
@@ -1419,6 +1448,7 @@ impl App {
                     '1' => { self.perform_action(Action::ToggleFiles); return; }
                     '2' => { self.perform_action(Action::ToggleOutline); return; }
                     'i' => { self.perform_action(Action::ToggleViMode); return; }
+                    'o' => { self.perform_action(Action::OpenFolder); return; }
                     _ => {}
                 }
             }
@@ -5793,6 +5823,7 @@ impl App {
                 self.open_settings_dialog();
             }
             Action::OpenFolder => {
+                self.active_menu = None;
                 self.focus = Focus::Dialog;
                 self.pending_op = PendingOp::OpenFolder;
                 self.current_dialog = Some(Box::new(dialog::OpenFolderDialog::new(Some(&self.sidebar.file_tree.root_path), &self.i18n)));
@@ -7753,13 +7784,17 @@ impl App {
             self.renderer.set_cell(x + dx, y, Cell { ch: ' ', bg, ..Default::default() });
         }
 
-        // Left segment: File status and path
-        let modified = if buffer.is_modified() { "[+] " } else { "" };
-        let filename = buffer.path.as_ref()
-            .and_then(|p| p.file_name())
-            .map(|f| f.to_string_lossy())
-            .unwrap_or_else(|| std::borrow::Cow::Borrowed(self.i18n.get("status.no_name")));
-        let left_text = format!(" {}{}", modified, filename);
+        // Left segment: Chord hint or File status and path
+        let left_text = if self.pending_chord == Some('k') {
+            " [Ctrl+K] O:Folder  S:SaveAs  F:Search  R:Reload  (Esc)".to_string()
+        } else {
+            let modified = if buffer.is_modified() { "[+] " } else { "" };
+            let filename = buffer.path.as_ref()
+                .and_then(|p| p.file_name())
+                .map(|f| f.to_string_lossy())
+                .unwrap_or_else(|| std::borrow::Cow::Borrowed(self.i18n.get("status.no_name")));
+            format!(" {}{}", modified, filename)
+        };
 
         // Right segment components
         let (line, col) = buffer.char_to_line_col(buffer.cursor);
@@ -12415,6 +12450,121 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_open_folder_shortcuts_ctrl_shift_uppercase_super_alt_and_ctrl_k_chord() {
+        let trigger_and_assert = |events: &[KeyEvent], expected: PendingOp, label: &str| {
+            let mut app = App::new(vec![]).expect("init app");
+            app.focus = Focus::Editor;
+            app.current_dialog = None;
+            app.pending_op = PendingOp::None;
+            for &ev in events {
+                app.handle_key(ev);
+            }
+            assert!(
+                app.current_dialog.is_some(),
+                "{} must open a dialog",
+                label
+            );
+            assert_eq!(
+                app.pending_op, expected,
+                "{} must set pending_op to {:?}",
+                label, expected
+            );
+        };
+
+        // 1. Lowercase Ctrl+o opens File dialog (not OpenFolder)
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)],
+            PendingOp::Open,
+            "Ctrl+o",
+        );
+
+        // 2. Ctrl+Shift+o (explicit SHIFT modifier) opens Folder dialog
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)],
+            PendingOp::OpenFolder,
+            "Ctrl+Shift+o",
+        );
+
+        // 3. Ctrl+'O' (uppercase char without SHIFT flag, as sent by some terminals) opens Folder dialog
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('O'), KeyModifiers::CONTROL)],
+            PendingOp::OpenFolder,
+            "Ctrl+O (uppercase without SHIFT flag)",
+        );
+
+        // 4. Cmd+Shift+o and Cmd+'O' (SUPER modifier from Kitty/Ghostty/WezTerm) open Folder dialog
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER | KeyModifiers::SHIFT)],
+            PendingOp::OpenFolder,
+            "Cmd+Shift+o",
+        );
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SUPER)],
+            PendingOp::OpenFolder,
+            "Cmd+O (uppercase)",
+        );
+
+        // 5. Alt+o opens Folder dialog
+        trigger_and_assert(
+            &[KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)],
+            PendingOp::OpenFolder,
+            "Alt+o",
+        );
+
+        // 6. Universal Ctrl+K chord (works on macOS Terminal.app / SSH / tmux):
+        //    Ctrl+K -> o, Ctrl+K -> Ctrl+O, Ctrl+K -> 'お' (IME), Ctrl+K -> s (SaveAs)
+        trigger_and_assert(
+            &[
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            ],
+            PendingOp::OpenFolder,
+            "Ctrl+K -> o",
+        );
+        trigger_and_assert(
+            &[
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            ],
+            PendingOp::OpenFolder,
+            "Ctrl+K -> Ctrl+O",
+        );
+        trigger_and_assert(
+            &[
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('お'), KeyModifiers::NONE),
+            ],
+            PendingOp::OpenFolder,
+            "Ctrl+K -> お (IME)",
+        );
+        trigger_and_assert(
+            &[
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            ],
+            PendingOp::SaveAs,
+            "Ctrl+K -> s",
+        );
+
+        // 7. Ctrl+K followed by Esc cancels chord without opening dialog or mutating buffer
+        let mut app = App::new(vec![]).expect("init app");
+        app.focus = Focus::Editor;
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.pending_chord, Some('k'));
+        app.render_status();
+        let (_, sy, sw, _) = app.layout.status_bounds();
+        let status_row: String = (0..sw).map(|x| app.renderer.get_cell(x, sy).ch).collect();
+        assert!(
+            status_row.contains("[Ctrl+K]"),
+            "Status bar should display [Ctrl+K] chord hint while waiting for second key, got: {:?}",
+            status_row
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.pending_chord, None);
+        assert!(app.current_dialog.is_none());
     }
 }
 

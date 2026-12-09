@@ -1,4 +1,4 @@
-.PHONY: all default local tui cli gui test check install package clean help
+.PHONY: all default local tui cli gui test check install package sweep clean help
 
 SHELL := /bin/bash
 
@@ -40,15 +40,32 @@ endif
 
 DIST_DIR := dist
 
+# Automatic target/ cleanup settings (override via `make SWEEP=0`, `SWEEP_DAYS=7`, etc.)
+SWEEP ?= 1
+SWEEP_DAYS ?= 14
+SWEEP_INCR_DAYS ?= 7
+SWEEP_MAXSIZE_GB ?= 15
+
+# Run sweep at the end of standalone `tui`/`cli`/`gui` calls without duplicating when invoked via `local`
+STANDALONE_SUBTARGET := $(if $(and $(MAKECMDGOALS),$(if $(filter local all default install package,$(MAKECMDGOALS)),,1)),1,)
+
+define AUTO_SWEEP
+	@if [ "$(SWEEP)" = "1" ] && [ -d target ]; then \
+		$(MAKE) --no-print-directory sweep; \
+	fi
+endef
+
 # Default: build for the current OS
 default: local
 
 ifeq ($(OS_TYPE),windows)
 local: gui
+	$(AUTO_SWEEP)
 	@echo ""
 	@echo "==> Build complete for $(OS_TYPE) ($(UNAME_M)) in $(DIST_DIR)/"
 else
 local: tui gui
+	$(AUTO_SWEEP)
 	@echo ""
 	@echo "==> Build complete for $(OS_TYPE) ($(UNAME_M)) in $(DIST_DIR)/"
 endif
@@ -69,6 +86,9 @@ cli:
 		codesign --force --sign - $(DIST_DIR)/$(ZEE_TUI_BIN) 2>/dev/null || true; \
 	fi
 	@echo "Built $(DIST_DIR)/$(ZEE_TUI_BIN) and $(DIST_DIR)/zee-cli"
+ifneq ($(STANDALONE_SUBTARGET),)
+	$(AUTO_SWEEP)
+endif
 
 gui: $(GUI_TARGET)
 
@@ -147,6 +167,9 @@ macos-gui:
 	@codesign --force --deep --sign - $(DIST_DIR)/Zee.app 2>/dev/null || true
 	@touch $(DIST_DIR)/Zee.app
 	@echo "Built $(DIST_DIR)/Zee.app"
+ifneq ($(STANDALONE_SUBTARGET),)
+	$(AUTO_SWEEP)
+endif
 
 linux-gui:
 	@mkdir -p $(DIST_DIR)
@@ -156,6 +179,9 @@ linux-gui:
 	@cp target/release/zee $(DIST_DIR)/zee
 	@cp target/release/zeeg $(DIST_DIR)/zeeg
 	@echo "Built $(DIST_DIR)/zee (Dual GUI/CLI) and $(DIST_DIR)/zeeg (GUI only)"
+ifneq ($(STANDALONE_SUBTARGET),)
+	$(AUTO_SWEEP)
+endif
 
 windows-gui:
 	@mkdir -p $(DIST_DIR)
@@ -163,14 +189,19 @@ windows-gui:
 	cargo build --release -p zee-gui $(CARGO_FLAGS)
 	@cp target/release/zeeg.exe $(DIST_DIR)/zee.exe
 	@echo "Built $(DIST_DIR)/zee.exe"
+ifneq ($(STANDALONE_SUBTARGET),)
+	$(AUTO_SWEEP)
+endif
 
 test:
 	@echo "==> Running workspace tests..."
 	cargo test --workspace
+	$(AUTO_SWEEP)
 
 check:
 	@echo "==> Checking workspace..."
 	cargo check --workspace --all-targets
+	$(AUTO_SWEEP)
 
 install: local
 	@echo "==> Installing binaries..."
@@ -229,6 +260,30 @@ package: local
 	fi
 	@echo "Created package archives in $(DIST_DIR)/"
 
+sweep:
+	@if [ ! -d target ]; then \
+		echo "==> target/ does not exist; nothing to sweep."; \
+	else \
+		echo "==> Sweeping stale build artifacts in target/ (days=$(SWEEP_DAYS), incr_days=$(SWEEP_INCR_DAYS), max=$(SWEEP_MAXSIZE_GB)GB)..."; \
+		for inc_dir in target/*/incremental target/*/*/incremental; do \
+			if [ -d "$$inc_dir" ]; then \
+				find "$$inc_dir" -mindepth 1 -maxdepth 1 -type d -mtime +$(SWEEP_INCR_DAYS) -exec rm -rf {} + 2>/dev/null || true; \
+			fi; \
+		done; \
+		if cargo sweep --version >/dev/null 2>&1; then \
+			cargo sweep --time $(SWEEP_DAYS); \
+			TARGET_KB=$$(du -sk target 2>/dev/null | awk '{print $$1}'); \
+			MAX_KB=$$(( $(SWEEP_MAXSIZE_GB) * 1024 * 1024 )); \
+			if [ -n "$$TARGET_KB" ] && [ "$$TARGET_KB" -gt "$$MAX_KB" ]; then \
+				echo "==> target/ exceeds $(SWEEP_MAXSIZE_GB)GB; trimming oldest artifacts..."; \
+				cargo sweep --maxsize $(SWEEP_MAXSIZE_GB)GB; \
+			fi; \
+		else \
+			echo "Note: cargo-sweep not installed (install with: cargo install cargo-sweep --locked)"; \
+		fi; \
+		echo "==> target/ size: $$(du -sh target 2>/dev/null | awk '{print $$1}')"; \
+	fi
+
 clean:
 	rm -rf $(DIST_DIR)
 	cargo clean
@@ -242,5 +297,11 @@ help:
 	@echo "  make check        - Run cargo check across all crates"
 	@echo "  make install      - Install binaries to ~/.local/bin (and ~/Applications on macOS)"
 	@echo "  make package      - Create release archive (tar.gz / zip) in $(DIST_DIR)/"
+	@echo "  make sweep        - Prune stale build artifacts in target/ (keeps recent & sccache)"
 	@echo "  make clean        - Remove $(DIST_DIR)/ and target/ build artifacts"
 	@echo "  make help         - Show this help message"
+	@echo ""
+	@echo "Sweep options (auto-runs after build/test/check; set SWEEP=0 to skip):"
+	@echo "  SWEEP_DAYS=$(SWEEP_DAYS)       - Delete target/ artifacts older than N days"
+	@echo "  SWEEP_INCR_DAYS=$(SWEEP_INCR_DAYS)   - Delete incremental/ dirs older than N days"
+	@echo "  SWEEP_MAXSIZE_GB=$(SWEEP_MAXSIZE_GB) - Trim oldest artifacts if target/ exceeds N GB"

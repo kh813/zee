@@ -521,24 +521,28 @@ pub fn apply_update(asset_url: &str, app_type: AppType) -> Result<()> {
         if app_type == AppType::Gui {
             return apply_macos_gui_bundle(&archive_bytes, &current_exe);
         } else {
-            return apply_unix_binary(&archive_bytes, &current_exe, "zee", false);
+            return apply_unix_binary(&archive_bytes, &current_exe, &["zee"], false);
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let bin_name = if app_type == AppType::Gui { "zeeg" } else { "zee" };
         let is_gui = app_type == AppType::Gui;
-        return apply_unix_binary(&archive_bytes, &current_exe, bin_name, is_gui);
+        let candidates: &[&str] = if is_gui {
+            &["Zee", "zeeg"]
+        } else {
+            &["zee"]
+        };
+        return apply_unix_binary(&archive_bytes, &current_exe, candidates, is_gui);
     }
 
     #[cfg(target_os = "windows")]
     {
         let is_gui = app_type == AppType::Gui;
         let candidates: &[&str] = if is_gui {
-            &["zeeg.exe", "zee.exe"]
+            &["Zee.exe", "zeeg.exe", "zee.exe"]
         } else {
-            &["zee.exe", "zeeg.exe"]
+            &["zee.exe", "Zee.exe", "zeeg.exe"]
         };
         return apply_windows_binary(&archive_bytes, &current_exe, candidates, is_gui);
     }
@@ -831,16 +835,26 @@ fn extract_zip_app_bundle(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf> 
 }
 
 #[cfg(unix)]
-fn apply_unix_binary(archive_bytes: &[u8], current_exe: &Path, target_bin_name: &str, is_gui: bool) -> Result<()> {
+fn apply_unix_binary(archive_bytes: &[u8], current_exe: &Path, target_candidates: &[&str], is_gui: bool) -> Result<()> {
     let staging_dir = tempfile_staging_dir("zee-update")?;
-    let new_bin_path = staging_dir.join(target_bin_name);
 
-    // Extract binary from zip or tar.gz
-    if archive_bytes.starts_with(b"PK") {
-        extract_zip_binary(archive_bytes, target_bin_name, &new_bin_path)?;
+    // Extract binary from zip or tar.gz (trying preferred candidate names in order, e.g. Zee -> zeeg)
+    let new_bin_path = if archive_bytes.starts_with(b"PK") {
+        let found_name = extract_zip_binary_candidates(archive_bytes, target_candidates, &staging_dir)?;
+        staging_dir.join(found_name)
     } else {
-        extract_tar_gz_binary(archive_bytes, target_bin_name, &new_bin_path)?;
-    }
+        let mut extracted = None;
+        for candidate in target_candidates {
+            let dest = staging_dir.join(candidate);
+            if extract_tar_gz_binary(archive_bytes, candidate, &dest).is_ok() {
+                extracted = Some(dest);
+                break;
+            }
+        }
+        extracted.ok_or_else(|| {
+            anyhow!("None of the binaries {:?} found in update archive", target_candidates)
+        })?
+    };
 
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&new_bin_path, fs::Permissions::from_mode(0o755))
@@ -1717,7 +1731,7 @@ mod tests {
             })
             .collect();
 
-        // 3. Ensure exact match with standard 3 patterns only
+        // 3. Ensure exact match with standard 3 platform matrix jobs
         assert_eq!(
             target_names,
             vec!["macos-arm64", "linux-x64", "windows-x64"],
@@ -1727,11 +1741,13 @@ mod tests {
         assert_eq!(
             target_names.len(),
             3,
-            "Release workflow must have exactly 3 build targets (macOS GUI, Linux CLI, Windows GUI)."
+            "Release workflow must have exactly 3 build targets (macOS GUI+CLI, Linux GUI+CLI, Windows GUI)."
         );
 
-        // 4. Enforce per-OS GUI/CLI separation in release.yml:
-        //    macOS = GUI only, Windows = GUI only, Linux = CLI only.
+        // 4. Enforce per-OS GUI/CLI binary naming and packaging in release.yml:
+        //    macOS   = GUI (Zee.app, Contents/MacOS/Zee) + CLI (zee)
+        //    Linux   = GUI (Zee) + CLI (zee)
+        //    Windows = GUI only (Zee.exe)
         let content = content.replace("\r\n", "\n");
         let macos_start = content
             .find("# --- macOS:")
@@ -1752,8 +1768,10 @@ mod tests {
         let windows_section = &content[windows_start..stats_start];
 
         assert!(
-            macos_section.contains("-p zee-gui --bin zeeg"),
-            "macOS standard release must build GUI (zeeg)"
+            macos_section.contains("-p zee-gui --bin zeeg")
+                && macos_section.contains("dist/Zee.app/Contents/MacOS/Zee")
+                && macos_section.contains("<string>Zee</string>"),
+            "macOS standard release must build GUI as Zee.app (Contents/MacOS/Zee)"
         );
         assert!(
             macos_section.contains("-p zee-tui --bin zee")
@@ -1763,17 +1781,23 @@ mod tests {
         );
 
         assert!(
-            linux_section.contains("-p zee-tui --bin zee"),
-            "Linux standard release must build CLI (zee)"
+            linux_section.contains("-p zee-gui --bin zeeg")
+                && linux_section.contains("libwayland-dev")
+                && linux_section.contains("dist/${GUI_ARCHIVE_NAME}/Zee")
+                && linux_section.contains(r#"GUI_ARCHIVE_NAME="zee-${TAG_NAME}-${{ matrix.platform }}""#),
+            "Linux standard release must build and package GUI (Zee) as zee-*-linux-x64.zip"
         );
         assert!(
-            !linux_section.contains("zee-gui") && !linux_section.contains("zeeg"),
-            "CRITICAL REGRESSION: Linux standard release must be CLI only (no zee-gui / zeeg)"
+            linux_section.contains("-p zee-tui --bin zee")
+                && linux_section.contains("dist/${CLI_ARCHIVE_NAME}/zee")
+                && linux_section.contains(r#"CLI_ARCHIVE_NAME="zee-cli-${TAG_NAME}-${{ matrix.platform }}""#),
+            "Linux standard release must build and package CLI (zee) as zee-cli-*-linux-x64.zip"
         );
 
         assert!(
-            windows_section.contains("-p zee-gui --bin zeeg"),
-            "Windows standard release must build GUI (zeeg)"
+            windows_section.contains("-p zee-gui --bin zeeg")
+                && windows_section.contains("dist/${GUI_ARCHIVE_NAME}/Zee.exe"),
+            "Windows standard release must build GUI as Zee.exe"
         );
         assert!(
             !windows_section.contains("zee-tui")
@@ -1782,7 +1806,7 @@ mod tests {
             "CRITICAL REGRESSION: Windows standard release must be GUI only (no zee-tui / CLI zip)"
         );
 
-        // 5. warm-release-cache.yml must mirror the exact same per-OS GUI/CLI separation
+        // 5. warm-release-cache.yml must mirror the exact same per-OS build targets
         let warm_yml = fs::read_to_string(workspace_root.join(".github/workflows/warm-release-cache.yml"))
             .expect("warm-release-cache.yml must exist")
             .replace("\r\n", "\n");
@@ -1801,12 +1825,15 @@ mod tests {
             .map(|o| warm_linux_start + o)
             .unwrap_or(warm_win_start);
         assert!(
-            !warm_yml[warm_mac_start..warm_linux_start].contains("zee-tui"),
-            "warm-release-cache.yml macOS step must warm GUI only (no zee-tui)"
+            warm_yml[warm_mac_start..warm_linux_start].contains("-p zee-gui --bin zeeg")
+                && warm_yml[warm_mac_start..warm_linux_start].contains("-p zee-tui --bin zee"),
+            "warm-release-cache.yml macOS step must warm both GUI and CLI"
         );
         assert!(
-            !warm_yml[warm_linux_start..warm_win_build_start].contains("zee-gui"),
-            "warm-release-cache.yml Linux step must warm CLI only (no zee-gui)"
+            warm_yml[warm_linux_start..warm_win_build_start].contains("libwayland-dev")
+                && warm_yml[warm_linux_start..warm_win_build_start].contains("-p zee-gui --bin zeeg")
+                && warm_yml[warm_linux_start..warm_win_build_start].contains("-p zee-tui --bin zee"),
+            "warm-release-cache.yml Linux step must install GUI deps and warm both GUI and CLI"
         );
         assert!(
             !warm_yml[warm_win_build_start..].contains("zee-tui"),
@@ -2315,8 +2342,12 @@ mod tests {
             "Windows open_url must use ShellExecuteW rather than cmd /c start"
         );
         assert!(
-            prod.contains(r#"&["zeeg.exe", "zee.exe"]"#),
-            "Windows GUI self-update must prioritize zeeg.exe over zee.exe"
+            prod.contains(r#"&["Zee.exe", "zeeg.exe", "zee.exe"]"#),
+            "Windows GUI self-update must prioritize Zee.exe over legacy zeeg.exe and zee.exe"
+        );
+        assert!(
+            prod.contains(r#"&["Zee", "zeeg"]"#),
+            "Linux GUI self-update must prioritize Zee over legacy zeeg"
         );
         assert!(
             prod.contains(r#"open \"$2\""#) && prod.contains(r#".arg("zee-relaunch")"#),
@@ -2351,7 +2382,7 @@ mod tests {
             "release.yml must include sync-homebrew-tap job to keep Homebrew tap synchronized"
         );
 
-        // 2. Verify find_matching_asset_for_platform resolves all 4 release artifacts accurately
+        // 2. Verify find_matching_asset_for_platform resolves all 5 release artifacts accurately
         let make_asset = |name: &str| ReleaseAsset {
             name: name.to_string(),
             browser_download_url: format!("https://example.invalid/{}", name),
@@ -2361,6 +2392,7 @@ mod tests {
             make_asset("SHA256SUMS.txt"),
             make_asset("zee-v0.4.18-macos-arm64.zip"),
             make_asset("zee-cli-v0.4.18-macos-arm64.zip"),
+            make_asset("zee-v0.4.18-linux-x64.zip"),
             make_asset("zee-cli-v0.4.18-linux-x64.zip"),
             make_asset("zee-v0.4.18-windows-x64.zip"),
         ];
@@ -2377,6 +2409,12 @@ mod tests {
             "macOS CLI self-updater must match zee-cli-*-macos-arm64.zip instead of failing with None"
         );
         assert_eq!(
+            find_matching_asset_for_platform(&assets, AppType::Gui, "linux", "x86_64")
+                .map(|a| a.name.as_str()),
+            Some("zee-v0.4.18-linux-x64.zip"),
+            "Linux GUI self-updater must match zee-*-linux-x64.zip"
+        );
+        assert_eq!(
             find_matching_asset_for_platform(&assets, AppType::Cli, "linux", "x86_64")
                 .map(|a| a.name.as_str()),
             Some("zee-cli-v0.4.18-linux-x64.zip")
@@ -2386,6 +2424,44 @@ mod tests {
                 .map(|a| a.name.as_str()),
             Some("zee-v0.4.18-windows-x64.zip")
         );
+    }
+
+    #[test]
+    fn test_extract_capitalized_gui_binaries_zee_and_zee_exe() {
+        use std::io::{Cursor, Write};
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        // 1. Windows GUI archive containing Zee.exe
+        let mut win_buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut win_buf));
+            let opts = SimpleFileOptions::default();
+            zw.start_file("zee-v0.4.21-windows-x64/Zee.exe", opts).unwrap();
+            zw.write_all(b"windows gui Zee.exe").unwrap();
+            zw.finish().unwrap();
+        }
+        let win_dir = tempfile_staging_dir("test-win-cap-gui").unwrap();
+        let found_win = extract_zip_binary_candidates(&win_buf, &["Zee.exe", "zeeg.exe", "zee.exe"], &win_dir).unwrap();
+        assert_eq!(found_win, "Zee.exe");
+        assert_eq!(fs::read(win_dir.join("Zee.exe")).unwrap(), b"windows gui Zee.exe");
+        let _ = fs::remove_dir_all(&win_dir);
+
+        // 2. Linux GUI archive containing Zee (and legacy fallback to zeeg)
+        let mut lin_buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut lin_buf));
+            let opts = SimpleFileOptions::default();
+            zw.start_file("zee-v0.4.21-linux-x64/Zee", opts).unwrap();
+            zw.write_all(b"linux gui Zee").unwrap();
+            zw.start_file("zee-v0.4.21-linux-x64/Zee.desktop", opts).unwrap();
+            zw.write_all(b"[Desktop Entry]").unwrap();
+            zw.finish().unwrap();
+        }
+        let lin_dir = tempfile_staging_dir("test-lin-cap-gui").unwrap();
+        let found_lin = extract_zip_binary_candidates(&lin_buf, &["Zee", "zeeg"], &lin_dir).unwrap();
+        assert_eq!(found_lin, "Zee");
+        assert_eq!(fs::read(lin_dir.join("Zee")).unwrap(), b"linux gui Zee");
+        let _ = fs::remove_dir_all(&lin_dir);
     }
 
     #[test]

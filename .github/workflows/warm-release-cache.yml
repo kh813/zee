@@ -86,21 +86,31 @@ jobs:
           shared-key: "release-${{ matrix.name }}"
           cache-on-failure: true
 
-      - name: Warm macOS GUI release build cache
+      - name: Warm macOS GUI & CLI release build cache
         if: matrix.is_macos
-        run: cargo build --release -p zee-gui --bin zeeg --target ${{ matrix.target }}
+        run: cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee --target ${{ matrix.target }}
 
-      - name: Install mold linker (Linux)
+      - name: Install Linux system dependencies
         if: matrix.is_linux
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold clang
+          sudo apt-get install -y --no-install-recommends \
+            mold \
+            clang \
+            libwayland-dev \
+            wayland-protocols \
+            libxkbcommon-dev \
+            libx11-xcb-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libfontconfig1-dev \
+            pkg-config
 
-      - name: Warm Linux CLI release build cache
+      - name: Warm Linux GUI & CLI release build cache
         if: matrix.is_linux
         env:
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
-        run: cargo build --release -p zee-tui --bin zee --target ${{ matrix.target }}
+        run: cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee --target ${{ matrix.target }}
 
       - name: Warm Windows GUI release build cache
         if: matrix.is_windows

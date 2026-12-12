@@ -1,10 +1,10 @@
 # zee User Manual / ユーザーマニュアル
 
 **zee** is a lightweight, modern GUI and CLI text editor built for plain text, Markdown, code, and configuration files.  
-It provides a native hardware-accelerated desktop application (`Zee.app` / `zee.exe` / `zee --gui`) alongside a high-performance terminal interface (`zee` / `zee-cli`) running across macOS, Linux, and Windows — including seamlessly over SSH.
+It provides a native hardware-accelerated desktop application (`Zee.app` / `Zee.exe` / `Zee`) alongside a high-performance terminal interface (`zee`) running across macOS, Linux, and Windows — including seamlessly over SSH.
 
 **zee** は、プレーンテキスト、Markdown、ソースコード、設定ファイル編集のための軽量・モダンなGUI & CLIテキストエディタです。  
-macOS、Linux、Windows上で動作し、ハードウェアアクセラレーションによるデスクトップGUI（`Zee.app` / `zee.exe` / `zee --gui`）と、ターミナルやSSH経由で軽快に動くCLI（`zee` / `zee-cli`）の両方をフルサポートしています。
+macOS、Linux、Windows上で動作し、ハードウェアアクセラレーションによるデスクトップGUI（`Zee.app` / `Zee.exe` / `Zee`）と、ターミナルやSSH経由で軽快に動くCLI（`zee`）の両方をフルサポートしています。
 
 ---
 
@@ -31,18 +31,17 @@ Download the pre-compiled archive for your OS from the [GitHub Releases page](ht
 
 | Platform / プラットフォーム | Package / パッケージ | Contents / 収録バイナリ | Notes / 備考 |
 | :--- | :--- | :--- | :--- |
-| **macOS Apple Silicon** | `zee-v0.x.x-macos-arm64.zip` | `Zee.app` | Drag & drop to `/Applications` (M1/M2/M3/M4対応) |
-| **Windows x86-64** | `zee-v0.x.x-windows-x64.zip` | `zee.exe` | Standalone native GUI executable (Windows 64bit GUI) |
-| **Linux x86-64 (CLI)** | `zee-cli-v0.x.x-linux-x64.zip` | `zee`, `zee-cli` | Ultra-fast, zero-dependency terminal CLI binaries (サーバー・SSH向け) |
-| **Linux Desktop (Dual)** | `zee-desktop-v0.x.x-linux-x64.zip` | `zee`, `zee-cli` | Desktop bundle with .desktop file & icon (GUI/CLI兼用デスクトップ向け) |
+| **macOS Apple Silicon (GUI)** | `zee-v0.x.x-macos-arm64.zip` | `Zee.app` | Drag & drop to `/Applications` (M1/M2/M3/M4対応) |
+| **macOS Apple Silicon (CLI)** | `zee-cli-v0.x.x-macos-arm64.zip` | `zee` | Standalone terminal CLI binary (ターミナル向け) |
+| **Windows x86-64 (GUI)** | `zee-v0.x.x-windows-x64.zip` | `Zee.exe` | Standalone native GUI executable (Windows 64bit GUI) |
+| **Linux x86-64 (GUI)** | `zee-v0.x.x-linux-x64.zip` | `Zee`, `Zee.desktop`, `zee.svg` | Hardware-accelerated desktop GUI with launcher & icon (LinuxデスクトップGUI版) |
+| **Linux x86-64 (CLI)** | `zee-cli-v0.x.x-linux-x64.zip` | `zee` | Ultra-fast, zero-dependency terminal CLI binary (サーバー・SSH向け) |
 
-### Linux: Dual Binary vs Pure CLI / Linuxの兼用版とCLI専用版について
-- **`zee` (Dual GUI / CLI Binary / 兼用版)**:
-  - Running `zee [file]` in a terminal launches the **Terminal CLI**.
-  - Running `zee --gui [file]` or `zee -g [file]` launches the **GPU Desktop GUI**.
-  - Clicking `zee.desktop` launches the **GUI** automatically.
-  - *ターミナルから通常実行するとCLI、`--gui` または `-g` を付けるとGUIが立ち上がります。*
-- **`zee-cli` (Pure Zero-Dependency CLI / 超軽量CLI専用版)**:
+### Linux: Desktop GUI (`Zee`) vs Pure CLI (`zee`) / LinuxのGUI版とCLI版について
+- **`Zee` (Desktop GUI Binary / デスクトップGUI版)**:
+  - Hardware-accelerated native GUI (Vulkan / Wayland / X11) packaged with `Zee.desktop` and icon.
+  - *デスクトップ環境向けのネイティブGUIバイナリ（`Zee.desktop` から起動可能）。*
+- **`zee` (Pure Zero-Dependency CLI / 超軽量CLI専用版)**:
   - Completely stripped of all graphical and display server dependencies (X11, Wayland, Vulkan).
   - Guaranteed to work on headless Linux servers, Docker containers, and minimal distributions without library errors.
   - *GUIライブラリ（Vulkan/Wayland等）を一切リンクしないゼロ依存バイナリ。ヘッドレスサーバーやコンテナ環境でも確実に動作します。*
@@ -69,11 +68,7 @@ zee myfile.txt
 zee file1.txt file2.txt
 
 # Launch hardware-accelerated GUI on Linux / LinuxでGUI版を起動
-zee --gui myfile.txt
-zee -g myfile.txt
-
-# Launch zero-dependency CLI explicitly / 純粋CLI版で起動
-zee-cli myfile.txt
+Zee myfile.txt
 ```
 
 ### Command-Line Arguments & Direct Line Jump / コマンドライン引数と行ジャンプ
@@ -85,7 +80,7 @@ zee-cli myfile.txt
 | `zee file.txt:42` | Opens `file.txt` and jumps cursor directly to line 42 / 42行目に直接ジャンプ |
 | `zee +42 file.txt` | Alternative syntax to jump directly to line 42 / 42行目に直接ジャンプ（Vim互換構文） |
 | `zee file.txt:42:15` | Jumps to line 42, column 15 / 42行目15列目にジャンプ |
-| `zee --gui file.txt` (`-g`) | Forces hardware-accelerated desktop GUI launch / GUI版として強制起動 |
+| `Zee file.txt` | Launches hardware-accelerated Linux desktop GUI / LinuxデスクトップGUI版を起動 |
 | `zee a.txt b.txt` | Opens both files in separate tabs / 複数ファイルを別タブで開く |
 
 ### Advanced File Operations / 高度なファイル操作
@@ -435,8 +430,8 @@ Zee fully supports the **OSC 52** clipboard protocol: text copied inside a remot
 ## 9. Troubleshooting / トラブルシューティング
 
 - **Linux GUI fails to launch on headless servers / ヘッドレス環境でGUIが起動しない**:  
-  Ensure you are using `zee-cli` (or running `zee` in a terminal). The GPU-accelerated GUI requires an active X11 or Wayland display server.  
-  *GUI機能はX11またはWaylandが必要です。サーバー環境では依存関係ゼロの `zee-cli` をご利用ください。*
+  Use the zero-dependency CLI binary `zee` on headless servers. The GPU-accelerated GUI (`Zee`) requires an active X11 or Wayland display server.  
+  *GUI版（`Zee`）はX11またはWaylandが必要です。サーバー環境では依存関係ゼロのCLI版 `zee` をご利用ください。*
 - **Terminal characters misplaced / ターミナル表示のズレ**:  
   Ensure your terminal supports UTF-8 and 24-bit TrueColor (`export COLORTERM=truecolor`).  
   *端末エミュレータがTrueColorとUTF-8に対応していることを確認してください。*

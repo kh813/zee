@@ -15,8 +15,8 @@
 | Operating System / OS | GUI Edition / デスクトップ版 | CLI Edition / ターミナル版 | Architectures / アーキテクチャ | Status / 状態 |
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS** | **Zee.app** (Metal GPU) | **zee** | Apple Silicon (M1/M2/M3/M4) | ✅ Fully Supported |
-| **Windows** | **zee.exe** (DirectX GPU) | — *(Self-build)* | 64-bit (x86-64) & ARM64 | ✅ Fully Supported |
-| **Linux** | **zee** (`--gui`, Vulkan GPU) | **zee** (Default) / **zee-cli** (Zero-dep) | x86-64 & ARM64 (aarch64) | ✅ Fully Supported |
+| **Windows** | **Zee.exe** (DirectX GPU) | **zee.exe** *(On-demand / Self-build)* | 64-bit (x86-64) & ARM64 | ✅ Fully Supported |
+| **Linux** | **Zee** (Vulkan GPU) | **zee** (Zero-dep) | x86-64 & ARM64 (aarch64) | ✅ Fully Supported |
 
 ---
 
@@ -31,13 +31,11 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
 
 「WindowsやMacでのリッチなGUI版」と「主にLinux環境やSSHリモート接続で活躍するCLI版」の間で、ショートカット、メニュー構成、ダイアログ、操作感に至るまで**全く同じユーザー体験**を提供することを目指して設計されています。
 
-### 🐧 Linux: Smart Dual Binary & Zero-Dependency CLI / Linux向けデュアルバイナリ設計
-- **`zee` (Dual GUI / CLI Binary / 兼用バイナリ)**:
-  - Running `zee [file]` in a terminal launches the **Terminal CLI** immediately.
-  - Running `zee --gui` or `zee -g` launches the **Hardware-Accelerated GUI**.
-  - Clicking the application icon from desktop app launchers (.desktop) automatically launches the **GUI**.
-  - *ターミナルから通常実行するとCLI版、`zee --gui`（または `zee -g`）で実行するとGUI版が起動します。*
-- **`zee-cli` (Pure Zero-Dependency CLI / 超軽量CLI専用バイナリ)**:
+### 🐧 Linux: Separate Desktop GUI (`Zee`) & Zero-Dependency CLI (`zee`) / Linux向けGUI・CLI分離設計
+- **`Zee` (Desktop GUI Binary / デスクトップGUI版)**:
+  - Hardware-accelerated native GUI (Vulkan / Wayland / X11) packaged with `Zee.desktop` and icon.
+  - *Vulkan / Wayland / X11対応のネイティブデスクトップGUIバイナリ（`Zee.desktop`・アイコン同梱）。*
+- **`zee` (Pure Zero-Dependency CLI / 超軽量CLI専用バイナリ)**:
   - Stripped of all GPU and graphical library dependencies (Wayland/X11/Vulkan).
   - Guaranteed to run instantly on minimal Linux servers, headless cloud VPS instances, and Docker containers without any shared library errors.
   - *GUIライブラリ（Vulkan/Wayland等）を一切リンクしない超軽量バイナリ。グラフィック環境のない最小構成LinuxサーバーやDockerでも確実に動作します。*
@@ -47,7 +45,7 @@ Whether launching the GUI app on a Mac/Windows workstation or editing over SSH o
 ## ✨ Highlights & Features / 主な機能と特徴
 
 - **Dual GUI & CLI Parity / GUIとCLIの完全同期**:
-  - Native hardware-accelerated desktop GUI (`Zee.app` / `zee.exe` / `zee --gui`) and terminal CLI (`zee` / `zee-cli`) share 100% feature and shortcut parity.
+  - Native hardware-accelerated desktop GUI (`Zee.app` / `Zee.exe` / `Zee`) and terminal CLI (`zee`) share 100% feature and shortcut parity.
   - *GUI版とターミナルCLI版でショートカットや操作体系が100%一致。*
 - **Side Panel: Files, Outline & Git / サイドパネル（ファイルツリー・アウトライン・Git）**:
   - Configurable as **Hidden / Left / Right** in Preferences (`⌘,` / `Ctrl+,`) or toggled anytime with `⌘B` / `Ctrl+B`.
@@ -130,10 +128,11 @@ Pre-compiled standalone packages and installers are also available on the [Relea
 
 | Package / パッケージ | Platform / OS | Edition / 内容 | Description / 説明 |
 | :--- | :--- | :--- | :--- |
-| `zee-macos-arm64.zip` | macOS (Apple Silicon) | Native GUI (`Zee.app`) | Drag & drop to `/Applications` (Finder / Spotlight対応) |
-| `zee-windows-x64.zip` | Windows (x86-64) | Native GUI (`zee.exe`) | Standalone desktop executable (デスクトップアプリ単体) |
-| `zee-cli-<ver>-linux-x64.zip` | Linux (x86-64) | Full CLI (`zee`) | Compact full-featured terminal binary (all 34 built-in syntaxes, Lua plugins, Google Drive, self-update) |
-| `zee-desktop-linux-x64.zip` | Linux (x86-64) | Desktop (`zee` dual, `zee-cli`) | Full desktop bundle with .desktop file & icon (デスクトップ向け兼用版) |
+| `zee-<ver>-macos-arm64.zip` | macOS (Apple Silicon) | Native GUI (`Zee.app`) | Drag & drop to `/Applications` (Finder / Spotlight対応) |
+| `zee-cli-<ver>-macos-arm64.zip` | macOS (Apple Silicon) | Terminal CLI (`zee`) | Standalone terminal binary (ターミナルCLI単体) |
+| `zee-<ver>-windows-x64.zip` | Windows (x86-64) | Native GUI (`Zee.exe`) | Standalone desktop executable (デスクトップアプリ単体) |
+| `zee-<ver>-linux-x64.zip` | Linux (x86-64) | Native GUI (`Zee`) | Hardware-accelerated GUI with `Zee.desktop` & icon (デスクトップGUI版) |
+| `zee-cli-<ver>-linux-x64.zip` | Linux (x86-64) | Full CLI (`zee`) | Compact full-featured zero-dependency terminal binary (サーバー・SSH向けCLI版) |
 
 ### macOS Gatekeeper Note / macOSでの初回起動時の注意
 On macOS, downloaded apps outside the App Store may show a warning: *"Zee.app cannot be opened because the developer cannot be verified"*.  
@@ -150,22 +149,17 @@ macOSで「開発元を確認できないため開けません」と表示され
 
 ### 1. Launching GUI / GUI版の起動
 - **macOS**: Launch `Zee.app` from Applications or Spotlight.
-- **Windows**: Launch `zee.exe` or open from Start menu.
-- **Linux (Dual Binary)**:
+- **Windows**: Launch `Zee.exe` or open from Start menu.
+- **Linux**: Launch `Zee` from your application launcher (`Zee.desktop`) or terminal:
   ```bash
   # Launch hardware-accelerated GUI (Vulkan GPU)
-  zee --gui file.txt
-  # or short flag:
-  zee -g file.txt
+  Zee file.txt
   ```
 
 ### 2. Launching Terminal CLI / CLI（ターミナル）版の起動
 ```bash
 # Open file in terminal (CLI)
 zee file.txt
-
-# Or explicitly using zero-dependency CLI binary on Linux:
-zee-cli file.txt
 
 # Open directly at specific line/column:
 zee src/main.rs:42
@@ -187,8 +181,8 @@ cd zee
 make
 
 # Or build individually / 個別ビルド:
-make cli      # Pure CLI binaries: dist/zee-cli and dist/zee
-make gui      # GUI: dist/Zee.app (macOS) or dist/zee (Linux dual binary)
+make cli      # CLI binary: dist/zee
+make gui      # GUI: dist/Zee.app (macOS) or dist/Zee (Linux)
 
 # Install to ~/.local/bin and ~/Applications (macOS)
 make install
@@ -199,8 +193,8 @@ make install
 git clone https://github.com/kh813/zee.git
 cd zee
 
-.\make.ps1         # Builds Windows GUI into dist/zee.exe
-.\make.ps1 cli     # Builds Windows CLI into dist/zee-cli.exe
+.\make.ps1         # Builds Windows GUI into dist/Zee.exe
+.\make.ps1 cli     # Builds Windows CLI into dist/cli/zee.exe
 .\make.ps1 test    # Runs workspace tests
 ```
 

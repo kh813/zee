@@ -58,17 +58,18 @@ switch ($Target) {
 
     { $_ -in 'tui', 'cli' } {
         Ensure-DistDir
-        Write-Host "==> Building Windows CLI (zee-cli.exe)..." -ForegroundColor Cyan
+        $CliDistDir = Join-Path $DistDir "cli"
+        if (-not (Test-Path $CliDistDir)) {
+            New-Item -ItemType Directory -Path $CliDistDir | Out-Null
+        }
+        Write-Host "==> Building Windows CLI (zee.exe)..." -ForegroundColor Cyan
         if ($Release) {
-            cargo build --release -p zee-tui
+            cargo build --release -p zee-tui --bin zee
         } else {
-            cargo build -p zee-tui
+            cargo build -p zee-tui --bin zee
         }
-        $SrcBin = Join-Path $ProjectRoot "target\$TargetFolder\zee-cli.exe"
-        if (-not (Test-Path $SrcBin)) {
-            $SrcBin = Join-Path $ProjectRoot "target\$TargetFolder\zee.exe"
-        }
-        $DstBin = Join-Path $DistDir "zee-cli.exe"
+        $SrcBin = Join-Path $ProjectRoot "target\$TargetFolder\zee.exe"
+        $DstBin = Join-Path $CliDistDir "zee.exe"
         if (Test-Path $SrcBin) {
             Copy-Item $SrcBin $DstBin -Force
             Write-Host "Built: $DstBin" -ForegroundColor Green
@@ -77,14 +78,14 @@ switch ($Target) {
 
     'gui' {
         Ensure-DistDir
-        Write-Host "==> Building Windows GUI (zee.exe)..." -ForegroundColor Cyan
+        Write-Host "==> Building Windows GUI (Zee.exe)..." -ForegroundColor Cyan
         if ($Release) {
-            cargo build --release -p zee-gui
+            cargo build --release -p zee-gui --bin zeeg
         } else {
-            cargo build -p zee-gui
+            cargo build -p zee-gui --bin zeeg
         }
         $SrcBin = Join-Path $ProjectRoot "target\$TargetFolder\zeeg.exe"
-        $DstBin = Join-Path $DistDir "zee.exe"
+        $DstBin = Join-Path $DistDir "Zee.exe"
         if (Test-Path $SrcBin) {
             Copy-Item $SrcBin $DstBin -Force
             Write-Host "Built: $DstBin" -ForegroundColor Green
@@ -94,40 +95,53 @@ switch ($Target) {
     'package' {
         Ensure-DistDir
         Write-Host "==> Building binaries for package..." -ForegroundColor Cyan
-        cargo build --release -p zee-gui
-        cargo build --release -p zee-tui
+        cargo build --release -p zee-gui --bin zeeg
+        cargo build --release -p zee-tui --bin zee
         
         $GuiSrcBin = Join-Path $ProjectRoot "target\release\zeeg.exe"
         $TuiSrcBin = Join-Path $ProjectRoot "target\release\zee.exe"
-        $StageDir = Join-Path $DistDir "zee-windows"
-        if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
-        New-Item -ItemType Directory -Path $StageDir | Out-Null
+
+        $GuiStageDir = Join-Path $DistDir "zee-windows-x64"
+        if (Test-Path $GuiStageDir) { Remove-Item -Recurse -Force $GuiStageDir }
+        New-Item -ItemType Directory -Path $GuiStageDir | Out-Null
+        Copy-Item $GuiSrcBin (Join-Path $GuiStageDir "Zee.exe") -Force
+        if (Test-Path "README.md") { Copy-Item "README.md" $GuiStageDir -Force }
+        if (Test-Path "MANUAL.md") { Copy-Item "MANUAL.md" $GuiStageDir -Force }
+        if (Test-Path "LICENSE") { Copy-Item "LICENSE" $GuiStageDir -Force }
         
-        Copy-Item $GuiSrcBin (Join-Path $StageDir "zee.exe") -Force
-        Copy-Item $TuiSrcBin (Join-Path $StageDir "zee-cli.exe") -Force
-        if (Test-Path "README.md") { Copy-Item "README.md" $StageDir -Force }
-        if (Test-Path "MANUAL.md") { Copy-Item "MANUAL.md" $StageDir -Force }
-        if (Test-Path "LICENSE") { Copy-Item "LICENSE" $StageDir -Force }
-        
-        $ZipPath = Join-Path $DistDir "zee-windows-x64.zip"
-        if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-        
-        Write-Host "==> Creating zip archive: $ZipPath" -ForegroundColor Cyan
-        Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -Force
-        Remove-Item -Recurse -Force $StageDir
-        Write-Host "Created: $ZipPath" -ForegroundColor Green
+        $GuiZipPath = Join-Path $DistDir "zee-windows-x64.zip"
+        if (Test-Path $GuiZipPath) { Remove-Item -Force $GuiZipPath }
+        Write-Host "==> Creating GUI zip archive: $GuiZipPath" -ForegroundColor Cyan
+        Compress-Archive -Path $GuiStageDir -DestinationPath $GuiZipPath -Force
+        Remove-Item -Recurse -Force $GuiStageDir
+        Write-Host "Created: $GuiZipPath" -ForegroundColor Green
+
+        $CliStageDir = Join-Path $DistDir "zee-cli-windows-x64"
+        if (Test-Path $CliStageDir) { Remove-Item -Recurse -Force $CliStageDir }
+        New-Item -ItemType Directory -Path $CliStageDir | Out-Null
+        Copy-Item $TuiSrcBin (Join-Path $CliStageDir "zee.exe") -Force
+        if (Test-Path "README.md") { Copy-Item "README.md" $CliStageDir -Force }
+        if (Test-Path "MANUAL.md") { Copy-Item "MANUAL.md" $CliStageDir -Force }
+        if (Test-Path "LICENSE") { Copy-Item "LICENSE" $CliStageDir -Force }
+
+        $CliZipPath = Join-Path $DistDir "zee-cli-windows-x64.zip"
+        if (Test-Path $CliZipPath) { Remove-Item -Force $CliZipPath }
+        Write-Host "==> Creating CLI zip archive: $CliZipPath" -ForegroundColor Cyan
+        Compress-Archive -Path $CliStageDir -DestinationPath $CliZipPath -Force
+        Remove-Item -Recurse -Force $CliStageDir
+        Write-Host "Created: $CliZipPath" -ForegroundColor Green
     }
 
     { $_ -in 'all', 'default', 'local' } {
         Ensure-DistDir
-        Write-Host "==> Building Windows GUI (zee.exe)..." -ForegroundColor Cyan
+        Write-Host "==> Building Windows GUI (Zee.exe)..." -ForegroundColor Cyan
         if ($Release) {
-            cargo build --release -p zee-gui
+            cargo build --release -p zee-gui --bin zeeg
         } else {
-            cargo build -p zee-gui
+            cargo build -p zee-gui --bin zeeg
         }
         $SrcBin = Join-Path $ProjectRoot "target\$TargetFolder\zeeg.exe"
-        $DstBin = Join-Path $DistDir "zee.exe"
+        $DstBin = Join-Path $DistDir "Zee.exe"
         if (Test-Path $SrcBin) {
             Copy-Item $SrcBin $DstBin -Force
             Write-Host "==> Build complete in $DistDir" -ForegroundColor Green
@@ -140,12 +154,12 @@ switch ($Target) {
         Write-Host "Usage: .\make.ps1 [target] [-Release <`$true|`$false>]"
         Write-Host ""
         Write-Host "Available targets:"
-        Write-Host "  .\make.ps1            - Build Windows GUI as dist/zee.exe (default)"
-        Write-Host "  .\make.ps1 gui        - Build Windows GUI (dist/zee.exe)"
-        Write-Host "  .\make.ps1 cli        - Build Windows CLI (dist/zee-cli.exe)"
+        Write-Host "  .\make.ps1            - Build Windows GUI as dist/Zee.exe (default)"
+        Write-Host "  .\make.ps1 gui        - Build Windows GUI (dist/Zee.exe)"
+        Write-Host "  .\make.ps1 cli        - Build Windows CLI (dist/cli/zee.exe)"
         Write-Host "  .\make.ps1 test       - Run tests (cargo test --workspace)"
         Write-Host "  .\make.ps1 check      - Check workspace (cargo check --workspace)"
-        Write-Host "  .\make.ps1 package    - Build and package into dist/zee-windows-x64.zip"
+        Write-Host "  .\make.ps1 package    - Build and package dist/zee-windows-x64.zip and dist/zee-cli-windows-x64.zip"
         Write-Host "  .\make.ps1 clean      - Remove build artifacts and dist/ directory"
         Write-Host "  .\make.ps1 help       - Show this help message"
     }

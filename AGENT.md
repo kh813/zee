@@ -34,23 +34,28 @@ Because `cargo test --workspace` executes tests across multiple threads concurre
 
 ---
 
-## 3. Strict Release Targets & Archive Format (通常リリース時の同梱バイナリ制限とZIP統一)
+## 3. Strict Release Targets, Binary Naming & Archive Format (通常リリース時のバイナリ命名・同梱対象とZIP統一)
 
-Standard releases (`.github/workflows/release.yml`, triggered by `workflow_dispatch` or git tag `v*`) and release cache warming (`.github/workflows/warm-release-cache.yml`) **MUST build and publish ONLY the following 3 targets — never mix GUI and CLI on the same OS in standard releases**:
+### Binary Naming Contract (GUIは大文字始まり、CLIは小文字)
+- **GUI Edition**: Capitalized initial letter — `Zee.app` (`Contents/MacOS/Zee`) on macOS, `Zee.exe` on Windows, `Zee` on Linux.
+- **CLI Edition**: Lowercase — `zee` on macOS/Linux, `zee.exe` on Windows.
+- Note: Cargo's internal `zee-gui` binary target remains named `zeeg` so `target/release/zeeg` never collides with `target/release/zee` on case-insensitive filesystems (macOS APFS / Windows NTFS) during simultaneous workspace builds; build/release scripts stage and package it as `Zee.app` / `Zee.exe` / `Zee`.
+
+Standard releases (`.github/workflows/release.yml`, triggered by `workflow_dispatch` or git tag `v*`) and release cache warming (`.github/workflows/warm-release-cache.yml`) **MUST build and publish the following targets**:
 
 | OS | Standard Release (`release.yml`) | Build Command | Output Archive (`.zip` only) | Strictly Prohibited in Standard Release |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS (arm64)** | **GUI only** (`Zee.app`) | `cargo build --release -p zee-gui --bin zeeg` | `zee-v*-macos-arm64.zip` | **NO CLI (`zee-tui` / `zee-cli-*`)** |
-| **Windows (x64)** | **GUI only** (`zee.exe`) | `cargo build --release -p zee-gui --bin zeeg` | `zee-v*-windows-x64.zip` | **NO CLI (`zee-tui` / `zee-cli-*`)** |
-| **Linux (x64)** | **CLI only** (`zee`, stripped) | `cargo build --release -p zee-tui --bin zee` | `zee-cli-v*-linux-x64.zip` | **NO GUI (`zee-gui` / `zeeg` / desktop zip)** |
+| **macOS (arm64)** | **GUI (`Zee.app`) & CLI (`zee`)** | `cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee` | `zee-v*-macos-arm64.zip` (`Zee.app`), `zee-cli-v*-macos-arm64.zip` (`zee`) | — |
+| **Windows (x64)** | **GUI only (`Zee.exe`)** | `cargo build --release -p zee-gui --bin zeeg` | `zee-v*-windows-x64.zip` (`Zee.exe`) | **NO CLI (`zee-tui` / `zee-cli-*`)** |
+| **Linux (x64)** | **GUI (`Zee`, stripped) & CLI (`zee`, stripped)** | `cargo build --release -p zee-gui --bin zeeg -p zee-tui --bin zee` | `zee-v*-linux-x64.zip` (`Zee`, `Zee.desktop`, `zee.svg`), `zee-cli-v*-linux-x64.zip` (`zee`) | **NO legacy `zee-desktop-*` or `.tar.gz`** |
 
 ### On-Demand Non-Standard Targets (指示があった時のみビルド)
-Non-standard targets (**macOS CLI**, **Windows CLI**, **Linux GUI**, Windows ARM64, Linux ARM64) must **NEVER** be added to `.github/workflows/release.yml` or `.github/workflows/warm-release-cache.yml`. Build them **only when explicitly requested by the user** via `.github/workflows/extended-release.yml` (all inputs default to `false`):
+Additional non-standard targets (**Windows CLI**, **Windows ARM64**, **Linux ARM64**, or single-target rebuilds) are built **only when explicitly requested by the user** via `.github/workflows/extended-release.yml` (all inputs default to `false`):
 ```bash
 # Example: build only the explicitly requested extended targets for tag vX.Y.Z
-gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_macos_cli=true
 gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_windows_cli=true
-gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_linux_gui=true
+gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_windows_arm64=true
+gh workflow run extended-release.yml -f release_tag=vX.Y.Z -f build_linux_arm64=true
 ```
 
 ### Unified Archive Format (.zip Only)
@@ -97,9 +102,9 @@ Every release package must be verified locally on macOS before pushing or taggin
 
 | Target | Release Asset | Local Verification Command on macOS | What It Guarantees |
 | :--- | :--- | :--- | :--- |
-| **macOS (arm64)** | `zee-v*-macos-arm64.zip` (Zee.app) | `cargo check --workspace --all-targets`<br>`cargo test --workspace`<br>`cargo check --release -p zee-gui --bin zeeg` | Full workspace unit/regression suite (160+ tests) passes, all targets compile cleanly, and GUI release binary compiles cleanly without warnings. |
-| **Windows (x64)** | `zee-v*-windows-x64.zip` (zee.exe) | `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | 100% of `#[cfg(windows)]`, `#[cfg(not(target_os = "macos"))]`, GPUI Windows integration, and **non-macOS test code compilation errors** (which CI checks via `--all-targets`) are caught locally in ~1-3s. |
-| **Linux (x64)** | `zee-cli-v*-linux-x64.zip` (zee) | `docker run --rm --platform linux/amd64 -v zee_cargo_registry:/usr/local/cargo/registry -v zee_cargo_git:/usr/local/cargo/git -v zee_target_linux:/workspace/target_docker -v "$PWD":/workspace -w /workspace -e CARGO_TARGET_DIR=/workspace/target_docker rust:slim sh -c "cargo test -p zee-core --lib && cargo test -p zee-tui --lib"` | Runs all CLI and core tests natively inside an `amd64` Linux container with persistent volume caching in ~3-5s. |
+| **macOS (arm64)** | `zee-v*-macos-arm64.zip` (`Zee.app`) / `zee-cli-v*-macos-arm64.zip` (`zee`) | `cargo check --workspace --all-targets`<br>`cargo test --workspace`<br>`cargo check --release -p zee-gui --bin zeeg` | Full workspace unit/regression suite (160+ tests) passes, all targets compile cleanly, and GUI release binary compiles cleanly without warnings. |
+| **Windows (x64)** | `zee-v*-windows-x64.zip` (`Zee.exe`) | `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` | 100% of `#[cfg(windows)]`, `#[cfg(not(target_os = "macos"))]`, GPUI Windows integration, and **non-macOS test code compilation errors** (which CI checks via `--all-targets`) are caught locally in ~1-3s. |
+| **Linux (x64)** | `zee-v*-linux-x64.zip` (`Zee`) / `zee-cli-v*-linux-x64.zip` (`zee`) | `docker run --rm --platform linux/amd64 -v zee_cargo_registry:/usr/local/cargo/registry -v zee_cargo_git:/usr/local/cargo/git -v zee_target_linux:/workspace/target_docker -v "$PWD":/workspace -w /workspace -e CARGO_TARGET_DIR=/workspace/target_docker rust:slim sh -c "cargo test -p zee-core --lib && cargo test -p zee-tui --lib"` | Runs all CLI and core tests natively inside an `amd64` Linux container with persistent volume caching in ~3-5s. (Linux GUI is additionally compiled & tested natively on `ubuntu-latest` CI.) |
 
 ### 2. All-in-One Automated Check Tool
 Run the unified verification script before finishing major tasks or pushing releases:
@@ -160,13 +165,13 @@ When updating the local macOS application bundle (`/Users/hiroshi/Applications/Z
   ```bash
   ./scripts/install-local-app.sh
   ```
-  This script builds the release binary, updates `Zee.app/Contents/MacOS/zeeg`, clears extended quarantine attributes (`xattr -cr`), and executes `codesign --force --deep --sign -` followed by verification (`codesign -vvv --deep`).
+  This script builds the release binary, updates `Zee.app/Contents/MacOS/Zee` (and syncs `Info.plist`), clears extended quarantine attributes (`xattr -cr`), and executes `codesign --force --deep --sign -` followed by verification (`codesign -vvv --deep`).
 
 ---
 
-## 8. Linux GUI Future-Compatibility Guidelines (将来のLinux GUIサポートを阻害しない実装原則)
+## 8. Linux GUI Implementation Guidelines (Linux GUIサポートの実装原則)
 
-Linux GUI (`zeeg`) is planned for future official support. Even while regular tag releases ship macOS GUI, Windows GUI, and Linux CLI only, **never introduce code or architectural choices that make future Linux GUI support harder**:
+Linux GUI (`Zee`) is officially built and shipped alongside Linux CLI (`zee`) in standard releases. Maintain first-class Linux GUI compatibility at all times:
 
 1. **Never Assume `#[cfg(not(target_os = "macos"))]` Means Windows Only**:
    - Use `#[cfg(not(target_os = "macos"))]` strictly for behavior shared by **both Windows and Linux** (e.g., `Ctrl+...` shortcuts, in-window menu bar, non-AppKit window lifecycle).

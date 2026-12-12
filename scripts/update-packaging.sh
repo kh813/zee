@@ -45,14 +45,14 @@ echo "Windows x64 GUI SHA: ${WIN_SHA}"
 mkdir -p "${REPO_ROOT}/packaging/homebrew/Casks"
 mkdir -p "${REPO_ROOT}/packaging/homebrew/Formula"
 
-# 1. Generate Casks/zee.rb (GUI Edition: Zee.app + zeeg command)
+# 1. Generate Casks/zee.rb (GUI Edition: Zee.app + zeeg command alias)
 cat << EOF > "${REPO_ROOT}/packaging/homebrew/Casks/zee.rb"
 cask "zee" do
   version "${VERSION}"
   sha256 "${MAC_GUI_SHA}"
 
   url "https://github.com/kh813/zee/releases/download/v#{version}/zee-v#{version}-macos-arm64.zip"
-  name "zee"
+  name "Zee"
   desc "Lightweight, modern, and lightning-fast text editor built in Rust (Desktop GUI)"
   homepage "https://github.com/kh813/zee"
 
@@ -64,7 +64,7 @@ cask "zee" do
   depends_on arch: :arm64
 
   app "Zee.app"
-  binary "#{appdir}/Zee.app/Contents/MacOS/zeeg", target: "zeeg"
+  binary "#{appdir}/Zee.app/Contents/MacOS/Zee", target: "zeeg"
 
   postflight_steps do
     run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Zee.app"], must_succeed: false

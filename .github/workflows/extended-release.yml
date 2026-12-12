@@ -8,7 +8,7 @@ on:
         required: false
         default: ""
       build_linux_gui:
-        description: "Build Linux x64 GUI (zeeg)"
+        description: "Build Linux x64 GUI (Zee)"
         type: boolean
         default: false
       build_macos_cli:
@@ -20,11 +20,11 @@ on:
         type: boolean
         default: false
       build_windows_arm64:
-        description: "Build Windows ARM64 GUI (zee.exe)"
+        description: "Build Windows ARM64 GUI (Zee.exe)"
         type: boolean
         default: false
       build_linux_arm64:
-        description: "Build Linux ARM64 (CLI & GUI)"
+        description: "Build Linux ARM64 (GUI Zee & CLI zee)"
         type: boolean
         default: false
 
@@ -85,15 +85,19 @@ jobs:
         with:
           shared-key: "extended-linux-x64-gui"
           cache-on-failure: true
-      - name: Build & Package Linux GUI (zeeg)
+      - name: Build & Package Linux GUI (Zee)
         env:
           RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
         run: |
           TAG="${{ needs.determine-tag.outputs.tag }}"
           GUI_ARCHIVE="zee-${TAG}-linux-x64"
-          cargo build --release -p zee-gui --target x86_64-unknown-linux-gnu
+          cargo build --release -p zee-gui --bin zeeg --target x86_64-unknown-linux-gnu
+          strip "target/x86_64-unknown-linux-gnu/release/zeeg"
           mkdir -p "dist/${GUI_ARCHIVE}"
-          cp "target/x86_64-unknown-linux-gnu/release/zeeg" "dist/${GUI_ARCHIVE}/"
+          cp "target/x86_64-unknown-linux-gnu/release/zeeg" "dist/${GUI_ARCHIVE}/Zee"
+          chmod +x "dist/${GUI_ARCHIVE}/Zee"
+          if [ -f assets/Zee.desktop ]; then cp assets/Zee.desktop "dist/${GUI_ARCHIVE}/"; fi
+          if [ -f assets/icons/zee.svg ]; then cp assets/icons/zee.svg "dist/${GUI_ARCHIVE}/"; fi
           cp README.md MANUAL.md LICENSE* "dist/${GUI_ARCHIVE}/" 2>/dev/null || true
           cd dist
           zip -r "${GUI_ARCHIVE}.zip" "${GUI_ARCHIVE}"
@@ -131,10 +135,10 @@ jobs:
         run: |
           TAG="${{ needs.determine-tag.outputs.tag }}"
           CLI_ARCHIVE="zee-cli-${TAG}-macos-arm64"
-          cargo build --release -p zee-tui --target aarch64-apple-darwin
+          cargo build --release -p zee-tui --bin zee --target aarch64-apple-darwin
           codesign --force --sign - "target/aarch64-apple-darwin/release/zee" || true
           mkdir -p "dist/${CLI_ARCHIVE}"
-          cp "target/aarch64-apple-darwin/release/zee" "dist/${CLI_ARCHIVE}/"
+          cp "target/aarch64-apple-darwin/release/zee" "dist/${CLI_ARCHIVE}/zee"
           cp README.md MANUAL.md LICENSE* "dist/${CLI_ARCHIVE}/" 2>/dev/null || true
           cd dist
           zip -r "${CLI_ARCHIVE}.zip" "${CLI_ARCHIVE}"
@@ -247,14 +251,14 @@ jobs:
           key: ${{ hashFiles('Cargo.toml') }}
           shared-key: "extended-windows-arm64"
           cache-on-failure: true
-      - name: Build & Package Windows ARM64 GUI
+      - name: Build & Package Windows ARM64 GUI (Zee.exe)
         shell: bash
         run: |
           TAG="${{ needs.determine-tag.outputs.tag }}"
           GUI_ARCHIVE="zee-${TAG}-windows-arm64"
-          cargo build --release -p zee-gui --target aarch64-pc-windows-msvc
+          cargo build --release -p zee-gui --bin zeeg --target aarch64-pc-windows-msvc
           mkdir -p "dist/${GUI_ARCHIVE}"
-          cp "target/aarch64-pc-windows-msvc/release/zeeg.exe" "dist/${GUI_ARCHIVE}/zee.exe"
+          cp "target/aarch64-pc-windows-msvc/release/zeeg.exe" "dist/${GUI_ARCHIVE}/Zee.exe"
           cp README.md MANUAL.md LICENSE* "dist/${GUI_ARCHIVE}/" 2>/dev/null || true
           cd dist
           7z a "${GUI_ARCHIVE}.zip" "${GUI_ARCHIVE}"
@@ -302,11 +306,19 @@ jobs:
           TAG="${{ needs.determine-tag.outputs.tag }}"
           CLI_ARCHIVE="zee-cli-${TAG}-linux-arm64"
           GUI_ARCHIVE="zee-${TAG}-linux-arm64"
-          cargo build --release -p zee-tui -p zee-gui --target aarch64-unknown-linux-gnu
+          cargo build --release -p zee-tui --bin zee -p zee-gui --bin zeeg --target aarch64-unknown-linux-gnu
+          strip "target/aarch64-unknown-linux-gnu/release/zee"
+          strip "target/aarch64-unknown-linux-gnu/release/zeeg"
           mkdir -p "dist/${CLI_ARCHIVE}"
-          cp "target/aarch64-unknown-linux-gnu/release/zee" "dist/${CLI_ARCHIVE}/"
+          cp "target/aarch64-unknown-linux-gnu/release/zee" "dist/${CLI_ARCHIVE}/zee"
+          chmod +x "dist/${CLI_ARCHIVE}/zee"
+          cp README.md MANUAL.md LICENSE* "dist/${CLI_ARCHIVE}/" 2>/dev/null || true
           mkdir -p "dist/${GUI_ARCHIVE}"
-          cp "target/aarch64-unknown-linux-gnu/release/zeeg" "dist/${GUI_ARCHIVE}/"
+          cp "target/aarch64-unknown-linux-gnu/release/zeeg" "dist/${GUI_ARCHIVE}/Zee"
+          chmod +x "dist/${GUI_ARCHIVE}/Zee"
+          if [ -f assets/Zee.desktop ]; then cp assets/Zee.desktop "dist/${GUI_ARCHIVE}/"; fi
+          if [ -f assets/icons/zee.svg ]; then cp assets/icons/zee.svg "dist/${GUI_ARCHIVE}/"; fi
+          cp README.md MANUAL.md LICENSE* "dist/${GUI_ARCHIVE}/" 2>/dev/null || true
           cd dist
           zip -r "${CLI_ARCHIVE}.zip" "${CLI_ARCHIVE}"
           zip -r "${GUI_ARCHIVE}.zip" "${GUI_ARCHIVE}"

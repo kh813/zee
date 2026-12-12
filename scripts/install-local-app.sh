@@ -34,17 +34,27 @@ cargo build --profile "$PROFILE" -p zee-gui --bin zeeg
 
 BIN_PATH="target/${PROFILE}/zeeg"
 echo "Updating $APP_PATH binary from $BIN_PATH..."
-cp "$BIN_PATH" "$APP_PATH/Contents/MacOS/zeeg"
-chmod +x "$APP_PATH/Contents/MacOS/zeeg"
+mkdir -p "$APP_PATH/Contents/MacOS"
+rm -f "$APP_PATH/Contents/MacOS/zeeg"
+cp "$BIN_PATH" "$APP_PATH/Contents/MacOS/Zee"
+chmod +x "$APP_PATH/Contents/MacOS/Zee"
 
 INFO_PLIST="$APP_PATH/Contents/Info.plist"
 APP_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/zee-gui/Cargo.toml | head -n 1)
-if [ -n "$APP_VERSION" ] && [ -f "$INFO_PLIST" ] && [ -x /usr/libexec/PlistBuddy ]; then
-    echo "Syncing Info.plist version to $APP_VERSION..."
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$INFO_PLIST" 2>/dev/null \
-        || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$INFO_PLIST"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$INFO_PLIST" 2>/dev/null \
-        || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_VERSION" "$INFO_PLIST"
+if [ -f "$INFO_PLIST" ] && [ -x /usr/libexec/PlistBuddy ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable Zee" "$INFO_PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string Zee" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName Zee" "$INFO_PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Zee" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Zee" "$INFO_PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Zee" "$INFO_PLIST"
+    if [ -n "$APP_VERSION" ]; then
+        echo "Syncing Info.plist version to $APP_VERSION..."
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$INFO_PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$INFO_PLIST"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$INFO_PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_VERSION" "$INFO_PLIST"
+    fi
 fi
 
 echo "Stripping quarantine and extended attributes..."

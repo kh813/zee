@@ -11027,6 +11027,10 @@ mod tests {
     #[test]
     fn test_fuzzy_finder_and_project_search_workflows() {
         let mut app = App::new(vec![]).expect("Failed to init App");
+        let temp_dir = std::env::temp_dir().join(format!("zee_tui_search_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let _ = std::fs::write(temp_dir.join("main.rs"), "fn main() {}\n");
+        app.sidebar.file_tree.root_path = temp_dir.clone();
         assert_eq!(app.focus, Focus::Editor);
 
         // 1. Ctrl+P opens Fuzzy Finder dialog
@@ -11054,11 +11058,16 @@ mod tests {
         app.handle_key(make_key(KeyCode::Esc));
         assert_eq!(app.focus, Focus::Editor);
         assert!(app.current_dialog.is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_custom_keybinding_overrides() {
         let mut app = App::new(vec![]).expect("Failed to init App");
+        let temp_dir = std::env::temp_dir().join(format!("zee_tui_keybind_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        app.sidebar.file_tree.root_path = temp_dir.clone();
         // Add a custom keybinding override
         app.config.keybindings.insert("ctrl-k".to_string(), "fuzzy_finder".to_string());
 
@@ -11070,6 +11079,8 @@ mod tests {
         // Cancel
         app.handle_key(make_key(KeyCode::Esc));
         assert_eq!(app.focus, Focus::Editor);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=zee
+Name=Zee
 GenericName=Text Editor
 Comment=Lightweight and modern text editor
-Exec=zeeg %F
+Exec=Zee %F
 Icon=zee
 Terminal=false
 Categories=Utility;TextEditor;Development;

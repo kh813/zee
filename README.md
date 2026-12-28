@@ -2,11 +2,14 @@
 
 [![CI](https://github.com/kh813/zee/actions/workflows/ci.yml/badge.svg)](https://github.com/kh813/zee/actions/workflows/ci.yml)
 [![Release](https://github.com/kh813/zee/actions/workflows/release.yml/badge.svg)](https://github.com/kh813/zee/releases)
+[![Website](https://img.shields.io/badge/Website-kh813.github.io%2Fzee--web-7aa2f7.svg)](https://kh813.github.io/zee-web/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/OS-macOS%20%7C%20Windows%20%7C%20Linux-brightgreen.svg)](https://github.com/kh813/zee/releases)
 
 **zee** is a lightweight, modern, and lightning-fast text editor built in Rust.  
 **zee** は、Rust で構築された軽量・現代的で超高速なテキストエディタです。
+
+🌐 **Project Website / 紹介ページ**: [https://kh813.github.io/zee-web/](https://kh813.github.io/zee-web/)
 
 ---
 

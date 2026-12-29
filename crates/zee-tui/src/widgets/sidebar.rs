@@ -100,11 +100,19 @@ impl Sidebar {
         }
     }
 
-    pub fn toggle_visibility(&mut self) {
-        self.visible = !self.visible;
+    /// Update sidebar visibility and ensure the lazy `FileTree` is populated
+    /// whenever the sidebar becomes visible. All code paths that reveal the
+    /// sidebar should go through this method so hidden-at-startup trees are
+    /// never rendered with an empty root node.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
         if self.visible {
             self.ensure_initialized();
         }
+    }
+
+    pub fn toggle_visibility(&mut self) {
+        self.set_visible(!self.visible);
     }
 
     pub fn reload_plugins(&mut self) {

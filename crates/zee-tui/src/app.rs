@@ -111,6 +111,63 @@ pub struct App {
     pub pending_chord: Option<char>,
 }
 
+/// Lexically normalize `.` and `..` path components without resolving symlinks
+/// or introducing Windows verbatim `\\?\` prefixes (unlike `std::fs::canonicalize`).
+fn normalize_path_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().last() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Resolve the initial sidebar file-tree root directory for the CLI/TUI frontend.
+///
+/// Priority:
+/// 1. Explicit directory argument passed on the CLI (`explicit_root`).
+///    Relative paths (such as `.` or `./src`) are joined against `current_dir`
+///    and lexically normalized so the root node displays the actual folder name
+///    instead of `.` while preserving symlinks and non-verbatim Windows paths.
+/// 2. The process's current working directory (`current_dir`) at launch, when it
+///    is available and points to an existing directory.
+/// 3. Fallback to `zee_core::file_tree::user_root_dir()` if the working directory
+///    cannot be determined (e.g., deleted cwd).
+fn resolve_initial_sidebar_root(
+    explicit_root: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(root) = explicit_root {
+        let joined = if root.is_relative() {
+            match &current_dir {
+                Some(cwd) => cwd.join(&root),
+                None => root,
+            }
+        } else {
+            root
+        };
+        return normalize_path_components(&joined);
+    }
+
+    current_dir
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(zee_core::file_tree::user_root_dir)
+}
+
 impl App {
     #[allow(dead_code)]
     pub fn new(paths: Vec<PathBuf>) -> Result<Self> {
@@ -206,7 +263,7 @@ impl App {
         let mut layout = Layout::new(width, height);
         layout.recompute(&menus, &buffers, active_buffer, config.line_numbers, config.sidebar, &config.sidebar_position, config.vi_mode, i18n.get("status.no_name"));
 
-        let root_dir = root_dir.unwrap_or_else(zee_core::file_tree::user_root_dir);
+        let root_dir = resolve_initial_sidebar_root(root_dir, std::env::current_dir().ok());
         let sidebar = crate::widgets::sidebar::Sidebar::new(root_dir, config.sidebar, config.show_hidden);
 
         let cached_update = zee_core::selfupdate::get_cached_available_update();
@@ -310,7 +367,7 @@ impl App {
         if let Some(root) = session.root_folder {
             self.sidebar.set_root(root);
         }
-        self.sidebar.visible = session.sidebar_visible;
+        self.sidebar.set_visible(session.sidebar_visible);
         self.config.sidebar = session.sidebar_visible;
         self.sidebar.file_tree.restore_expanded_paths(&session.expanded_folders);
 
@@ -4105,7 +4162,7 @@ impl App {
                             }
                             PendingOp::OpenFolder => {
                                 self.sidebar.set_root(path);
-                                self.sidebar.visible = true;
+                                self.sidebar.set_visible(true);
                                 self.config.sidebar = true;
                                 let _ = Config::write_key("sidebar", "true");
                                 self.sidebar.active_tab = crate::widgets::sidebar::SidebarTab::Files;
@@ -4527,7 +4584,7 @@ impl App {
                         let _ = Config::save_show_hidden(new_cfg.show_hidden);
 
                         self.config = *new_cfg;
-                        self.sidebar.visible = self.config.sidebar;
+                        self.sidebar.set_visible(self.config.sidebar);
 
                         if self.config.vi_mode != old_vi_mode {
                             let mode = if self.config.vi_mode {
@@ -5694,7 +5751,7 @@ impl App {
             }
             Action::ToggleOutline => {
                 if !self.sidebar.visible {
-                    self.sidebar.visible = true;
+                    self.sidebar.set_visible(true);
                     self.config.sidebar = true;
                     let _ = Config::write_key("sidebar", "true");
                 }
@@ -5830,7 +5887,7 @@ impl App {
             }
             Action::ToggleFiles => {
                 if !self.sidebar.visible {
-                    self.sidebar.visible = true;
+                    self.sidebar.set_visible(true);
                     self.config.sidebar = true;
                     let _ = Config::write_key("sidebar", "true");
                 }
@@ -9524,17 +9581,21 @@ mod tests {
 
     #[test]
     fn test_open_folder_action_workflow() {
+        let expected_cwd = std::env::current_dir()
+            .ok()
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(zee_core::file_tree::user_root_dir);
         let mut app = App::new(vec![]).expect("Failed to init App");
-        assert_eq!(app.sidebar.file_tree.root_path, zee_core::file_tree::user_root_dir());
+        assert_eq!(app.sidebar.file_tree.root_path, expected_cwd);
 
         let temp_dir = std::env::temp_dir().join(format!("zee_test_open_folder_{}", std::process::id()));
         let temp_file = temp_dir.join("test.txt");
         let _ = std::fs::create_dir_all(&temp_dir);
         let _ = std::fs::write(&temp_file, "hello");
 
-        // Verify that opening a file also keeps sidebar root at user_root_dir
+        // Verify that opening a file also keeps sidebar root at the launch current directory
         let file_app = App::new(vec![temp_file.clone()]).expect("Failed to init App with file");
-        assert_eq!(file_app.sidebar.file_tree.root_path, zee_core::file_tree::user_root_dir());
+        assert_eq!(file_app.sidebar.file_tree.root_path, expected_cwd);
 
         // 1. Trigger OpenFolder action
         app.perform_action(Action::OpenFolder);
@@ -9548,6 +9609,7 @@ mod tests {
         ));
 
         assert!(app.sidebar.visible);
+        assert!(app.sidebar.file_tree.is_populated);
         assert_eq!(app.sidebar.active_tab, crate::widgets::sidebar::SidebarTab::Files);
         assert_eq!(app.sidebar.file_tree.root_path, temp_dir);
         assert_eq!(app.focus, Focus::Sidebar);
@@ -12576,6 +12638,102 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.pending_chord, None);
         assert!(app.current_dialog.is_none());
+    }
+
+    #[test]
+    fn test_cli_sidebar_defaults_to_current_working_directory() {
+        let _config_lock = CONFIG_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_base = std::env::temp_dir().join(format!(
+            "zee_test_cli_sidebar_cwd_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_base);
+        let project_dir = temp_base.join("my_project");
+        let sub_dir = project_dir.join("src");
+        let other_dir = temp_base.join("other_project");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let cfg_dir = temp_base.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        struct Cleanup {
+            dir: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                zee_core::Config::set_custom_config_dir(None);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup { dir: temp_base.clone() };
+        zee_core::Config::set_custom_config_dir(Some(cfg_dir));
+
+        // 1. No explicit directory arg -> automatically uses launch current_dir
+        assert_eq!(
+            resolve_initial_sidebar_root(None, Some(project_dir.clone())),
+            project_dir
+        );
+
+        // 2. Fallback to user_root_dir when current_dir is unavailable or non-existent
+        assert_eq!(
+            resolve_initial_sidebar_root(None, None),
+            zee_core::file_tree::user_root_dir()
+        );
+        assert_eq!(
+            resolve_initial_sidebar_root(None, Some(temp_base.join("does_not_exist"))),
+            zee_core::file_tree::user_root_dir()
+        );
+
+        // 3. Explicit relative directory args (`.`, `./src`, `..`) resolve cleanly against current_dir
+        assert_eq!(
+            resolve_initial_sidebar_root(Some(PathBuf::from(".")), Some(project_dir.clone())),
+            project_dir
+        );
+        assert_eq!(
+            resolve_initial_sidebar_root(Some(PathBuf::from("./src")), Some(project_dir.clone())),
+            sub_dir
+        );
+        assert_eq!(
+            resolve_initial_sidebar_root(Some(PathBuf::from("..")), Some(sub_dir.clone())),
+            project_dir
+        );
+
+        // 4. Explicit absolute directory arg takes priority over current_dir
+        assert_eq!(
+            resolve_initial_sidebar_root(Some(other_dir.clone()), Some(project_dir.clone())),
+            other_dir
+        );
+
+        // 5. End-to-end App startup with no args, `.` arg, and explicit dir arg
+        let cwd = std::env::current_dir().expect("current_dir must be available");
+        let mut app = App::new(vec![]).expect("Failed to init App");
+        assert_eq!(app.sidebar.file_tree.root_path, cwd);
+        assert_eq!(
+            app.sidebar.file_tree.root_node.name,
+            cwd.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| cwd.to_string_lossy().to_string())
+        );
+
+        // Revealing the hidden-at-startup sidebar via ToggleFiles must populate the cwd tree
+        assert!(!app.sidebar.visible);
+        app.perform_action(Action::ToggleFiles);
+        assert!(app.sidebar.visible);
+        assert!(
+            app.sidebar.file_tree.is_populated,
+            "ToggleFiles must populate lazy FileTree when revealing sidebar"
+        );
+        assert!(
+            app.sidebar.flatten_files().len() > 1,
+            "Populated cwd tree must include children of the current working directory"
+        );
+
+        let dot_app = App::new(vec![PathBuf::from(".")]).expect("Failed to init App with '.'");
+        assert_eq!(dot_app.sidebar.file_tree.root_path, cwd);
+        assert_ne!(dot_app.sidebar.file_tree.root_node.name, ".");
+
+        let dir_app = App::new(vec![other_dir.clone()]).expect("Failed to init App with explicit dir");
+        assert_eq!(dir_app.sidebar.file_tree.root_path, other_dir);
     }
 }
 

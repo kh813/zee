@@ -239,6 +239,9 @@ ui_font_size = 13.0           # GUI UIフォントサイズ
 For a complete reference of keyboard shortcuts, Vi commands, menus, and configuration options, please refer to the [User Manual](MANUAL.md).  
 キーボードショートカット一覧、Viコマンド、詳細な設定については [User Manual (MANUAL.md)](MANUAL.md) をご覧ください。
 
+For details on external network connections, credentials, local storage, and user controls, see the [Privacy Policy](PRIVACY.md).  
+外部通信・認証情報の取り扱い・ローカル保存データおよびユーザーによる制御については [Privacy Policy (PRIVACY.md)](PRIVACY.md) をご覧ください。
+
 ---
 
 ## 📄 License / ライセンス

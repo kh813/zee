@@ -37,10 +37,6 @@ pub enum DialogType {
     GoToLine,
     FuzzyFinder,
     ProjectSearch,
-    #[allow(dead_code)]
-    OpenFile,
-    #[allow(dead_code)]
-    SaveAs,
     UnsavedChanges { filename: String, intent: UnsavedChangesIntent },
     ExternalChange {
         editor_id: u64,
@@ -48,7 +44,6 @@ pub enum DialogType {
         intent: ExternalChangeIntent,
         disk_snapshot: zee_core::buffer::DiskMetadataSnapshot,
     },
-    #[allow(dead_code)]
     Message { title: String, message: String },
     Settings,
     PluginManager,
@@ -75,11 +70,6 @@ pub struct Dialog {
     input: SingleLineInput,
     focus_handle: FocusHandle,
     last_dialog_bounds: Option<Bounds<Pixels>>,
-    // File browser state
-    current_dir: std::path::PathBuf,
-    files: Vec<FileEntry>,
-    selected_idx: usize,
-    show_hidden: bool,
     // Button focus state for UnsavedChanges
     button_idx: usize,
     // Update dialog state
@@ -129,36 +119,10 @@ pub struct Dialog {
     plugin_status_notice: Option<String>,
 }
 
-#[derive(Clone)]
-struct FileEntry {
-    name: String,
-    is_dir: bool,
-    size: u64,
-    #[allow(dead_code)]
-    modified: std::time::SystemTime,
-}
-
 impl Dialog {
     pub fn new(workspace: Entity<Workspace>, i18n: I18n, dialog_type: DialogType, cx: &mut Context<Self>) -> Self {
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
         let mut input_text = String::new();
-        if matches!(dialog_type, DialogType::SaveAs) {
-            let ws = workspace.read(cx);
-            if let Some(editor) = ws.active_editor() {
-                if let Some(path) = &editor.path {
-                    if let Some(name) = path.file_name() {
-                        input_text = name.to_string_lossy().to_string();
-                    }
-                } else {
-                    let ext = if editor.syntax_highlighter.as_ref().map(|h| h.def.meta.name.to_lowercase()).as_deref() == Some("markdown") {
-                        ".md"
-                    } else {
-                        ".txt"
-                    };
-                    input_text = format!("untitled{}", ext);
-                }
-            }
-        } else if let DialogType::Rename { target_path } = &dialog_type {
+        if let DialogType::Rename { target_path } = &dialog_type {
             if let Some(name) = target_path.file_name() {
                 input_text = name.to_string_lossy().to_string();
             }
@@ -185,10 +149,6 @@ impl Dialog {
             input: SingleLineInput::from_text(input_text),
             focus_handle: cx.focus_handle(),
             last_dialog_bounds: None,
-            current_dir,
-            files: Vec::new(),
-            selected_idx: 0,
-            show_hidden: false,
             button_idx: 0,
             update_status: if is_update { Some(UpdateStatus::Checking) } else { None },
             settings_dropdown: None,
@@ -234,7 +194,6 @@ impl Dialog {
             cursor_blink_visible: true,
             plugin_status_notice: None,
         };
-        this.refresh_files();
         if is_update {
             this.start_update_check(cx);
         }
@@ -763,8 +722,6 @@ impl Dialog {
             DialogType::GoToLine
                 | DialogType::FuzzyFinder
                 | DialogType::ProjectSearch
-                | DialogType::OpenFile
-                | DialogType::SaveAs
                 | DialogType::NewFile { .. }
                 | DialogType::NewFolder { .. }
                 | DialogType::Rename { .. }
@@ -794,8 +751,6 @@ impl Dialog {
             DialogType::GoToLine
             | DialogType::FuzzyFinder
             | DialogType::ProjectSearch
-            | DialogType::OpenFile
-            | DialogType::SaveAs
             | DialogType::NewFile { .. }
             | DialogType::NewFolder { .. }
             | DialogType::Rename { .. } => Some(&self.input),
@@ -824,8 +779,6 @@ impl Dialog {
             DialogType::GoToLine
             | DialogType::FuzzyFinder
             | DialogType::ProjectSearch
-            | DialogType::OpenFile
-            | DialogType::SaveAs
             | DialogType::NewFile { .. }
             | DialogType::NewFolder { .. }
             | DialogType::Rename { .. } => Some(&mut self.input),
@@ -1051,34 +1004,6 @@ impl Dialog {
         }
     }
 
-    fn refresh_files(&mut self) {
-        self.files.clear();
-        if let Ok(entries) = std::fs::read_dir(&self.current_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !self.show_hidden && name.starts_with('.') {
-                    continue;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    self.files.push(FileEntry {
-                        name,
-                        is_dir: meta.is_dir(),
-                        size: meta.len(),
-                        modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                    });
-                }
-            }
-        }
-        self.files.sort_by(|a, b| {
-            if a.is_dir != b.is_dir {
-                b.is_dir.cmp(&a.is_dir)
-            } else {
-                a.name.cmp(&b.name)
-            }
-        });
-        self.selected_idx = 0;
-    }
-
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
     }
@@ -1186,14 +1111,7 @@ impl Dialog {
                 }
             }
             "up" => {
-                if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) {
-                    if !self.files.is_empty() {
-                        self.selected_idx = self.selected_idx.min(self.files.len() - 1).saturating_sub(1);
-                        if let Some(entry) = self.files.get(self.selected_idx) {
-                            self.input.set_text(entry.name.clone());
-                        }
-                    }
-                } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
+                if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
                         self.gdrive_setup_active_input = 0;
                     } else {
@@ -1207,11 +1125,7 @@ impl Dialog {
                 }
             }
             "down" => {
-                if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs)
-                    && !self.files.is_empty() {
-                        self.selected_idx = (self.selected_idx + 1).min(self.files.len() - 1);
-                        self.input.set_text(self.files[self.selected_idx].name.clone());
-                } else if matches!(self.dialog_type, DialogType::GoogleDrive) {
+                if matches!(self.dialog_type, DialogType::GoogleDrive) {
                     if self.gdrive_show_setup {
                         self.gdrive_setup_active_input = 1;
                     } else if !self.gdrive_items.is_empty() {
@@ -1229,12 +1143,7 @@ impl Dialog {
                 }
             }
             "backspace" => {
-                if matches!(self.dialog_type, DialogType::OpenFile | DialogType::SaveAs) && event.keystroke.modifiers.platform {
-                    if let Some(parent) = self.current_dir.parent() {
-                        self.current_dir = parent.to_path_buf();
-                        self.refresh_files();
-                    }
-                } else if matches!(self.dialog_type, DialogType::GoogleDrive)
+                if matches!(self.dialog_type, DialogType::GoogleDrive)
                     && !self.gdrive_show_setup
                     && self.gdrive_search_query.is_empty()
                     && self.gdrive_folder_stack.len() > 1
@@ -1400,45 +1309,6 @@ impl Dialog {
                     });
                 }
             }
-            DialogType::OpenFile | DialogType::SaveAs => {
-                if let Some(entry) = self.files.get(self.selected_idx) {
-                    if entry.is_dir && self.input.text() == entry.name {
-                        self.current_dir.push(self.input.text());
-                        self.input.clear();
-                        self.refresh_files();
-                        return;
-                    }
-                }
-
-                let mut filename = self.input.text().trim().to_string();
-                if filename.is_empty() {
-                    return;
-                }
-                if matches!(self.dialog_type, DialogType::SaveAs) && !filename.contains('.') {
-                    filename.push_str(".txt");
-                }
-                let path = self.current_dir.join(&filename);
-                if matches!(self.dialog_type, DialogType::OpenFile) {
-                    let i18n = self.i18n.clone();
-                    self.workspace.update(cx, |w, cx| {
-                        w.open_file_or_alert(&path, &i18n);
-                        cx.notify();
-                    });
-                } else {
-                    let i18n = self.i18n.clone();
-                    self.workspace.update(cx, |w, cx| {
-                        if let Err(err) = w.save_as_active_editor(&path) {
-                            let title = i18n.get("dialog.save_error_title").to_string();
-                            let body = i18n
-                                .get("dialog.save_error_body")
-                                .replace("{path}", &path.to_string_lossy())
-                                .replace("{error}", &err.to_string());
-                            w.set_alert(title, body);
-                        }
-                        cx.notify();
-                    });
-                }
-            }
             DialogType::NewFile { parent_dir } => {
                 let filename = self.input.text().trim().to_string();
                 if !filename.is_empty() {
@@ -1487,8 +1357,6 @@ impl Dialog {
 
 pub enum DialogEvent {
     Close,
-    #[allow(dead_code)]
-    Confirm,
     Save(UnsavedChangesIntent),
     DontSave(UnsavedChangesIntent),
     ExternalReload { editor_id: u64 },
@@ -2114,128 +1982,6 @@ impl Dialog {
             }
             DialogType::FuzzyFinder => self.render_fuzzy_finder(cx),
             DialogType::ProjectSearch => self.render_project_search(cx),
-            DialogType::OpenFile | DialogType::SaveAs => {
-                let title = if matches!(self.dialog_type, DialogType::OpenFile) {
-                    self.i18n.get("dialog.open_file")
-                } else {
-                    self.i18n.get("dialog.save_as")
-                };
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.to_string())
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(with_alpha(led_color_to_gpui(theme.editor.foreground), 0.6))
-                            .child(self.current_dir.to_string_lossy().into_owned())
-                    )
-                    .child(
-                        div()
-                            .flex_grow()
-                            .min_h(px(200.0))
-                            .max_h(px(260.0))
-                            .overflow_hidden()
-                            .bg(input_bg)
-                            .border_1()
-                            .border_color(border_color)
-                            .rounded_md()
-                            .children(self.files.iter().enumerate().map(|(idx, entry)| {
-                                let is_selected = idx == self.selected_idx;
-                                div()
-                                    .h(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .text_size(px(12.0))
-                                    .rounded_sm()
-                                    .bg(if is_selected { led_color_to_gpui(theme.editor.selection) } else { hsla(0.,0.,0.,0.).into() })
-                                    .child(div().child(format!("{}{}", entry.name, if entry.is_dir { "/" } else { "" })))
-                                    .child(div().text_color(with_alpha(led_color_to_gpui(theme.editor.foreground), 0.5)).child(if entry.is_dir { "--".to_string() } else { self.format_size(entry.size) }))
-                            }))
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .mt_1()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .child(self.i18n.get("dialog.file_browser.filename").to_string())
-                            )
-                            .child(
-                                div()
-                                    .flex_grow()
-                                    .h(px(28.0))
-                                    .bg(input_bg)
-                                    .border_1()
-                                    .border_color(border_color)
-                                    .rounded_md()
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .child(self.input.render_content(
-                                        "",
-                                        true,
-                                        self.cursor_blink_visible,
-                                        12.0,
-                                        fg,
-                                        caret_color,
-                                        selection_bg,
-                                    ))
-                            )
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .mt_2()
-                            .child(
-                                div()
-                                    .h(px(30.0))
-                                    .px_4()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(button_bg)
-                                    .text_size(px(12.5))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(button_hover))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
-                                    .child(self.i18n.get("dialog.cancel").to_string())
-                            )
-                            .child(
-                                div()
-                                    .h(px(30.0))
-                                    .px_4()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(accent)
-                                    .text_color(gpui::rgb(0xffffff))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.confirm(cx)))
-                                    .child(self.i18n.get("dialog.ok").to_string())
-                            )
-                    )
-            }
             DialogType::UnsavedChanges { filename, intent: _ } => {
                 let button_idx = self.button_idx;
                 div()

@@ -22,8 +22,6 @@ pub enum SidebarAction {
 pub struct Sidebar {
     pub visible: bool,
     pub active_tab: SidebarTab,
-    #[allow(dead_code)]
-    pub width: u16,
 
     // Plugin Manager
     pub plugin_manager: zee_core::plugin::PluginManager,
@@ -44,7 +42,6 @@ pub struct Sidebar {
 
 #[derive(Debug, Clone)]
 pub struct ActiveFileProps {
-    pub file_name: String,
     pub size_str: String,
     pub lines: usize,
     pub chars: usize,
@@ -76,7 +73,6 @@ impl Sidebar {
         Self {
             visible,
             active_tab: SidebarTab::Files,
-            width: 26,
             plugin_manager,
             file_tree,
             selected_file_idx: 0,
@@ -119,7 +115,6 @@ impl Sidebar {
         self.plugin_manager = zee_core::plugin::PluginManager::new();
     }
 
-    #[allow(dead_code)]
     pub fn set_root(&mut self, root_path: PathBuf) {
         self.file_tree = if self.visible {
             FileTree::new(root_path, self.file_tree.show_hidden)
@@ -141,7 +136,6 @@ impl Sidebar {
         }
     }
 
-    #[allow(dead_code)]
     pub fn refresh_files(&mut self) {
         self.file_tree.refresh();
         self.clamp_file_selection();
@@ -974,7 +968,6 @@ mod tests {
 
         // Verify active file properties rows contain the 5 expected properties and omit prop_file
         let active_props = Some(crate::widgets::sidebar::ActiveFileProps {
-            file_name: "very_long_markdown_document_name_exceeding_sidebar_width.md".to_string(),
             size_str: "1.2 KB".to_string(),
             lines: 42,
             chars: 1200,

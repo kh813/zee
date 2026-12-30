@@ -75,23 +75,3 @@ pub fn with_alpha(mut rgba: Rgba, alpha: f32) -> Rgba {
     rgba
 }
 
-#[allow(dead_code)]
-pub fn lighten(rgba: Rgba, amount: f32) -> Rgba {
-    Rgba {
-        r: (rgba.r + amount).min(1.0),
-        g: (rgba.g + amount).min(1.0),
-        b: (rgba.b + amount).min(1.0),
-        a: rgba.a,
-    }
-}
-
-#[allow(dead_code)]
-pub fn darken(rgba: Rgba, amount: f32) -> Rgba {
-    Rgba {
-        r: (rgba.r - amount).max(0.0),
-        g: (rgba.g - amount).max(0.0),
-        b: (rgba.b - amount).max(0.0),
-        a: rgba.a,
-    }
-}
-

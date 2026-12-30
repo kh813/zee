@@ -37,7 +37,7 @@ pub enum Action {
     DontSave,
     Discard,
     Cancel,
-    FileContextMenuAction { action: &'static str, path: PathBuf, #[allow(dead_code)] is_dir: bool },
+    FileContextMenuAction { action: &'static str, path: PathBuf },
     InputName(String),
     SaveSettings(Box<zee_core::Config>),
     RestartAndUpdate,
@@ -2909,7 +2909,6 @@ impl Dialog for ProjectSearchDialog {
 
 pub struct FileContextMenuDialog {
     pub target_path: PathBuf,
-    pub is_dir: bool,
     pub title: String,
     pub options: Vec<(&'static str, String)>,
     pub selected_idx: usize,
@@ -2933,7 +2932,6 @@ impl FileContextMenuDialog {
 
         Self {
             target_path: path,
-            is_dir,
             title: name,
             options,
             selected_idx: 0,
@@ -3006,7 +3004,6 @@ impl Dialog for FileContextMenuDialog {
                     DialogResult::Ok(Action::FileContextMenuAction {
                         action: action_key,
                         path: self.target_path.clone(),
-                        is_dir: self.is_dir,
                     })
                 } else {
                     DialogResult::Cancel
@@ -3029,7 +3026,6 @@ impl Dialog for FileContextMenuDialog {
                         return DialogResult::Ok(Action::FileContextMenuAction {
                             action: action_key,
                             path: self.target_path.clone(),
-                            is_dir: self.is_dir,
                         });
                     }
                 }
@@ -5274,7 +5270,7 @@ mod tests {
             version: "0.1.0".to_string(),
             plugin_type: zee_core::plugin::PluginType::Lua,
             entry: Some("init.lua".to_string()),
-            author: Some("hiroshi".to_string()),
+            author: Some("test-author".to_string()),
             description: Some("Test".to_string()),
             homepage: None,
             languages: vec!["*".to_string()],
@@ -5288,7 +5284,7 @@ mod tests {
             version: "20261025.1".to_string(),
             plugin_type: zee_core::plugin::PluginType::Lua,
             entry: Some("init.lua".to_string()),
-            author: Some("hiroshi".to_string()),
+            author: Some("test-author".to_string()),
             description: Some("Test".to_string()),
             homepage: None,
             repository: None,

@@ -66,10 +66,6 @@ impl SingleLineInput {
         self.marked_range.is_some()
     }
 
-    pub fn marked_range_bytes(&self) -> Option<Range<usize>> {
-        self.marked_range.clone()
-    }
-
     /// Replaces the entire text, clears selection and IME state, and moves caret to the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = sanitize_single_line(&text.into());
@@ -117,10 +113,6 @@ impl SingleLineInput {
             self.selection_anchor = Some(0);
             self.cursor = self.text.len();
         }
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
     }
 
     /// Clamps a UTF-8 byte offset to a valid char boundary inside `self.text`.

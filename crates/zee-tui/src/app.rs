@@ -68,11 +68,7 @@ pub struct App {
     pub current_dialog: Option<Box<dyn Dialog>>,
     pub pending_op: PendingOp,
     pub target_encoding: Option<Encoding>,
-    #[allow(dead_code)]
-    pub target_line_ending: Option<LineEnding>,
     pub target_path: Option<PathBuf>,
-    #[allow(dead_code)]
-    pub drag_start: Option<usize>,
     
     pub buffers: Vec<Editor>,
     pub active_buffer: usize,
@@ -169,7 +165,7 @@ fn resolve_initial_sidebar_root(
 }
 
 impl App {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(paths: Vec<PathBuf>) -> Result<Self> {
         let targets = paths.into_iter().map(|path| zee_core::cli::FileTarget {
             path,
@@ -306,9 +302,7 @@ impl App {
             current_dialog: None,
             pending_op: PendingOp::None,
             target_encoding: None,
-            target_line_ending: None,
             target_path: None,
-            drag_start: None,
             
             buffers,
             active_buffer,
@@ -1105,18 +1099,12 @@ impl App {
         let active_path = active_buf.and_then(|b| b.path.as_deref());
 
         let active_props = active_buf.map(|buf| {
-            let file_name = buf.path.as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.i18n.get("status.no_name").to_string());
-
             let bytes = buf.path.as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| m.len() as usize)
                 .unwrap_or_else(|| buf.rope.len_bytes());
 
             crate::widgets::sidebar::ActiveFileProps {
-                file_name,
                 size_str: crate::widgets::sidebar::format_file_size(bytes),
                 lines: buf.rope.len_lines(),
                 chars: buf.rope.len_chars(),
@@ -4300,7 +4288,7 @@ impl App {
                             self.ensure_cursor_visible();
                         }
                     }
-                    dialog::Action::FileContextMenuAction { action, path, is_dir: _ } => {
+                    dialog::Action::FileContextMenuAction { action, path } => {
                         match action {
                             "new_file" => {
                                 self.pending_op = PendingOp::NewFile;
@@ -9196,7 +9184,6 @@ mod tests {
         let action = dialog::Action::FileContextMenuAction {
             action: "new_file",
             path: temp_dir.clone(),
-            is_dir: true,
         };
         app.handle_dialog_result(crate::widgets::dialog::DialogResult::Ok(action));
 
@@ -9238,7 +9225,6 @@ mod tests {
         let action = dialog::Action::FileContextMenuAction {
             action: "rename",
             path: initial_file.clone(),
-            is_dir: false,
         };
         app.handle_dialog_result(crate::widgets::dialog::DialogResult::Ok(action));
         assert!(app.current_dialog.is_some());
@@ -9262,7 +9248,6 @@ mod tests {
         let action_delete = dialog::Action::FileContextMenuAction {
             action: "delete",
             path: renamed_file.clone(),
-            is_dir: false,
         };
         app.handle_dialog_result(crate::widgets::dialog::DialogResult::Ok(action_delete));
         assert!(app.current_dialog.is_some());
@@ -9453,7 +9438,6 @@ mod tests {
         let action = dialog::Action::FileContextMenuAction {
             action: "toggle_hidden",
             path: std::path::PathBuf::from("/dummy"),
-            is_dir: false,
         };
         app.handle_dialog_result(crate::widgets::dialog::DialogResult::Ok(action));
 

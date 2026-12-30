@@ -11,8 +11,6 @@ pub struct Layout {
     pub gutter_width: u16,
     pub menu_bar_items: Vec<(String, u16, u16)>, // (label, col_start, col_end)
     pub tab_rects: Vec<(usize, u16, u16)>,       // (tab_index, col_start, col_end)
-    #[allow(dead_code)]
-    pub tab_scroll: usize,
 }
 
 impl Layout {
@@ -30,7 +28,6 @@ impl Layout {
             gutter_width: 0,
             menu_bar_items: Vec::new(),
             tab_rects: Vec::new(),
-            tab_scroll: 0,
         }
     }
 

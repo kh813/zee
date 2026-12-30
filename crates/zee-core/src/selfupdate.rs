@@ -239,11 +239,6 @@ fn check_latest_via_web_redirect(app_type: AppType, user_agent: &str) -> Result<
     })
 }
 
-/// Query GitHub Releases for the latest published release (defaults to stable only).
-pub fn check_latest(app_type: AppType) -> Result<ReleaseInfo> {
-    check_latest_with_options(app_type, false)
-}
-
 /// Query GitHub Releases for the latest published release, optionally including pre-releases.
 pub fn check_latest_with_options(app_type: AppType, include_prerelease: bool) -> Result<ReleaseInfo> {
     let user_agent = format!("zee-updater/{}", CURRENT_VERSION);
@@ -1144,34 +1139,6 @@ fn extract_zip_binary_candidates(zip_bytes: &[u8], target_candidates: &[&str], d
     Err(anyhow!("None of the binaries {:?} found in update ZIP archive", target_candidates))
 }
 
-#[allow(dead_code)]
-fn extract_zip_binary(zip_bytes: &[u8], target_name: &str, dest_file: &Path) -> Result<()> {
-    use std::io::Cursor;
-    let reader = Cursor::new(zip_bytes);
-    let mut zip = zip::ZipArchive::new(reader).context("Failed to read ZIP archive")?;
-
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i).context("Failed to access file in ZIP")?;
-        if file.is_dir() {
-            continue;
-        }
-        let raw_name = file.name();
-        
-        let matches = raw_name == target_name
-            || raw_name.ends_with(&format!("/{}", target_name))
-            || raw_name.ends_with(&format!(r"\{}", target_name));
-
-        if matches {
-            let mut out = File::create(dest_file)
-                .context("Failed to create destination file for extracted binary")?;
-            io::copy(&mut file, &mut out)?;
-            return Ok(());
-        }
-    }
-
-    Err(anyhow!("Binary '{}' not found in update ZIP archive", target_name))
-}
-
 fn tempfile_staging_dir(prefix: &str) -> Result<PathBuf> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1656,8 +1623,9 @@ mod tests {
         }
 
         let temp_dir = tempfile_staging_dir("test-zip-win-extract").unwrap();
+        let found = extract_zip_binary_candidates(&buf, &["zee.exe"], &temp_dir).unwrap();
+        assert_eq!(found, "zee.exe");
         let dest = temp_dir.join("zee.exe");
-        extract_zip_binary(&buf, "zee.exe", &dest).unwrap();
         assert!(dest.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"windows binary data");
         let _ = fs::remove_dir_all(&temp_dir);
@@ -2056,8 +2024,9 @@ mod tests {
         }
 
         let temp_dir = tempfile_staging_dir("test-zip-binary-strict").unwrap();
+        let found = extract_zip_binary_candidates(&buf, &["zee"], &temp_dir).unwrap();
+        assert_eq!(found, "zee");
         let dest = temp_dir.join("zee");
-        extract_zip_binary(&buf, "zee", &dest).unwrap();
         assert!(dest.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"correct linux binary");
         let _ = fs::remove_dir_all(&temp_dir);

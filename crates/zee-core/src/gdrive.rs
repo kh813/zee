@@ -671,11 +671,6 @@ impl GDriveManager {
         Ok(local_path)
     }
 
-    /// Upload/update file content back to Google Drive (creates a new revision).
-    pub fn upload_file(file_id: &str, data: &[u8]) -> Result<()> {
-        Self::upload_file_with_mime(file_id, data, "text/plain")
-    }
-
     /// Upload/update file content back to Google Drive preserving the file's MIME type.
     pub fn upload_file_with_mime(file_id: &str, data: &[u8], mime_type: &str) -> Result<()> {
         let access_token = Self::get_valid_access_token()?;

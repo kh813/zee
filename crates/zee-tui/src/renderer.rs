@@ -153,7 +153,6 @@ impl Renderer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn get_cell(&self, x: u16, y: u16) -> Cell {
         if x < self.width && y < self.height {
             let idx = (y as usize) * (self.width as usize) + (x as usize);

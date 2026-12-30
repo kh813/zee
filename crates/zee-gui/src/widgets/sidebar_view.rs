@@ -10,8 +10,6 @@ use zee_core::i18n::I18n;
 
 #[derive(Clone)]
 struct ActiveFileProps {
-    #[allow(dead_code)]
-    file_name: String,
     size_str: String,
     lines: usize,
     chars: usize,
@@ -309,11 +307,6 @@ impl Render for SidebarView {
             let outline_nodes = workspace.outline_nodes.clone();
 
             let active_props = workspace.active_editor().map(|editor| {
-                let file_name = editor.path.as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| self.i18n.get("status.no_name").to_string());
-
                 // Avoid synchronous `std::fs::metadata` on every UI render frame: use the cached
                 // on-disk byte size when clean, and the live in-memory byte length when modified.
                 let bytes = if !editor.is_modified() {
@@ -326,7 +319,6 @@ impl Render for SidebarView {
                 };
 
                 ActiveFileProps {
-                    file_name,
                     size_str: format_file_size(bytes),
                     lines: editor.rope.len_lines(),
                     chars: editor.rope.len_chars(),

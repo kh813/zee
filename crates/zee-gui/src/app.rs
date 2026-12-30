@@ -1149,10 +1149,6 @@ fn handle_app_quit_action(cx: &mut App) {
     cx.quit();
 }
 
-pub fn restore_session_window(session: zee_core::session::UpdateSession, config: Config, i18n: I18n, cx: &mut App) {
-    restore_session_windows(session, config, i18n, cx);
-}
-
 pub fn restore_session_windows(session: zee_core::session::UpdateSession, config: Config, i18n: I18n, cx: &mut App) {
     cx.activate(true);
     let theme_to_use = resolve_theme(&config, cx.window_appearance());

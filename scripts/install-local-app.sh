@@ -7,7 +7,7 @@ if [ -d "$HOME/.cargo/bin" ]; then
 fi
 
 PROFILE="release-fast"
-APP_PATH="/Users/hiroshi/Applications/Zee.app"
+APP_PATH="$HOME/Applications/Zee.app"
 
 for arg in "$@"; do
     case "$arg" in

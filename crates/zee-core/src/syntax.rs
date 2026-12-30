@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use regex::Regex;
 use std::ops::Range;
 use std::sync::OnceLock;
-use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -563,12 +562,6 @@ impl SyntaxHighlighter {
             }
         }
         spans
-    }
-
-    pub fn highlight_lines_parallel(&self, lines: &[String], line_states: &[LineState]) -> Vec<Vec<TokenSpan>> {
-        lines.par_iter().zip(line_states.par_iter())
-            .map(|(line, state)| self.highlight_line(line, *state))
-            .collect()
     }
 }
 

@@ -65,7 +65,6 @@ pub(crate) struct VcsStatusCache {
     generation: u64,
 }
 
-#[allow(dead_code)]
 impl VcsStatusCache {
     /// Returns the cached [`zee_core::vcs::VcsStatus`] if `key` matches, otherwise default.
     pub(crate) fn status_for(&self, key: &(PathBuf, usize)) -> zee_core::vcs::VcsStatus {
@@ -1126,7 +1125,6 @@ impl WindowView {
                     }
                     cx.notify();
                 }
-                _ => {}
             }
         }).detach();
         self.dialog = Some(dialog.clone());

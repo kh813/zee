@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::selfupdate::open_url;
 
-/// Default Google Drive OAuth 2.0 Client ID for Zee Desktop Application.
-pub const DEFAULT_CLIENT_ID: &str = "1049303273187-j70kcl1m019q412g3e070vdkh27u6d9e.apps.googleusercontent.com";
-pub const DEFAULT_CLIENT_SECRET: &str = "GOCSPX-qB64j71kX_example_secret_for_desktop";
+/// Google OAuth 2.0 and Drive API endpoints.
+/// Note: OAuth client credentials are never hardcoded in zee; users supply their
+/// own client ID/secret via `ZEE_GDRIVE_CLIENT_ID` / `ZEE_GDRIVE_CLIENT_SECRET`
+/// or local `config.toml`.
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -1228,6 +1229,20 @@ mod tests {
         );
         // Properly decodes UTF-8 percent-encoded sequences (not Latin-1 mojibake)
         assert_eq!(urlencoding_decode("%E6%97%A5%E6%9C%AC%E8%AA%9E"), "日本語");
+    }
+
+    #[test]
+    fn test_gdrive_no_hardcoded_oauth_credentials() {
+        let src = include_str!("gdrive.rs").replace("\r\n", "\n");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            !prod.contains("DEFAULT_CLIENT_ID") && !prod.contains("DEFAULT_CLIENT_SECRET"),
+            "gdrive.rs must not define hardcoded DEFAULT_CLIENT_ID/DEFAULT_CLIENT_SECRET constants"
+        );
+        assert!(
+            !prod.contains("GOCSPX-"),
+            "gdrive.rs production code must not embed Google OAuth client secrets"
+        );
     }
 }
 

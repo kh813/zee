@@ -1853,21 +1853,73 @@ mod tests {
         );
         let expected_toolchain_input = format!("toolchain: \"{pinned_channel}\"");
 
+        let ext_yml = fs::read_to_string(workspace_root.join(".github/workflows/extended-release.yml"))
+            .expect("extended-release.yml should exist");
+
         let shared_key = "shared-key: \"release-${{ matrix.name }}\"";
         assert!(release_yml.contains(shared_key), "release.yml must use shared release cache key");
         assert!(warm_yml.contains(shared_key), "warm-release-cache.yml must match release.yml shared cache key");
         assert!(warm_yml.contains("\"rust-toolchain.toml\""), "warm-release-cache.yml must trigger on rust-toolchain.toml changes");
+        assert!(
+            warm_yml.contains("\".github/workflows/warm-release-cache.yml\""),
+            "warm-release-cache.yml must trigger when warm-release-cache.yml itself changes"
+        );
 
+        let cache_key_expr = "key: v2-${{ hashFiles('Cargo.toml') }}-${{ steps.cache-env.outputs.key }}";
         for (name, content) in [("ci.yml", &ci_yml), ("release.yml", &release_yml), ("warm-release-cache.yml", &warm_yml)] {
             assert!(content.contains("mozilla-actions/sccache-action@v0.0.11"), "{name} must configure sccache");
             assert!(content.contains("SCCACHE_GHA_ENABLED: \"true\""), "{name} must enable sccache GHA backend");
             assert!(content.contains("dtolnay/rust-toolchain@master"), "{name} must use rust-toolchain@master");
             assert!(content.contains(&expected_toolchain_input), "{name} must pass explicit {expected_toolchain_input} matching rust-toolchain.toml");
             assert!(content.contains("hashFiles('Cargo.toml')"), "{name} must hash root Cargo.toml in rust-cache key");
+            assert!(content.contains(cache_key_expr), "{name} must use v2 cache key with cache-env output");
+            assert!(content.contains("xcrun --show-sdk-build-version"), "{name} must include macOS SDK build version in cache key to prevent stale bindgen/gpui rebuild loops");
+            assert!(content.contains("MACOSX_DEPLOYMENT_TARGET: \"11.0\""), "{name} must pin MACOSX_DEPLOYMENT_TARGET for macos-latest compatibility");
+            assert!(!content.contains("macos-15"), "{name} must use macos-latest instead of slow-queue macos-15");
             assert!(content.contains("Add-MpPreference -ExclusionPath"), "{name} must exclude build paths from Windows Defender");
             assert!(content.contains("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"), "{name} must configure fast lld-link on Windows");
             assert!(content.contains("$lld.Source"), "{name} must extract ApplicationInfo.Source for Get-Command lld-link.exe");
         }
+
+        // extended-release.yml must also stay off slow-queue macos-15 and pin MACOSX_DEPLOYMENT_TARGET
+        assert!(!ext_yml.contains("macos-15"), "extended-release.yml must use macos-latest instead of macos-15");
+        assert!(ext_yml.contains("MACOSX_DEPLOYMENT_TARGET: \"11.0\""), "extended-release.yml must pin MACOSX_DEPLOYMENT_TARGET");
+
+        // CI must avoid linking 0-test binary harnesses while still type-checking all binaries
+        assert!(
+            ci_yml.contains("cargo test --workspace --lib --tests && cargo check --workspace --bins"),
+            "ci.yml must run --lib --tests plus cargo check --bins instead of linking empty bin test harnesses"
+        );
+        assert!(
+            !ci_yml.contains("--lib --bins --tests"),
+            "ci.yml must not pass --bins to cargo test (links GPUI multiple times for 0-test binaries)"
+        );
+        let gui_toml = fs::read_to_string(workspace_root.join("crates/zee-gui/Cargo.toml"))
+            .expect("crates/zee-gui/Cargo.toml should exist");
+        let tui_toml = fs::read_to_string(workspace_root.join("crates/zee-tui/Cargo.toml"))
+            .expect("crates/zee-tui/Cargo.toml should exist");
+        assert_eq!(
+            gui_toml.lines().filter(|l| l.trim() == "test = false").count(),
+            2,
+            "crates/zee-gui/Cargo.toml [[bin]] targets must set test = false so --tests does not link GPUI 3 times"
+        );
+        assert_eq!(
+            tui_toml.lines().filter(|l| l.trim() == "test = false").count(),
+            2,
+            "crates/zee-tui/Cargo.toml [[bin]] targets must set test = false to skip empty bin test harnesses"
+        );
+
+        // release.yml Pre-Release Test Gate must reuse CI's Linux cache read-only instead of duplicating 600MB+
+        assert!(
+            !release_yml.contains("release-test-gate"),
+            "release.yml test-release should reuse CI's Linux cache instead of maintaining a duplicate release-test-gate cache"
+        );
+        assert!(
+            release_yml.contains("shared-key: \"ci-x86_64-unknown-linux-gnu\"")
+                && release_yml.contains("key: v2-${{ hashFiles('Cargo.toml') }}-linux-gui-cli")
+                && release_yml.contains("save-if: false"),
+            "release.yml test-release must reuse ci-x86_64-unknown-linux-gnu read-only with matching v2 Linux cache key"
+        );
     }
 
     #[test]

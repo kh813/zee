@@ -11,13 +11,17 @@ repository.workspace = true
 name = "zee_tui"
 path = "src/lib.rs"
 
+# Thin binary entrypoints delegate to `zee_tui` lib and contain no unit tests;
+# `test = false` skips building/linking empty bin test harnesses during `cargo test`.
 [[bin]]
 name = "zee"
 path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "zee-cli"
 path = "src/bin/zee_cli.rs"
+test = false
 
 [dependencies]
 zee-core  = { path = "../zee-core" }

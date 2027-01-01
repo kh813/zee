@@ -8,6 +8,7 @@ on:
       # (not on every routine version-bump Cargo.lock edit right before running release.yml).
       - "Cargo.toml"
       - "rust-toolchain.toml"
+      - ".github/workflows/warm-release-cache.yml"
   schedule:
     # Refresh weekly so GitHub Actions 7-day cache TTL never evicts main's release caches
     - cron: "0 3 * * 1"
@@ -23,6 +24,7 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   warm-cache:
@@ -33,7 +35,7 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-15
+            os: macos-latest
             target: aarch64-apple-darwin
             is_macos: true
           - name: linux-x64
@@ -79,10 +81,23 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      - name: Compute cache environment key
+        id: cache-env
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            SDK_BUILD=$(xcrun --show-sdk-build-version 2>/dev/null || echo "unknown")
+            echo "key=macos-sdk-${SDK_BUILD}" >> "$GITHUB_OUTPUT"
+          elif [ "${RUNNER_OS}" = "Linux" ]; then
+            echo "key=linux-gui-cli" >> "$GITHUB_OUTPUT"
+          else
+            echo "key=windows-gui" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: v2-${{ hashFiles('Cargo.toml') }}-${{ steps.cache-env.outputs.key }}
           shared-key: "release-${{ matrix.name }}"
           cache-on-failure: true
 

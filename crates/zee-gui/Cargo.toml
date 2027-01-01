@@ -11,17 +11,27 @@ repository.workspace = true
 name = "zee_gui"
 path = "src/lib.rs"
 
+# Thin binary entrypoints delegate to `zee_gui`/`zee_tui` libs and contain no unit tests;
+# `test = false` avoids linking extra copies of GPUI during `cargo test` in CI & locally.
 [[bin]]
 name = "zeeg"
 path = "src/main.rs"
+test = false
 
+# Legacy dual GUI/CLI launcher; opt-in via `--features dual-launcher` so standard `zeeg`
+# builds do not pull in `zee-tui` (crossterm/arboard) or collide with `zee-tui`'s `zee` bin.
 [[bin]]
 name = "zee"
 path = "src/bin/zee.rs"
+required-features = ["dual-launcher"]
+test = false
+
+[features]
+dual-launcher = ["dep:zee-tui"]
 
 [dependencies]
 zee-core = { path = "../zee-core" }
-zee-tui  = { path = "../zee-tui" }
+zee-tui  = { path = "../zee-tui", optional = true }
 gpui          = { git = "https://github.com/zed-industries/zed", rev = "6766514599c6f8ce6530ccc685db5e0d68c44f32" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "6766514599c6f8ce6530ccc685db5e0d68c44f32", features = ["font-kit"] }
 anyhow   = { workspace = true }

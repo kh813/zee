@@ -33,6 +33,7 @@ env:
   CARGO_INCREMENTAL: "0"
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 permissions:
   contents: write
@@ -116,19 +117,27 @@ jobs:
     name: Build macOS ARM64 CLI
     if: inputs.build_macos_cli
     needs: determine-tag
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: aarch64-apple-darwin
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Compute cache environment key
+        id: cache-env
+        shell: bash
+        run: |
+          SDK_BUILD=$(xcrun --show-sdk-build-version 2>/dev/null || echo "unknown")
+          echo "key=macos-sdk-${SDK_BUILD}" >> "$GITHUB_OUTPUT"
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
+          key: v2-${{ hashFiles('Cargo.toml') }}-${{ steps.cache-env.outputs.key }}
           shared-key: "release-macos-arm64"
           cache-on-failure: true
       - name: Build & Package macOS CLI (zee)

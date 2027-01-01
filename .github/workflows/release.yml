@@ -103,7 +103,6 @@ jobs:
           key: v2-${{ hashFiles('Cargo.toml') }}-${{ steps.cache-env.outputs.key }}
           shared-key: "release-${{ matrix.name }}"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
 
       # --- macOS: GUI (Zee.app) & CLI (zee) ---
       - name: Build & Package macOS GUI (Zee.app) & CLI (zee)

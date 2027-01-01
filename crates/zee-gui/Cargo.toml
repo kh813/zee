@@ -18,10 +18,11 @@ name = "zeeg"
 path = "src/main.rs"
 test = false
 
-# Legacy dual GUI/CLI launcher; opt-in via `--features dual-launcher` so standard `zeeg`
-# builds do not pull in `zee-tui` (crossterm/arboard) or collide with `zee-tui`'s `zee` bin.
+# Legacy dual GUI/CLI launcher; named `zee-dual` (and opt-in via `--features dual-launcher`)
+# so multi-package release commands (`-p zee-gui --bin zeeg -p zee-tui --bin zee`) never
+# match `zee-gui` for `--bin zee`, avoiding an extra GPUI link and output filename collision.
 [[bin]]
-name = "zee"
+name = "zee-dual"
 path = "src/bin/zee.rs"
 required-features = ["dual-launcher"]
 test = false

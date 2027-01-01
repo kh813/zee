@@ -99,7 +99,6 @@ jobs:
         with:
           key: v2-${{ hashFiles('Cargo.toml') }}-${{ steps.cache-env.outputs.key }}
           shared-key: "release-${{ matrix.name }}"
-          cache-on-failure: true
 
       - name: Warm macOS GUI & CLI release build cache
         if: matrix.is_macos

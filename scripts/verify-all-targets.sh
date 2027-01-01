@@ -40,8 +40,8 @@ echo "Running CI-equivalent cargo check with --all-targets..."
 cargo check --workspace --all-targets --quiet
 echo "Running workspace unit & regression tests..."
 cargo test --workspace --quiet
-echo "Checking GUI release build..."
-cargo check --release -p zee-gui --bin zeeg --quiet
+echo "Checking GUI + CLI release build (exact multi-package release command)..."
+cargo check --release -p zee-gui --bin zeeg -p zee-tui --bin zee --quiet
 echo -e "${GREEN}✓ macOS (GUI arm64) passed!${NC}\n"
 
 # ------------------------------------------------------------------------------

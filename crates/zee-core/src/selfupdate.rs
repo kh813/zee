@@ -1903,6 +1903,10 @@ mod tests {
             2,
             "crates/zee-gui/Cargo.toml [[bin]] targets must set test = false so --tests does not link GPUI 3 times"
         );
+        assert!(
+            !gui_toml.lines().any(|l| l.trim() == r#"name = "zee""#),
+            "crates/zee-gui/Cargo.toml must NOT declare a bin named 'zee' (collides with zee-tui in '-p zee-gui --bin zeeg -p zee-tui --bin zee')"
+        );
         assert_eq!(
             tui_toml.lines().filter(|l| l.trim() == "test = false").count(),
             2,

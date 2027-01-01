@@ -24,7 +24,25 @@ macOS、Linux、Windows上で動作し、ハードウェアアクセラレーシ
 
 ## 1. Installation / インストール
 
-### Pre-built Binaries / ビルド済みバイナリ（推奨）
+### Package Managers / パッケージマネージャー（推奨）
+
+#### WinGet (Windows 10 / 11)
+```powershell
+winget install kh813.zee
+```
+
+#### Homebrew (macOS / Linux)
+```bash
+# Desktop GUI Edition (macOS: installs Zee.app and `zeeg` command)
+# デスクトップ GUI 版（Zee.app と zeeg コマンドをインストール）
+brew install kh813/tap/zee
+
+# Terminal CLI Edition (macOS & Linux: installs `zee` and `zee-cli` commands)
+# ターミナル CLI 版（zee および zee-cli コマンドをインストール）
+brew install kh813/tap/zee-cli
+```
+
+### Pre-built Binaries / ビルド済みバイナリ
 
 Download the pre-compiled archive for your OS from the [GitHub Releases page](https://github.com/kh813/zee/releases).  
 [GitHub Releases ページ](https://github.com/kh813/zee/releases) からお使いのOSに合ったアーカイブをダウンロードしてください。
@@ -75,7 +93,8 @@ Zee myfile.txt
 
 | Invocation / コマンド | Result / 動作 |
 | :--- | :--- |
-| `zee` | Opens with an empty `[No Name]` buffer / 空の新規バッファを開く |
+| `zee` | Opens with an empty `[No Name]` buffer (side panel file tree defaults to the current working directory) / 空の新規バッファを開く（サイドパネルのファイルツリーは実行時のカレントディレクトリを自動設定） |
+| `zee ./dir` | Opens with `./dir` set as the side panel file tree root / 指定ディレクトリをサイドパネルのファイルツリーのルートに設定して起動 |
 | `zee file.txt` | Opens `file.txt` (creates a named memory buffer if not found) / ファイルを開く |
 | `zee file.txt:42` | Opens `file.txt` and jumps cursor directly to line 42 / 42行目に直接ジャンプ |
 | `zee +42 file.txt` | Alternative syntax to jump directly to line 42 / 42行目に直接ジャンプ（Vim互換構文） |
@@ -108,6 +127,8 @@ Configure the side panel as **Hidden / Left / Right** in `Preferences` (`⌘,` /
 
 - **Files Tab / ファイルツリー**:
   - Interactive file explorer with directory expansion and smooth scrolling.
+  - **CLI Initial Folder / CLI版の初期フォルダ**: When launching the CLI edition (`zee`), the file tree automatically opens at your **current working directory** (unless a directory path is explicitly passed as an argument such as `zee ./path/to/dir`).  
+    *CLI版（`zee`）を起動した場合、ディレクトリ引数が未指定なら実行時の**カレントディレクトリ**がファイルツリーに自動設定されます（`zee ./dir` のように明示指定も可能です）。*
   - **Context Menu / コンテキストメニュー**: Right-click on any file/folder (or press `m` / `F10` in CLI) to access:
     - `📄 New File`: Create a new file / 新規ファイル作成
     - `📁 New Folder`: Create a new folder / 新規フォルダ作成
@@ -272,6 +293,12 @@ sidebar_position = "right"
 startup_window = "new"
 startup_folder = "previous"
 
+# Automatic update checks / 自動アップデート確認
+# Set check_for_updates = false for fully offline operation (no background GitHub checks)
+# check_for_updates = false にするとバックグラウンドのアップデート確認を完全に停止できます
+check_for_updates = true
+include_prerelease = false
+
 # Font size and line height for GUI editor / GUIフォントサイズ・行の高さ・UIフォントサイズ
 font_size = 12.0
 line_height = 19.0
@@ -284,6 +311,10 @@ ui_font_size = 13.0
 # "ctrl-s" = "save"
 # "alt-d" = "toggle_sidebar"
 ```
+
+> **Privacy & Network Activity / プライバシーと外部通信について**:  
+> For full details on external network connections, credential handling, local storage, deletion, and offline controls, see [PRIVACY.md](PRIVACY.md).  
+> 外部通信・認証情報の取り扱い・ローカル保存データの削除手順やオフライン設定の詳細は [PRIVACY.md](PRIVACY.md) をご覧ください。
 
 ---
 
